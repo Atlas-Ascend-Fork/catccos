@@ -271,25 +271,18 @@ struct TileRemoteCopy<
         AscendC::GlobalTensor<ElementSrc> const& srcTensor, LayoutDst const& srcLayout, MatrixCoord const& copyShape,
         AscendC::LocalTensor<ElementSrc> const& tmpUb, uint32_t copyEventId, uint32_t peerIdx)
     {
-        AscendC::LocalTensor<uint32_t> ubLocal32;
-        ubLocal32.address_.logicPos = static_cast<uint8_t>(AscendC::TPosition::VECOUT);
-        ubLocal32.address_.bufferAddr = reinterpret_cast<uint64_t>(ACLSHMEM_INTERNAL_UB_BUF_START_ADDR);
-        ubLocal32.address_.dataLen = UB_ALIGN_SIZE;
-        AscendC::LocalTensor<uint64_t> ubLocal64;
-        ubLocal64.address_.logicPos = static_cast<uint8_t>(AscendC::TPosition::VECOUT);
-        ubLocal64.address_.bufferAddr = reinterpret_cast<uint64_t>(ACLSHMEM_INTERNAL_UB_BUF_START_ADDR + UB_ALIGN_SIZE);
-        ubLocal64.address_.dataLen = UB_ALIGN_SIZE;
+        // The reserved SHMEM scratch region provides the 128 bytes required by ROCE.
+        auto scratch = reinterpret_cast<__ubuf__ uint8_t*>(ACLSHMEM_INTERNAL_UB_BUF_START_ADDR);
 
         uint32_t repeat = copyShape.row();
         uint32_t stride = srcLayout.stride(0);
         uint64_t messageLen =
             repeat * stride * Catlass::SizeOfBits<ElementSrc>::value / Catlass::SizeOfBits<uint8_t>::value;
-        auto ptr = aclshmem_ptr((__gm__ void*)srcTensor.GetPhyAddr(), peerIdx);
-        aclshmemi_roce_read(
-            (__gm__ uint8_t*)(dstTensor.GetPhyAddr()), (__gm__ uint8_t*)ptr, peerIdx, 0, messageLen, ubLocal64,
-            ubLocal32, 0);
-
-        aclshmemi_roce_quiet(peerIdx, 0, ubLocal64, ubLocal32, 0);
+        // SHMEM translates the local symmetric source address for the target PE.
+        aclshmemx_roce_get_nbi(
+            (__gm__ uint8_t*)dstTensor.GetPhyAddr(), (__gm__ uint8_t*)srcTensor.GetPhyAddr(), scratch, messageLen,
+            peerIdx, 0);
+        aclshmemx_roce_quiet(peerIdx, scratch, 0);
     }
 };
 
@@ -343,25 +336,18 @@ struct TileRemoteCopy<
         AscendC::GlobalTensor<ElementSrc> const& srcTensor, LayoutDst const& srcLayout, MatrixCoord const& copyShape,
         AscendC::LocalTensor<ElementSrc> const& tmpUb, uint32_t copyEventId, uint32_t peerIdx)
     {
-        AscendC::LocalTensor<uint32_t> ubLocal32;
-        ubLocal32.address_.logicPos = static_cast<uint8_t>(AscendC::TPosition::VECOUT);
-        ubLocal32.address_.bufferAddr = reinterpret_cast<uint64_t>(ACLSHMEM_INTERNAL_UB_BUF_START_ADDR);
-        ubLocal32.address_.dataLen = UB_ALIGN_SIZE;
-        AscendC::LocalTensor<uint64_t> ubLocal64;
-        ubLocal64.address_.logicPos = static_cast<uint8_t>(AscendC::TPosition::VECOUT);
-        ubLocal64.address_.bufferAddr = reinterpret_cast<uint64_t>(ACLSHMEM_INTERNAL_UB_BUF_START_ADDR + UB_ALIGN_SIZE);
-        ubLocal64.address_.dataLen = UB_ALIGN_SIZE;
+        // The reserved SHMEM scratch region provides the 128 bytes required by ROCE.
+        auto scratch = reinterpret_cast<__ubuf__ uint8_t*>(ACLSHMEM_INTERNAL_UB_BUF_START_ADDR);
 
         uint32_t repeat = copyShape.row();
         uint32_t stride = srcLayout.stride(0);
         uint64_t messageLen =
             repeat * stride * Catlass::SizeOfBits<ElementSrc>::value / Catlass::SizeOfBits<uint8_t>::value;
-        auto ptr = aclshmem_ptr((__gm__ void*)dstTensor.GetPhyAddr(), peerIdx);
-        aclshmemi_roce_write(
-            (__gm__ uint8_t*)ptr, (__gm__ uint8_t*)(srcTensor.GetPhyAddr()), peerIdx, 0, messageLen, ubLocal64,
-            ubLocal32, 0);
-
-        aclshmemi_roce_quiet(peerIdx, 0, ubLocal64, ubLocal32, 0);
+        // SHMEM translates the local symmetric destination address for the target PE.
+        aclshmemx_roce_put_nbi(
+            (__gm__ uint8_t*)dstTensor.GetPhyAddr(), (__gm__ uint8_t*)srcTensor.GetPhyAddr(), scratch, messageLen,
+            peerIdx, 0);
+        aclshmemx_roce_quiet(peerIdx, scratch, 0);
     }
 };
 

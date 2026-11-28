@@ -59,22 +59,24 @@ void SetRankFlag(__ubuf__ int32_t* ctrlFlagsUB, __gm__ int32_t* buff, int64_t fl
 CATLASS_DEVICE
 void SetRemoteRankFlag(__gm__ int32_t* buff, int64_t flag, uint32_t peerIdx)
 {
-    AscendC::LocalTensor<uint32_t> ubLocal32;
-    ubLocal32.address_.logicPos = static_cast<uint8_t>(AscendC::TPosition::VECOUT);
-    ubLocal32.address_.bufferAddr = reinterpret_cast<uint64_t>(ACLSHMEM_INTERNAL_UB_BUF_START_ADDR);
-    ubLocal32.address_.dataLen = UB_ALIGN_SIZE;
-    AscendC::LocalTensor<uint64_t> ubLocal64;
-    ubLocal64.address_.logicPos = static_cast<uint8_t>(AscendC::TPosition::VECOUT);
-    ubLocal64.address_.bufferAddr = reinterpret_cast<uint64_t>(ACLSHMEM_INTERNAL_UB_BUF_START_ADDR + UB_ALIGN_SIZE);
-    ubLocal64.address_.dataLen = UB_ALIGN_SIZE;
+    // The reserved SHMEM scratch region provides the 128 bytes required by ROCE.
+    auto scratch = reinterpret_cast<__ubuf__ uint8_t*>(ACLSHMEM_INTERNAL_UB_BUF_START_ADDR);
 
     AscendC::GlobalTensor<int64_t> gmTensor;
     gmTensor.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(buff), FLAG_UNIT_INT_NUM);
 
-    auto ptr = shmem_ptr((__gm__ void*)gmTensor.GetPhyAddr(), peerIdx);
-    aclshmemi_roce_write(
-        (__gm__ uint8_t*)ptr, (__gm__ uint8_t*)(gmTensor.GetPhyAddr()), peerIdx, 0, FLAG_UNIT_INT_NUM, ubLocal64,
-        ubLocal32, 0);
+    // Pass a local symmetric address; SHMEM translates it for the target PE.
+    aclshmemx_roce_put_nbi(
+        (__gm__ uint8_t*)gmTensor.GetPhyAddr(), (__gm__ uint8_t*)gmTensor.GetPhyAddr(), scratch, SYNC_UNIT_SIZE,
+        peerIdx, 0);
+    // Keep buff unchanged until FinalizeRemoteRankFlag completes for this peer.
+}
+
+CATLASS_DEVICE
+void FinalizeRemoteRankFlag(uint32_t peerIdx)
+{
+    auto scratch = reinterpret_cast<__ubuf__ uint8_t*>(ACLSHMEM_INTERNAL_UB_BUF_START_ADDR);
+    aclshmemx_roce_quiet(peerIdx, scratch, 0);
 }
 
 CATLASS_DEVICE
@@ -103,14 +105,8 @@ void CheckRankFlag(__ubuf__ int32_t* ctrlFlagsUB, __gm__ int32_t* buff, int64_t 
 CATLASS_DEVICE
 void CheckRemoteRankFlag(__ubuf__ int32_t* ctrlFlagsUB, __gm__ int32_t* buff, int64_t flag, uint32_t peerIdx)
 {
-    AscendC::LocalTensor<uint32_t> ubLocal32;
-    ubLocal32.address_.logicPos = static_cast<uint8_t>(AscendC::TPosition::VECOUT);
-    ubLocal32.address_.bufferAddr = reinterpret_cast<uint64_t>(ACLSHMEM_INTERNAL_UB_BUF_START_ADDR);
-    ubLocal32.address_.dataLen = UB_ALIGN_SIZE;
-    AscendC::LocalTensor<uint64_t> ubLocal64;
-    ubLocal64.address_.logicPos = static_cast<uint8_t>(AscendC::TPosition::VECOUT);
-    ubLocal64.address_.bufferAddr = reinterpret_cast<uint64_t>(ACLSHMEM_INTERNAL_UB_BUF_START_ADDR + UB_ALIGN_SIZE);
-    ubLocal64.address_.dataLen = UB_ALIGN_SIZE;
+    // The reserved SHMEM scratch region provides the 128 bytes required by ROCE.
+    auto scratch = reinterpret_cast<__ubuf__ uint8_t*>(ACLSHMEM_INTERNAL_UB_BUF_START_ADDR);
 
     AscendC::LocalTensor<int64_t> ubTensor;
     AscendC::TBuffAddr ubAddr;
@@ -124,10 +120,10 @@ void CheckRemoteRankFlag(__ubuf__ int32_t* ctrlFlagsUB, __gm__ int32_t* buff, in
     bool isSync = false;
     do {
         AscendC::PipeBarrier<PIPE_ALL>();
-        auto ptr = shmem_ptr((__gm__ void*)gmTensor.GetPhyAddr(), peerIdx);
-        aclshmemi_roce_read(
-            (__gm__ uint8_t*)(gmTensor.GetPhyAddr()), (__gm__ uint8_t*)ptr, peerIdx, 0, FLAG_UNIT_INT_NUM, ubLocal64,
-            ubLocal32, 0);
+        aclshmemx_roce_get_nbi(
+            (__gm__ uint8_t*)gmTensor.GetPhyAddr(), (__gm__ uint8_t*)gmTensor.GetPhyAddr(), scratch, SYNC_UNIT_SIZE,
+            peerIdx, 0);
+        aclshmemx_roce_quiet(peerIdx, scratch, 0);
         AscendC::PipeBarrier<PIPE_ALL>();
         AscendC::DataCopy(ubTensor, gmTensor, FLAG_UNIT_INT_NUM);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID3);
@@ -180,6 +176,12 @@ void CrossRankSync(
             if (rankIdx == rank)
                 continue;
             SetRemoteRankFlag((__gm__ int32_t*)syncAddr, flagData, rankIdx);
+        }
+        // Submit to every peer before waiting; complete all writes before reusing syncAddr.
+        for (uint32_t rankIdx = 0; rankIdx < rankSize; rankIdx++) {
+            if (rankIdx == rank)
+                continue;
+            FinalizeRemoteRankFlag(rankIdx);
         }
     } else if (aivIdx == 0 && coreIdx < rankSize) {
         GM_ADDR syncAddr =
