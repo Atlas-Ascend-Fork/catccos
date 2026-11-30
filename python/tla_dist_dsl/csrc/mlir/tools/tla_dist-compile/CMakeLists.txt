@@ -15,15 +15,9 @@ if(CMAKE_CXX_COMPILER MATCHES "conda" AND EXISTS "/usr/bin/g++")
     "/usr/bin/g++ <FLAGS> <CMAKE_CXX_LINK_FLAGS> <LINK_FLAGS> <OBJECTS> -o <TARGET> <LINK_LIBRARIES>")
 endif()
 
-# Keep the upstream command-line frontend and replace only the pass-manager
-# builder selected by the preprocessor. This avoids maintaining a CATCCOS copy
-# of main.cpp while still compiling tla_dist operations.
-add_executable(TlaDistCompile
-  "${CATLASS_TLA_DSL_ROOT}/csrc/mlir/tools/tla-compile/main.cpp"
-)
-target_compile_definitions(TlaDistCompile PRIVATE
-  buildTlaCompilePassManagers=buildTlaDistCompilePassManagers
-)
+# The CATCCOS driver runs the downstream pipeline and exports launch metadata
+# after lowering, independently of the transformation passes.
+add_executable(TlaDistCompile main.cpp)
 target_include_directories(TlaDistCompile PRIVATE
   "${TLA_DIST_DSL_MLIR_SOURCE_DIR}/include"
   "${CATLASS_TLA_DSL_ROOT}/csrc/mlir/include"

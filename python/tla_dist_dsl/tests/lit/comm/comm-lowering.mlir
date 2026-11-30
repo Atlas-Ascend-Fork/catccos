@@ -22,6 +22,16 @@ module {
     }) : () -> ()
     tla.return
   }
+
+  tla.func @remote_store(%address: i64, %peer: i32, %value: i32) {
+    "tla.vector"() ({
+      %local = tla.inttoptr %address : i64 -> !tla.ptr<i32, gm, 4>
+      %remote = tla_dist.shmem_ptr %local, %peer : !tla.ptr<i32, gm, 4> -> !tla.ptr<i32, gm, 4>
+      %remote_addr = tla.ptrtoint %remote : !tla.ptr<i32, gm, 4> -> i64
+      tla.arch.store_bypass_dcache %remote_addr, %value
+    }) : () -> ()
+    tla.return
+  }
 }
 
 // The declarations prove that every CATCCOS operation selected its intended
@@ -38,3 +48,7 @@ module {
 // CHECK: hivm.hir.set_ctrl false at ctrl[6]
 // CHECK: call @shmem_barrier_all_vec()
 // CHECK-NOT: tla_dist.
+
+// CHECK-LABEL: func.func @remote_store(
+// CHECK: %[[REMOTE:[a-zA-Z0-9_]+]] = call @shmem_ptr_addr({{.*}}) : (i64, i32) -> i64
+// CHECK: call @_mlir_ciface_tla_store_bypass_dcache_i32(%[[REMOTE]], {{.*}}) : (i64, i32) -> ()

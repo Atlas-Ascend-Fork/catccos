@@ -47,7 +47,6 @@ if(BISHENGIR_BUILD_TEMPLATE)
       "-I${TLA_DIST_DSL_SHMEM_ROOT}/src"
       "-I${TLA_DIST_DSL_SHMEM_ROOT}/src/device"
       --cce-enable-print
-      --cce-aicore-arch=dav-c310-vec
     )
     if(core_type STREQUAL "mix_aiv")
       # These are plain C ABI helper definitions, not a mixed kernel entry.
@@ -58,9 +57,9 @@ if(BISHENGIR_BUILD_TEMPLATE)
       list(APPEND bisheng_args -D__CCE_AICORE_ENABLE_MIX__=1
            -DTLA_DIST_REQUIRE_MIX_SYNC)
     elseif(NOT core_type STREQUAL "aiv")
-      message(FATAL_ERROR "Unsupported TLA_DIST vector core type: ${core_type}")
+      message(FATAL_ERROR "Unsupported TLA_DIST device core type: ${core_type}")
     endif()
-    list(APPEND bisheng_args -std=c++17 -o "${output}")
+    list(APPEND bisheng_args --cce-aicore-arch=dav-c310-vec -std=c++17 -o "${output}")
 
     add_custom_command(
       OUTPUT "${output}"
@@ -84,14 +83,17 @@ if(BISHENGIR_BUILD_TEMPLATE)
 
   set(_tla_dist_bc_package_dir "${TLA_DIST_PYTHON_OUTPUT_DIR}/bc")
   set(_tla_dist_base_dir "${CMAKE_CURRENT_BINARY_DIR}/base")
-  set(_tla_dist_base_aic "${_tla_dist_base_dir}/meta_op.aic.c310.bc")
-  set(_tla_dist_base_aiv "${_tla_dist_base_dir}/meta_op.aiv.c310.bc")
+  set(_tla_dist_base_outputs
+    "${_tla_dist_base_dir}/meta_op.aic.c310.bc"
+    "${_tla_dist_base_dir}/meta_op.aiv.c310.bc"
+    "${_tla_dist_base_dir}/meta_op.aic.icache.c310.bc"
+    "${_tla_dist_base_dir}/meta_op.aiv.icache.c310.bc")
   file(GLOB_RECURSE _tla_dist_base_sources CONFIGURE_DEPENDS
     "${CATLASS_TLA_DSL_ROOT}/csrc/mlir/bc/*.cpp"
     "${CATLASS_TLA_DSL_ROOT}/csrc/mlir/bc/*.h"
     "${TLA_DIST_CATLASS_INCLUDE_DIR}/*.hpp")
   add_custom_command(
-    OUTPUT "${_tla_dist_base_aic}" "${_tla_dist_base_aiv}"
+    OUTPUT ${_tla_dist_base_outputs}
     COMMAND "${Python3_EXECUTABLE}"
             "${TLA_DIST_DSL_ROOT}/tools/build_base_bitcode.py"
             --catlass-dsl-root "${CATLASS_TLA_DSL_ROOT}"
@@ -104,88 +106,44 @@ if(BISHENGIR_BUILD_TEMPLATE)
       "${TLA_DIST_BISHENG_TOOL}"
       ${_tla_dist_base_sources}
     VERBATIM)
-  add_custom_target(tla_dist_base_bitcode
-    DEPENDS "${_tla_dist_base_aic}" "${_tla_dist_base_aiv}")
-  set(_tla_dist_linked_aiv
-      "${CMAKE_CURRENT_BINARY_DIR}/meta_op.tla_dist.aiv.c310.bc")
-  set(_tla_dist_linked_mix_aiv
-      "${CMAKE_CURRENT_BINARY_DIR}/meta_op.tla_dist.mix_aiv.c310.bc")
-  # A mixed HIVMC invocation has exactly one template slot per core type. Link
-  # the communication device functions into the regular AIV template before
-  # packaging; passing SHMEM as a third comma-separated bitcode file leaves it
-  # outside the mixed AIV slot and produces undefined symbols.
+  add_custom_target(tla_dist_base_bitcode DEPENDS ${_tla_dist_base_outputs})
+
+  # HIVMC takes one template per core. Each AIV variant needs the SHMEM
+  # implementation for its launch mode (pure AIV or the AIV half of MIX).
+  function(tla_dist_link_aiv_templates kind shmem_bitcode)
+    foreach(suffix "" ".icache")
+      set(base "${_tla_dist_base_dir}/meta_op.aiv${suffix}.c310.bc")
+      set(linked "${CMAKE_CURRENT_BINARY_DIR}/meta_op.tla_dist.${kind}${suffix}.c310.bc")
+      set(packaged "${_tla_dist_bc_package_dir}/meta_op.${kind}${suffix}.c310.bc")
+      add_custom_command(
+        OUTPUT "${linked}" "${packaged}"
+        COMMAND "${TLA_DIST_LLVM_LINK_TOOL}" "${base}" "${shmem_bitcode}" -o "${linked}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${_tla_dist_bc_package_dir}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${linked}" "${packaged}"
+        DEPENDS tla_dist_base_bitcode tla_dist_shmem_vector_bitcode "${base}" "${shmem_bitcode}"
+        VERBATIM)
+      list(APPEND outputs "${linked}" "${packaged}")
+    endforeach()
+    add_custom_target(tla_dist_linked_${kind}_bitcode DEPENDS ${outputs})
+  endfunction()
+
+  tla_dist_link_aiv_templates(aiv "${TLA_DIST_AIV_BITCODE}")
+  tla_dist_link_aiv_templates(mix_aiv "${TLA_DIST_MIX_AIV_BITCODE}")
+
+  set(_tla_dist_copy_inputs
+    "${_tla_dist_base_dir}/meta_op.aic.c310.bc"
+    "${_tla_dist_base_dir}/meta_op.aic.icache.c310.bc"
+    "${TLA_DIST_AIV_BITCODE}" "${TLA_DIST_MIX_AIV_BITCODE}")
+  foreach(input IN LISTS _tla_dist_copy_inputs)
+    get_filename_component(name "${input}" NAME)
+    list(APPEND _tla_dist_copy_outputs "${_tla_dist_bc_package_dir}/${name}")
+  endforeach()
   add_custom_command(
-    OUTPUT "${_tla_dist_linked_aiv}"
-    COMMAND "${TLA_DIST_LLVM_LINK_TOOL}"
-            "${_tla_dist_base_aiv}"
-            "${TLA_DIST_AIV_BITCODE}"
-            -o "${_tla_dist_linked_aiv}"
-    DEPENDS
-      tla_dist_base_bitcode
-      tla_dist_shmem_vector_bitcode
-      "${_tla_dist_base_aiv}"
-      "${TLA_DIST_AIV_BITCODE}"
-    VERBATIM
-  )
-  add_custom_target(tla_dist_linked_aiv_bitcode DEPENDS "${_tla_dist_linked_aiv}")
-  add_custom_command(
-    OUTPUT "${_tla_dist_linked_mix_aiv}"
-    COMMAND "${TLA_DIST_LLVM_LINK_TOOL}"
-            "${_tla_dist_base_aiv}"
-            "${TLA_DIST_MIX_AIV_BITCODE}"
-            -o "${_tla_dist_linked_mix_aiv}"
-    DEPENDS
-      tla_dist_base_bitcode
-      tla_dist_shmem_vector_bitcode
-      "${_tla_dist_base_aiv}"
-      "${TLA_DIST_MIX_AIV_BITCODE}"
-    VERBATIM
-  )
-  add_custom_target(tla_dist_linked_mix_aiv_bitcode
-    DEPENDS "${_tla_dist_linked_mix_aiv}")
-  set(_tla_dist_packaged_base_aic
-      "${_tla_dist_bc_package_dir}/meta_op.aic.c310.bc")
-  set(_tla_dist_packaged_base_aiv
-      "${_tla_dist_bc_package_dir}/meta_op.aiv.c310.bc")
-  set(_tla_dist_packaged_aiv "${_tla_dist_bc_package_dir}/shmem.aiv.c310.bc")
-  set(_tla_dist_packaged_base_mix_aiv
-      "${_tla_dist_bc_package_dir}/meta_op.mix_aiv.c310.bc")
-  set(_tla_dist_packaged_mix_aiv
-      "${_tla_dist_bc_package_dir}/shmem.mix_aiv.c310.bc")
-  add_custom_command(
-    OUTPUT
-      "${_tla_dist_packaged_base_aic}"
-      "${_tla_dist_packaged_base_aiv}"
-      "${_tla_dist_packaged_aiv}"
-      "${_tla_dist_packaged_base_mix_aiv}"
-      "${_tla_dist_packaged_mix_aiv}"
+    OUTPUT ${_tla_dist_copy_outputs}
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_tla_dist_bc_package_dir}"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${_tla_dist_base_aic}" "${_tla_dist_packaged_base_aic}"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${_tla_dist_linked_aiv}" "${_tla_dist_packaged_base_aiv}"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${TLA_DIST_AIV_BITCODE}" "${_tla_dist_packaged_aiv}"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${_tla_dist_linked_mix_aiv}" "${_tla_dist_packaged_base_mix_aiv}"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${TLA_DIST_MIX_AIV_BITCODE}" "${_tla_dist_packaged_mix_aiv}"
-    DEPENDS
-      tla_dist_base_bitcode
-      tla_dist_shmem_vector_bitcode
-      tla_dist_linked_aiv_bitcode
-      tla_dist_linked_mix_aiv_bitcode
-      "${_tla_dist_base_aic}"
-      "${_tla_dist_linked_aiv}"
-      "${TLA_DIST_AIV_BITCODE}"
-      "${_tla_dist_linked_mix_aiv}"
-      "${TLA_DIST_MIX_AIV_BITCODE}"
-  )
-  add_custom_target(tla_dist_shmem_bitcode
-    DEPENDS
-      "${_tla_dist_packaged_base_aic}"
-      "${_tla_dist_packaged_base_aiv}"
-      "${_tla_dist_packaged_aiv}"
-      "${_tla_dist_packaged_base_mix_aiv}"
-      "${_tla_dist_packaged_mix_aiv}")
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_tla_dist_copy_inputs} "${_tla_dist_bc_package_dir}"
+    DEPENDS tla_dist_base_bitcode tla_dist_shmem_vector_bitcode ${_tla_dist_copy_inputs}
+    VERBATIM)
+  add_custom_target(tla_dist_shmem_bitcode DEPENDS ${_tla_dist_copy_outputs})
+  add_dependencies(tla_dist_shmem_bitcode tla_dist_linked_aiv_bitcode tla_dist_linked_mix_aiv_bitcode)
 endif()

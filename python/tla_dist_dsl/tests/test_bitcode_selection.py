@@ -1,3 +1,11 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This file is a part of the CANN Open Software.
+# Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
 """Check template selection without importing native Catlass extensions."""
 
 from __future__ import annotations
@@ -40,6 +48,7 @@ class BitcodeSelectionTests(unittest.TestCase):
                 and node.name
                 in {
                     "_project_root",
+                    "_find_base_template",
                     "_resolve_base_bitcode",
                     "_bitcode_fingerprint",
                     "_catccos_execution_hooks",
@@ -47,7 +56,15 @@ class BitcodeSelectionTests(unittest.TestCase):
             ],
             type_ignores=[],
         )
+        self.execution = SimpleNamespace(
+            _run_tla_lowering_to_mlir=None,
+            resolve_bridge_extension_path=None,
+            _resolve_hivm_template_bitcode=None,
+            _create_stamped_hivmc_input=None,
+            _cache_key=lambda **kwargs: kwargs["tlair_mlir"],
+        )
         self.scope = {
+            "_execution": self.execution,
             "__file__": str(self.package / "compiler.py"),
             "Path": Path,
             "os": os,
@@ -113,17 +130,10 @@ class BitcodeSelectionTests(unittest.TestCase):
         self.assertEqual(self.resolve("aic"), aic)
         self.assertEqual(self.resolve("aiv"), aiv)
         mixed = Path(self.write(bc / "meta_op.mix_aiv.c310.bc"))
-        execution = SimpleNamespace(
-            _run_tla_lowering_to_mlir=None,
-            resolve_bridge_extension_path=None,
-            _resolve_hivm_template_bitcode=None,
-            _cache_key=lambda **kwargs: kwargs["tlair_mlir"],
-        )
-        self.scope["_execution"] = execution
         with self.scope["_catccos_execution_hooks"]():
 
             def key(mode):
-                return execution._cache_key(compile_option=Runtime(mode, f"{mode}.c310"), tlair_mlir="kernel")
+                return self.execution._cache_key(compile_option=Runtime(mode, f"{mode}.c310"), tlair_mlir="kernel")
 
             initial_aic = key("aic")
             initial_aiv = key("aiv")
@@ -131,24 +141,46 @@ class BitcodeSelectionTests(unittest.TestCase):
             self.assertNotEqual(key("aic"), initial_aic)
             self.assertEqual(key("aiv"), initial_aiv)
 
+    def test_prefetch_cache_tracks_mixed_icache_before_core_assignment(self):
+        bc = self.package / "bc"
+        aiv = self.write(bc / "meta_op.aiv.c310.bc")
+        self.assertEqual(self.resolve("aiv"), aiv)
+        mixed_icache = Path(self.write(bc / "meta_op.mix_aiv.icache.c310.bc"))
+        with self.scope["_catccos_execution_hooks"]():
+
+            def key(ir):
+                return self.execution._cache_key(compile_option=Runtime("aiv", "aiv.c310"), tlair_mlir=ir)
+
+            prefetch = '"tla.arch.icache_prefetch"()'
+            before = key(prefetch)
+            normal = key("kernel")
+            mixed_icache.write_bytes(b"updated mixed AIV prefetch bitcode")
+            self.assertNotEqual(before, key(prefetch))
+            self.assertEqual(normal, key("kernel"))
+
     def test_execution_hook_accepts_catlass_variant_keyword(self):
         bc = self.package / "bc"
         aic = self.write(bc / "meta_op.aic.c310.bc")
         mixed = self.write(bc / "meta_op.mix_aiv.c310.bc")
-        original = object()
-        execution = SimpleNamespace(
-            _run_tla_lowering_to_mlir=None,
-            resolve_bridge_extension_path=None,
-            _resolve_hivm_template_bitcode=original,
-            _cache_key=None,
-        )
-        self.scope["_execution"] = execution
+        execution = self.execution
+        original = execution._resolve_hivm_template_bitcode
         with self.scope["_catccos_execution_hooks"]():
             runtime = Runtime("mix", "aic.c310")
             self.assertEqual(
                 execution._resolve_hivm_template_bitcode(runtime, variant="normal"),
                 f"{aic},{mixed}",
             )
+            aic_icache = self.write(bc / "meta_op.aic.icache.c310.bc")
+            mixed_icache = self.write(bc / "meta_op.mix_aiv.icache.c310.bc")
+            for cores, expected in (
+                ({"aic"}, f"{aic_icache},{mixed}"),
+                ({"aiv"}, f"{aic},{mixed_icache}"),
+                ({"aic", "aiv"}, f"{aic_icache},{mixed_icache}"),
+            ):
+                with self.subTest(cores=cores):
+                    self.assertEqual(
+                        execution._resolve_hivm_template_bitcode(runtime, icache_cores=frozenset(cores)), expected
+                    )
             with self.assertRaisesRegex(RuntimeError, "print.*is not built"):
                 execution._resolve_hivm_template_bitcode(runtime, variant="print")
         self.assertIs(execution._resolve_hivm_template_bitcode, original)
@@ -156,16 +188,9 @@ class BitcodeSelectionTests(unittest.TestCase):
     def test_execution_hook_preserves_explicit_print_bitcode_override(self):
         explicit = self.write(self.root / "custom-print-with-shmem.bc")
         os.environ["TLA_DIST_DSL_BASE_BITCODE"] = explicit
-        execution = SimpleNamespace(
-            _run_tla_lowering_to_mlir=None,
-            resolve_bridge_extension_path=None,
-            _resolve_hivm_template_bitcode=None,
-            _cache_key=None,
-        )
-        self.scope["_execution"] = execution
         with self.scope["_catccos_execution_hooks"]():
             self.assertEqual(
-                execution._resolve_hivm_template_bitcode(Runtime("mix", "aic.c310"), variant="print"),
+                self.execution._resolve_hivm_template_bitcode(Runtime("mix", "aic.c310"), variant="print"),
                 explicit,
             )
 

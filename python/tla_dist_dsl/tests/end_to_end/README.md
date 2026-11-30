@@ -1,7 +1,7 @@
 # Communication API end-to-end tests
 
 These tests compile CATCCOS DSL kernels, launch them on NPUs in Ascend 950PR&950DT products,
-and compare every rank's FP32 output with an exact CPU reference. No compiler,
+and compare every rank's FP32/BF16 output with an exact CPU reference. No compiler,
 device operation or SHMEM call is mocked.
 
 `test_remote_copy_mte.py`, `test_remote_copy_udma.py`, and
@@ -42,6 +42,10 @@ Coverage:
 - Device `barrier_all()` visibility: a ring PUT is read back with GET inside
   the same kernel over three rounds, with two participating AIVs per rank.
 - Source preservation and destination padding guards.
+- Remote Int32 stores to the local PE and a directly mapped peer.
+- BF16 GET/PUT on all four routes, including odd tail columns, dynamic row
+  strides and compact UB→GM PUT. BF16 results are compared as 16-bit words to
+  verify signed zeros, subnormals, infinities and NaN payloads without rounding.
 
 Ordinary single-process pytest runs skip this directory before importing NPU
 dependencies. Distributed runs skip if native bindings, SHMEM, the compiler or
@@ -75,7 +79,7 @@ hardware core barrier template used by the fused example. Only sub-block 0
 copies data; both AIVs join every device barrier.
 
 MTE atomic PUT tests require P2P DMA_ADD support between the selected devices.
-All 27 MTE cases run, including three atomic PUT copy geometries and the PUT
+All 37 MTE cases run, including three atomic PUT copy geometries and the PUT
 variant of the atomic-state reset test.
 
 Build CATCCOS with `build.sh` and install the SHMEM Python package from the

@@ -124,7 +124,7 @@ CATLASS_DEVICE void shmemRemoteGetGmToUb(
     aclshmemi_copy_gm2ub(local, remote, params);
 }
 
-template <typename T>
+template <typename T, bool Compact = false>
 CATLASS_DEVICE void shmemRemotePutUbToGm(
     memref_t<__ubuf__ T, 1>* src, memref_t<__gm__ T, 2>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc,
     int32_t peer)
@@ -140,9 +140,15 @@ CATLASS_DEVICE void shmemRemotePutUbToGm(
     AscendC::LocalTensor<T> local(
         AscendC::TPosition::VECCALC, localAddr(src) + static_cast<uint32_t>(srcOffset * sizeof(T)), elementCount(src));
     AscendC::DataCopyExtParams params(
-        rows, columns * sizeof(T), (srcDesc.stride0 - columns) / (32 / sizeof(T)),
+        rows, columns * sizeof(T), Compact ? 0 : (srcDesc.stride0 - columns) / (32 / sizeof(T)),
         (dstDesc.stride0 - columns) * sizeof(T), 0);
-    aclshmemi_copy_ub2gm(remote, local, params);
+    if constexpr (Compact) {
+        // Compact rows consume exactly blockLen bytes from UB, rather than a
+        // rounded 32B block. GM stride remains byte-addressed in both modes.
+        AscendC::DataCopyPad<T, AscendC::PaddingMode::Compact>(remote, local, params);
+    } else {
+        aclshmemi_copy_ub2gm(remote, local, params);
+    }
 }
 
 extern "C" {
@@ -167,6 +173,12 @@ extern "C" {
 
 REGISTER_SHMEM_REMOTE_COPY(get, Get, Mte, float)
 REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, float)
+REGISTER_SHMEM_REMOTE_COPY(get, Get, Mte, bfloat16_t)
+REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, bfloat16_t)
+REGISTER_SHMEM_REMOTE_COPY(get, Get, Mte, int32_t)
+REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, int32_t)
+REGISTER_SHMEM_REMOTE_COPY(get, Get, Mte, uint32_t)
+REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, uint32_t)
 
 #undef REGISTER_SHMEM_REMOTE_COPY
 
@@ -237,19 +249,32 @@ REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, float)
     aclshmemx_udma_qp_quiet(peer, qp_idx);
 }
 
-[aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_remote_get_gm_row_major_to_ub_row_major_float(
-    memref_t<__gm__ float, 2>* src, memref_t<__ubuf__ float, 1>* dst, DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst),
-    int32_t peer)
-{
-    shmemRemoteGetGmToUb(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), peer);
-}
+#define REGISTER_SHMEM_DIRECT_COPY(T)                                                                                 \
+    [aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_remote_get_gm_row_major_to_ub_row_major_##T(      \
+        memref_t<__gm__ T, 2>* src, memref_t<__ubuf__ T, 1>* dst, DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst),         \
+        int32_t peer)                                                                                                 \
+    {                                                                                                                 \
+        shmemRemoteGetGmToUb(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), peer);                               \
+    }                                                                                                                 \
+    [aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_remote_put_ub_row_major_to_gm_row_major_##T(      \
+        memref_t<__ubuf__ T, 1>* src, memref_t<__gm__ T, 2>* dst, DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst),         \
+        int32_t peer)                                                                                                 \
+    {                                                                                                                 \
+        shmemRemotePutUbToGm(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), peer);                               \
+    }                                                                                                                 \
+    [aicore]                                                                                                          \
+        __attribute__((always_inline)) void _mlir_ciface_shmem_remote_put_ub_row_major_to_gm_row_major_##T##_compact( \
+            memref_t<__ubuf__ T, 1>* src, memref_t<__gm__ T, 2>* dst, DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst),     \
+            int32_t peer)                                                                                             \
+    {                                                                                                                 \
+        shmemRemotePutUbToGm<T, true>(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), peer);                      \
+    }
 
-[aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_remote_put_ub_row_major_to_gm_row_major_float(
-    memref_t<__ubuf__ float, 1>* src, memref_t<__gm__ float, 2>* dst, DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst),
-    int32_t peer)
-{
-    shmemRemotePutUbToGm(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), peer);
-}
+REGISTER_SHMEM_DIRECT_COPY(float)
+REGISTER_SHMEM_DIRECT_COPY(bfloat16_t)
+REGISTER_SHMEM_DIRECT_COPY(int32_t)
+REGISTER_SHMEM_DIRECT_COPY(uint32_t)
+#undef REGISTER_SHMEM_DIRECT_COPY
 
 [aicore] __attribute__((always_inline)) void shmem_barrier_all_vec() { aclshmemx_barrier_all_vec(); }
 

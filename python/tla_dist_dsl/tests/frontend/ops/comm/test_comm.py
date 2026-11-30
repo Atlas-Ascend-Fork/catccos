@@ -9,21 +9,23 @@
 """Frontend contracts for remote_copy routes, transports and event IDs."""
 
 # Native-dependent imports must follow the importorskip check.
-# ruff: noqa: E402
 
 from __future__ import annotations
 
 import inspect
 
-import catccos  # noqa: F401
 import pytest
 
-mlir_ir = pytest.importorskip("catlass._mlir.ir")
-from catccos import tla_dist
-from catccos.tla_dist import _comm
+import catccos  # noqa: F401
+
+pytest.importorskip("catlass._mlir.ir")
 from catlass import _tla_type_bridge, tla
+from catlass._mlir import ir as mlir_ir
 from catlass.execution_lowering import TlaLoweringError
 from catlass.runtime import TlaCoreAPIError
+
+from catccos import tla_dist
+from catccos.tla_dist import _comm
 
 
 def _tensor(dtype=tla.Float32, space=tla.AddressSpace.gm, layout=tla.arch.RowMajor, stride=None):
@@ -77,11 +79,14 @@ def _copy_line(text):
 
 
 def test_public_communication_exports():
-    for op in (tla_dist.remote_copy, tla_dist.barrier_all):
+    for op in (tla_dist.remote_copy, tla_dist.barrier_all, tla_dist.quiet, tla_dist.shmem_ptr):
         assert op.__name__ in tla_dist.__all__
         assert getattr(tla_dist, op.__name__) is op
+    assert "arch" in tla_dist.__all__
+    assert tla_dist.arch is tla.arch
     assert not hasattr(tla_dist, "comm")
     assert not hasattr(tla_dist, "remote_get_gm_to_gm")
+    assert not hasattr(tla_dist, "remote_store_bypass")
     assert tla_dist.fp32 is tla.Float32
     assert tla_dist.params.CopyUbToGmParams is tla.params.CopyUbToGmParams
     assert tla_dist.params.AtomicMode is tla.params.AtomicMode
@@ -325,12 +330,58 @@ def test_invalid_operands_are_rejected(kwargs, message):
         assert _ir(params=tla_dist.params.CopyParams(mode="get"), **kwargs)
 
 
-@pytest.mark.parametrize("dtype", [tla.Float16, tla.BFloat16, tla.Int8, tla.Int16, tla.Int32])
-def test_only_fp32_data_is_supported(dtype):
-    with pytest.raises(TlaLoweringError, match="only f32"):
+@pytest.mark.parametrize("dtype", [tla.Float16, tla.Int8, tla.Int16])
+def test_unsupported_data_types_are_rejected(dtype):
+    with pytest.raises(TlaLoweringError, match="only bf16, f32, i32 and ui32"):
         assert _ir(
             params=tla_dist.params.CopyParams(mode="get"), src=_tensor(dtype), dst=_tensor(dtype), scratch_dtype=dtype
         )
+
+
+@pytest.mark.parametrize("dtype", [tla.BFloat16, tla.Int32, tla.UInt32])
+@pytest.mark.parametrize("route", ["get", "put", "gm_to_gm"])
+def test_typed_remote_copy_routes(dtype, route):
+    src_space = tla.AddressSpace.ub if route == "put" else tla.AddressSpace.gm
+    dst_space = tla.AddressSpace.ub if route == "get" else tla.AddressSpace.gm
+    text = _ir(
+        src=_tensor(dtype, src_space),
+        dst=_tensor(dtype, dst_space),
+        scratch=route == "gm_to_gm",
+        event_id=2 if route == "gm_to_gm" else None,
+        scratch_dtype=dtype,
+        params=tla_dist.params.CopyParams(mode="put" if route == "put" else "get"),
+    )
+    assert '"tla_dist.remote_copy"' in text
+
+
+@pytest.mark.parametrize("dtype", [tla.BFloat16, tla.Float32, tla.Int32, tla.UInt32])
+def test_compact_put(dtype):
+    text = _ir(
+        src=_tensor(dtype, tla.AddressSpace.ub),
+        dst=_tensor(dtype),
+        scratch=False,
+        event_id=None,
+        params=tla_dist.params.CopyParams(compact=True),
+    )
+    assert "compact" in _copy_line(text)
+
+
+def test_compact_rejects_other_routes():
+    error = pytest.raises(TlaLoweringError, _ir, params=tla_dist.params.CopyParams(mode="get", compact=True))
+    assert error.match("compact requires UB -> GM")
+
+
+@pytest.mark.parametrize("dtype", [tla.BFloat16, tla.Int32])
+def test_non_fp32_atomic_add_is_not_enabled_by_copy_extension(dtype):
+    error = pytest.raises(
+        TlaLoweringError,
+        _ir,
+        src=_tensor(dtype),
+        dst=_tensor(dtype),
+        scratch_dtype=dtype,
+        params=tla_dist.params.CopyParams(mode="get", atomic_mode=tla.params.AtomicMode.ADD),
+    )
+    assert error.match("atomic ADD currently requires f32")
 
 
 @pytest.mark.parametrize("mode", ["get", "put"])
@@ -360,6 +411,9 @@ def test_atomic_add_requires_gm_destination():
         (tla_dist.params.CopyParams(wqe_pipe="s"), "only supported for UDMA"),
         (tla_dist.params.CopyParams(transport="udma", wqe_pipe="bad"), "wqe_pipe must be"),
         (tla_dist.params.CopyParams(transport="rdma", atomic_mode=tla.params.AtomicMode.ADD), "only supported for MTE"),
+        (tla_dist.params.CopyParams(compact=1), "compact must be a bool"),
+        (tla_dist.params.CopyParams(compact=True, transport="rdma"), "only supported for MTE"),
+        (tla_dist.params.CopyParams(compact=True, atomic_mode=tla.params.AtomicMode.ADD), "does not support atomic"),
     ],
 )
 def test_invalid_params_are_rejected(params, message):

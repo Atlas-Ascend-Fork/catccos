@@ -1,8 +1,17 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This file is a part of the CANN Open Software.
+# Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
 """Launch ABI regressions runnable without MLIR, pytest, or an NPU."""
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -211,6 +220,11 @@ class LaunchAbiTests(unittest.TestCase):
 
             def run(command, **kwargs):
                 output.write_text(module, encoding="utf-8")
+                metadata_option = next(arg for arg in command if arg.startswith("--tla-dist-runtime-metadata="))
+                metadata = self.bridge.KernelRuntimeMetadata(
+                    entrypoint="kernel", kernel_mode="mix", aiv_subblock_count=2
+                )
+                Path(metadata_option.split("=", 1)[1]).write_text(json.dumps(metadata.to_dict()), encoding="utf-8")
                 self.assertIn("--mlir-print-ir-before-all", command)
                 return SimpleNamespace(stderr="pass dump")
 
@@ -229,6 +243,35 @@ class LaunchAbiTests(unittest.TestCase):
             self.assertEqual(result.ub_dynamic_base, -1)
             self.assertEqual(result.pass_ir_dump, "pass dump")
             self.assertIs(result.kernel_abi, kernel_abi)
+            self.assertEqual(result.runtime_metadata.entrypoint, "kernel")
+            self.assertEqual(result.runtime_metadata.kernel_mode, "mix")
+            self.assertEqual(result.runtime_metadata.aiv_subblock_count, 2)
+
+    def test_cli_lowering_rejects_missing_stale_or_mismatched_runtime_metadata(self):
+        import tempfile
+
+        for mode in ("missing", "stale", "mismatched"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "lowered.mlir"
+                metadata_path = output.with_suffix(".runtime.json")
+                metadata = self.bridge.KernelRuntimeMetadata(entrypoint="other" if mode == "mismatched" else "kernel")
+                if mode == "stale":
+                    metadata_path.write_text(json.dumps(metadata.to_dict()), encoding="utf-8")
+
+                def run(command, *, output=output, mode=mode, metadata_path=metadata_path, metadata=metadata, **kwargs):
+                    output.write_text("module {}", encoding="utf-8")
+                    if mode == "mismatched":
+                        metadata_path.write_text(json.dumps(metadata.to_dict()), encoding="utf-8")
+                    return SimpleNamespace(stderr="")
+
+                with (
+                    patch.object(self.bridge, "resolve_tla_dist_compile", return_value=Path("/compiler")),
+                    patch.object(self.bridge.subprocess, "run", side_effect=run),
+                    self.assertRaisesRegex(self.bridge.TlaKernelCompileError, "runtime metadata"),
+                ):
+                    self.bridge.lower_tlair_to_mlir_cli(
+                        tlair_mlir="module {}", kernel_abi=self.abi(["i32"]), mlir_path=output
+                    )
 
 
 if __name__ == "__main__":

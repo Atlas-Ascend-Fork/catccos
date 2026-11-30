@@ -60,3 +60,6 @@ best_result_sorted.csv
 .claude
 CLAUDE.md
 /oat_reports/
+
+# Shared DSL benchmark artifacts
+/python/tla_dist_dsl/artifacts/

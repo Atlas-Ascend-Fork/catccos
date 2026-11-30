@@ -43,6 +43,21 @@ class CopyCase:
     atomic: bool = False
     reset_atomic: bool = False
     repeats: int = 2
+    bf16: bool = False
+    compact: bool = False
+
+
+@tla.kernel
+def remote_store_word(dst: tla.Tensor, rank: tla.Int32, peer: tla.Int32, count: tla.Int32):
+    with tla.cube():
+        tla.pipe_barrier(tla.pipes.ALL)
+    with tla.vector():
+        if tla.arch.sub_block_idx() == 0:
+            row = dst.ptr + rank * 16
+            remote = tla_dist.shmem_ptr(row, peer)
+            tla.arch.store_bypass_dcache(remote, count)
+            tla.arch.store_bypass_dcache(tla_dist.shmem_ptr(row + 1, rank), -count)
+            tla.arch.store_bypass_dcache(remote + 2, count)
 
 
 @tla.kernel
@@ -52,9 +67,11 @@ def remote_copy(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Con
     tile_shape = tla.make_shape(case.rows, case.columns)
     src = tla.tile_view(src, tile_shape, tla.make_coord(0, 0))
     dst = tla.tile_view(dst, tile_shape, tla.make_coord(0, 0))
-    # Each FP32 UB row occupies whole 32-byte blocks, including tail columns.
-    padded_columns = ((case.columns + 7) // 8) * 8
-    scratch_ptr = tla.allocate(case.rows * padded_columns, tla.Float32, tla.AddressSpace.ub, 32)
+    dtype = tla.BFloat16 if case.bf16 else tla.Float32
+    per_block = 16 if case.bf16 else 8
+    padded_columns = case.columns if case.compact else ((case.columns + per_block - 1) // per_block) * per_block
+    scratch_elements = (case.rows * padded_columns + per_block - 1) // per_block * per_block
+    scratch_ptr = tla.allocate(scratch_elements, dtype, tla.AddressSpace.ub, 32)
     scratch = tla.make_tensor(
         scratch_ptr,
         tla.make_layout(
@@ -65,10 +82,11 @@ def remote_copy(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Con
         ),
     )
     if tla.const_expr(case.route != "gm_to_gm"):
-        submit = tla.flag("copy_submit", tla.arch.MTE2, tla.arch.MTE3, id=0)
-    complete = tla.flag("copy_complete", tla.arch.MTE3, tla.arch.MTE2, id=0)
+        submit = tla.flag("copy_submit", tla.pipes.MTE2, tla.pipes.MTE3, id=0)
+    complete = tla.flag("copy_complete", tla.pipes.MTE3, tla.pipes.MTE2, id=0)
     params = tla_dist.params.CopyParams(
         mode=case.mode,
+        compact=case.compact,
         atomic_mode=tla_dist.params.AtomicMode.ADD if case.atomic else tla_dist.params.AtomicMode.NONE,
     )
     # Select the same mixed-kernel hardware barrier path as the fused example.
@@ -93,7 +111,19 @@ def remote_copy(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Con
                     tla.wait_flag(submit)
                     tla.copy(dst, scratch)
                 else:
-                    tla.copy(scratch, src)
+                    if tla.const_expr(case.compact):
+                        # Load the contiguous packet once, then expose tight UB
+                        # rows to compact PUT; ordinary GM->UB pads each row.
+                        flat_layout = tla.make_layout(
+                            tla.make_shape(1, case.rows * case.columns),
+                            tla.make_stride(case.rows * case.columns, 1),
+                            layoutTag=tla.arch.RowMajor,
+                        )
+                        flat_src = tla.make_tensor(src.ptr, flat_layout)
+                        flat_ub = tla.make_tensor(scratch_ptr, flat_layout)
+                        tla.copy(flat_ub, flat_src)
+                    else:
+                        tla.copy(scratch, src)
                     tla.set_flag(submit)
                     tla.wait_flag(submit)
                     tla_dist.remote_copy(dst, scratch, params, peer=peer)
@@ -135,7 +165,7 @@ def barrier_visibility(
             layoutTag=tla.arch.RowMajor,
         ),
     )
-    complete = tla.flag("barrier_complete", tla.arch.MTE3, tla.arch.MTE2, id=0)
+    complete = tla.flag("barrier_complete", tla.pipes.MTE3, tla.pipes.MTE2, id=0)
     tile_shape = tla.make_shape(case.rows, case.columns)
     with tla.cube():
         tla.pipe_barrier(tla.pipes.ALL)
@@ -176,7 +206,31 @@ def _tensor(runtime, tensor, dynamic):
     return result.mark_layout_dynamic() if dynamic else result
 
 
-def _source(runtime, rank, rows, columns):
+def _source(runtime, rank, rows, columns, bf16=False):
+    if bf16:
+        # Raw bits include signed zero, subnormals, infinities and NaN payloads.
+        patterns = runtime.torch.tensor(
+            [
+                0,
+                0x8000,
+                0x3F80,
+                0xBF80,
+                1,
+                0x007F,
+                0x0080,
+                0x7F7F,
+                0xFF7F,
+                0x7F80,
+                0xFF80,
+                0x7FC1,
+                0xFFD5,
+                0x3F81,
+                0x1234,
+            ],
+            dtype=runtime.torch.int32,
+        ).to(runtime.torch.int16)
+        indices = (runtime.torch.arange(rows * columns) + rank * 3) % len(patterns)
+        return patterns[indices].view(runtime.torch.bfloat16).reshape(rows, columns)
     # Exact integer FP32 values distinguish rank, row and column permutations.
     return runtime.torch.arange(rows * columns, dtype=runtime.torch.float32).reshape(rows, columns) + 256 * rank
 
@@ -185,10 +239,11 @@ def _run_copy(runtime, allocate, geometry, case):
     error = None
     try:
         rows, columns, src_stride, dst_stride, dynamic = geometry
-        source = allocate((rows, src_stride))
-        destination = allocate((rows, dst_stride))
+        dtype = runtime.torch.bfloat16 if case.bf16 else runtime.torch.float32
+        source = allocate((rows, src_stride), dtype)
+        destination = allocate((rows, dst_stride), dtype)
         source.fill_(SENTINEL)
-        source[:, :columns].copy_(_source(runtime, runtime.rank, rows, columns))
+        source[:, :columns].copy_(_source(runtime, runtime.rank, rows, columns, case.bf16))
         destination.fill_(SENTINEL)
         destination[:, :columns].fill_(INITIAL)
         args = (
@@ -207,14 +262,39 @@ def _run_copy(runtime, allocate, geometry, case):
     # GET pulls from the next rank; PUT receives the previous rank's data.
     is_get = case.mode == "get" or case.route == "gm_to_ub"
     source_rank = (runtime.rank + (1 if is_get else -1)) % runtime.world_size
-    expected = runtime.torch.full((rows, dst_stride), SENTINEL)
-    values = _source(runtime, source_rank, rows, columns)
+    expected = runtime.torch.full((rows, dst_stride), SENTINEL, dtype=dtype)
+    values = _source(runtime, source_rank, rows, columns, case.bf16)
     expected[:, :columns] = INITIAL + 2 * values if case.atomic and not case.reset_atomic else values
+    if case.bf16:
+        destination = destination.view(runtime.torch.int16)
+        expected = expected.view(runtime.torch.int16)
     runtime.assert_equal(destination, expected)
     # Detect accidental writes into either the source or the destination padding.
-    expected_source = runtime.torch.full((rows, src_stride), SENTINEL)
-    expected_source[:, :columns] = _source(runtime, runtime.rank, rows, columns)
+    expected_source = runtime.torch.full((rows, src_stride), SENTINEL, dtype=dtype)
+    expected_source[:, :columns] = _source(runtime, runtime.rank, rows, columns, case.bf16)
+    if case.bf16:
+        source = source.view(runtime.torch.int16)
+        expected_source = expected_source.view(runtime.torch.int16)
     runtime.assert_equal(source, expected_source)
+
+
+def _run_remote_store(runtime, allocate):
+    rank = runtime.rank
+    peer = (rank + 1) % runtime.world_size
+    previous = (rank - 1) % runtime.world_size
+    shape = (runtime.world_size, 16)
+    target = allocate(shape, runtime.torch.int32)
+    target.fill_(-1)
+    view = _tensor(runtime, target, dynamic=True)
+    args = view, runtime.dsl.Int32(rank), runtime.dsl.Int32(peer)
+    artifact = runtime.compile(remote_store_word, *args, runtime.dsl.Int32(rank + 1))
+    expected = runtime.torch.full(shape, -1, dtype=runtime.torch.int32)
+    for round_start in (10, 20, 30):
+        runtime.launch(artifact, *args, runtime.dsl.Int32(round_start + rank))
+        expected[previous, 0] = round_start + previous
+        expected[rank, 1] = -(round_start + rank)
+        expected[previous, 2] = round_start + previous
+        runtime.assert_equal(target, expected)
 
 
 def _run_barrier(runtime, allocate):
@@ -296,8 +376,8 @@ class Runtime:
     def allocations(self):
         tensors = []
 
-        def allocate(shape):
-            tensor = self.shmem.symmetric_tensor(shape, self.torch.float32)
+        def allocate(shape, dtype=None):
+            tensor = self.shmem.symmetric_tensor(shape, dtype or self.torch.float32)
             tensors.append(tensor)
             return tensor
 
@@ -396,6 +476,12 @@ def iter_cases():
             geometry,
             CopyCase(*geometry[:2], mode=mode, atomic=True, reset_atomic=True),
         )
+    for layout, geometry in (("odd-tail-static", (5, 13, 24, 32, False)), ("odd-tail-dynamic", (3, 17, 24, 40, True))):
+        for route, mode in (("gm_to_gm", "get"), ("gm_to_gm", "put"), ("gm_to_ub", "get"), ("ub_to_gm", "put")):
+            yield RunCase(f"bf16/{route}/{mode}/{layout}", geometry, CopyCase(*geometry[:2], route, mode, bf16=True))
+    geometry = (5, 13, 13, 24, True)
+    yield RunCase("bf16/compact-put", geometry, CopyCase(*geometry[:2], "ub_to_gm", "put", bf16=True, compact=True))
+    yield RunCase("remote-store-bypass")
     yield RunCase("barrier-visibility")
 
 
@@ -422,7 +508,9 @@ def main():
                 print(f"RUN  {test.name}", flush=True)
             try:
                 with runtime.allocations() as allocate:
-                    if test.case is None:
+                    if test.name == "remote-store-bypass":
+                        _run_remote_store(runtime, allocate)
+                    elif test.case is None:
                         _run_barrier(runtime, allocate)
                     else:
                         _run_copy(runtime, allocate, test.geometry, test.case)

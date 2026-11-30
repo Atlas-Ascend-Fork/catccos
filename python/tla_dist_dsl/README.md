@@ -1,6 +1,6 @@
 # CATCCOS TLA_DIST DSL
 
-This minimal extension provides one end-to-end example for Ascend 950PR&950DT products:
+The Matmul-ReduceScatter example supports Ascend 950PR&950DT products:
 `examples/fusion_ops/matmul_reduce_scatter.py`. For rank `r`, its output is
 `sum(A_p @ B_p for p in ranks)[r * (M / world_size):(r + 1) * (M / world_size), :]`.
 Inputs use matching FP16 or BF16 dtypes and row-major or column-major layouts;
@@ -12,7 +12,7 @@ bitcode, compiler/launch adapter, and SHMEM host lifecycle. The communication
 surface consists of:
 
 - `remote_copy(dst, src, params=None, *, peer, ub_tensor=None, event_id=None)`:
-  asynchronously copy matching RowMajor FP32 tensors. GET resolves `src` on
+  asynchronously copy matching RowMajor tensors. MTE supports BF16, FP32, Int32 and UInt32. GET resolves `src` on
   the peer; PUT resolves `dst` on the peer. Source and destination column
   strides must be provably 1; row padding, dynamic shapes and dynamic row
   strides are supported. Dynamic column strides that cannot be proven to be
@@ -20,8 +20,10 @@ surface consists of:
   GM→GM requires an explicit `CopyParams(mode="get")` or `CopyParams(mode="put")`.
   For GM↔UB, `mode` may be omitted (`None`): GM→UB selects GET and UB→GM
   selects PUT. Explicit GET/PUT values that conflict with a GM↔UB route raise
-  an error. Atomic ADD requires MTE and a GM destination.
-  `CopyParams` adds `mode`, `transport`, `atomic_mode`, the UDMA-only
+  an error. Atomic ADD requires FP32, MTE, and a GM destination.
+  `compact=True` selects byte-packed UB rows for MTE UB→GM PUT and cannot
+  be combined with atomic ADD.
+  `CopyParams` adds `mode`, `transport`, `atomic_mode`, `compact`, the UDMA-only
   `wqe_pipe`, and `qp_idx` to upstream compute parameters. `qp_idx` defaults
   to 0 and selects the RDMA/UDMA queue. It accepts a constant or runtime DSL
   integer; MTE ignores it.
@@ -33,12 +35,15 @@ surface consists of:
   RDMA requires UB scratch and a compile-time integer `event_id`; UDMA accepts neither.
 - `shmem_ptr(ptr, peer)`: translate a pointer into the local SHMEM symmetric
   device heap to the corresponding GM pointer on a world PE. The result
-  retains the pointee dtype, uses byte alignment metadata and can back a tensor
-  view. Call it in the scalar body of `tla.vector()`. The caller must ensure
-  the PE has a directly accessible mapping before invoking the device
-  `aclshmem_ptr` and arrange synchronization for subsequent data accesses.
+  retains the input pointer's pointee dtype and declared byte alignment, and
+  can back a tensor view.
+  To write one Int32 to a peer while bypassing DCache, use
+  `tla.arch.store_bypass_dcache(tla_dist.shmem_ptr(dst, peer), value)`.
+  The translated address must be 4-byte aligned after any pointer arithmetic.
+  Call `shmem_ptr` in the scalar body of `tla.vector()` with a directly
+  accessible peer mapping and arrange synchronization for subsequent accesses.
 
-RDMA and UDMA support GM→GM GET/PUT on AIV and mixed-AIV kernels with explicit
+RDMA and UDMA support FP32 GM→GM GET/PUT on AIV and mixed-AIV kernels with explicit
 synchronization. RDMA availability and backend settings are read from the selected
 SHMEM build configuration. SDMA device compilation reports `device lowering is not implemented`.
 
@@ -51,7 +56,7 @@ the caller waits for all submitted chunks through `quiet`.
 
 | Route / submission | UB scratch | Reserved directions for `event_id` |
 | --- | --- | --- |
-| MTE GM→GM | FP32 staging; rows padded to 32 B | MTE2→MTE3 |
+| MTE GM→GM | Matching dtype; rows padded to 32 B | MTE2→MTE3 |
 | MTE GM↔UB | None | None |
 | RDMA GM→GM / quiet, XSCALE | 128 B control workspace | SCALAR→MTE3, MTE3→SCALAR |
 | RDMA GM→GM / quiet, HNS_1825 | 128 B control workspace | SCALAR→MTE3, MTE3→SCALAR, MTE2→SCALAR |
@@ -80,7 +85,7 @@ remain in flight until `quiet` completes.
 All communication operations require a `tla.vector()` region. For example:
 
 ```python
-copy_done = tla.flag("copy_done", tla.arch.MTE3, tla.arch.MTE2)
+copy_done = tla.flag("copy_done", tla.pipes.MTE3, tla.pipes.MTE2)
 with tla.vector():
     tla_dist.remote_copy(
         dst, src,
@@ -195,7 +200,11 @@ on sequentially by one AIV. UDMA QP APIs require `ACLSHMEM_RELAY_SUPPORT=OFF`;
 the build checks the available SHMEM configuration for this requirement.
 Older installed wheels must be replaced when updating the submodule.
 
-The build emits separate AIV and mixed-AIV templates. The mixed template uses
+The build packages normal and icache templates for AIC, AIV, and mixed AIV.
+`TlaDistCompile` reports which cores issue `tla.arch.icache_prefetch`
+after lowering. The Python compiler selects the icache template for each
+issuing core. A core that only queries prefetch status uses the normal template.
+The mixed AIV template uses
 `-D__CCE_AICORE_ENABLE_MIX__=1` to select SHMEM hardware synchronization through
 `AscendC::SyncAll<true>()` while retaining ordinary AIV code generation and
 plain C ABI exports. The final HIVMC invocation performs mixed-kernel code

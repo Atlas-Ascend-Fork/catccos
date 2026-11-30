@@ -34,7 +34,8 @@ def TlaDist_RemoteCopyOp
                        OptionalAttr<ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<7>]>>:$event_id,
                        StrAttr:$mode, StrAttr:$transport,
                        OptionalAttr<UnitAttr>:$atomic_add,
-                       OptionalAttr<StrAttr>:$wqe_pipe);
+                       OptionalAttr<StrAttr>:$wqe_pipe,
+                       OptionalAttr<UnitAttr>:$compact);
   let assemblyFormat = [{
     $dst `,` $src `,` $peer `,` $qp_idx (`,` $ub_tensor^)? attr-dict
     `:` type($dst) `,` type($src) `,` type($peer) `,` type($qp_idx)

@@ -1,3 +1,11 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This file is a part of the CANN Open Software.
+# Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
 """Out-of-process CATCCOS lowering for ``catlass.execution``.
 
 The Catlass Python bridge and ``TlaDistCompile`` both statically link LLVM/MLIR.
@@ -9,6 +17,7 @@ with it.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -26,6 +35,7 @@ from catlass.compiler_bridge import (
     KernelAbiScalarDescriptor,
     TlaLoweringResult,
 )
+from catlass.compiler_metadata import KernelRuntimeMetadata
 from catlass.execution import TlaKernelCompileError, TlaRuntimeUnavailableError
 
 
@@ -316,6 +326,8 @@ def lower_tlair_to_mlir_cli(
         )
 
     input_path = mlir_path.with_suffix(".tlair.mlir")
+    metadata_path = mlir_path.with_suffix(".runtime.json")
+    metadata_path.unlink(missing_ok=True)
     input_path.write_text(tlair_mlir, encoding="utf-8")
     command = [
         str(compiler),
@@ -323,6 +335,7 @@ def lower_tlair_to_mlir_cli(
         "--emit=mlir",
         "-o",
         str(mlir_path),
+        f"--tla-dist-runtime-metadata={metadata_path}",
     ]
     print_requested = bool(compile_option is not None and compile_option.print_ir)
     if print_requested:
@@ -350,6 +363,18 @@ def lower_tlair_to_mlir_cli(
     if not mlir_path.is_file():
         raise TlaKernelCompileError(f"TlaDistCompile completed without producing lowered MLIR at {mlir_path}")
     lowered_mlir = mlir_path.read_text(encoding="utf-8")
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        if not isinstance(metadata, dict):
+            raise ValueError("expected a JSON object")
+        cores = metadata.pop("icache_prefetch_cores", [])
+        if not isinstance(cores, list) or any(core not in ("aic", "aiv") for core in cores):
+            raise ValueError("invalid icache_prefetch_cores")
+        runtime_metadata = KernelRuntimeMetadata.from_dict(metadata)
+    except (OSError, ValueError, TypeError) as exc:
+        raise TlaKernelCompileError(f"TlaDistCompile produced missing or invalid runtime metadata: {exc}") from exc
+    if runtime_metadata.entrypoint != kernel_abi.entrypoint:
+        raise TlaKernelCompileError("TlaDistCompile runtime metadata does not match the kernel ABI entrypoint")
 
     def module_integer(name: str, default: int = 0) -> int:
         # Preserve launch metadata across the textual compiler boundary.
@@ -360,6 +385,8 @@ def lower_tlair_to_mlir_cli(
         lowered_mlir=lowered_mlir,
         pass_ir_dump=completed.stderr if print_requested else "",
         kernel_abi=kernel_abi,
+        runtime_metadata=runtime_metadata,
+        icache_prefetch_cores=frozenset(cores),
         ub_static_bytes=module_integer("ub_static_bytes"),
         ub_programmable_bytes=module_integer("ub_programmable_bytes"),
         ub_dynamic_base=module_integer("ub_dynamic_base", -1),

@@ -6,6 +6,7 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
+#include "Dialect/Tla/IR/TlaOps.h"
 #include "Dialect/TlaDist/IR/TlaDistDialect.h"
 #include "Dialect/TlaDist/IR/TlaDistOps.h"
 #include "Passes/TlaDistPasses.h"
@@ -229,6 +230,8 @@ public:
             return operation->emitOpError("wqe_pipe is only supported for UDMA"), failure();
         if (transport == "udma" && wqePipe != "mte3" && wqePipe != "s")
             return operation->emitOpError("wqe_pipe must be 'mte3' or 's'"), failure();
+        if (operation->hasAttr("copy_event_id"))
+            return operation->emitOpError("copy_event_id was removed; use event_id"), failure();
         Value dstTile = operation.getDst();
         Value srcTile = operation.getSrc();
         Value peer = operation.getPeer();
@@ -269,9 +272,18 @@ public:
                    failure();
         if (srcDesc.elementType != dstDesc.elementType)
             return operation->emitOpError("requires identical src/dst element types"), failure();
-        if (!srcDesc.elementType.isF32())
-            return operation->emitOpError("currently supports only f32 tensors"), failure();
+        auto integerType = dyn_cast<IntegerType>(srcDesc.elementType);
+        if (!srcDesc.elementType.isBF16() && !srcDesc.elementType.isF32() &&
+            (!integerType || integerType.getWidth() != 32))
+            return operation->emitOpError("supports only bf16, f32, i32 and ui32 tensors"), failure();
+        if ((transport == "rdma" || transport == "udma") && !srcDesc.elementType.isF32())
+            return operation->emitOpError("RDMA/UDMA support only f32 tensors"), failure();
+        bool compact = operation->hasAttr("compact");
+        if (compact && (!ubToGm || transport != "mte"))
+            return operation->emitOpError("compact requires MTE UB -> GM"), failure();
         bool enableAtomicAdd = operation->hasAttr("atomic_add");
+        if (enableAtomicAdd && (!srcDesc.elementType.isF32() || compact))
+            return operation->emitOpError("atomic ADD requires f32 and non-compact copy"), failure();
         if (enableAtomicAdd && (transport != "mte" || dstDesc.addrspace != "gm"))
             return operation->emitOpError("atomic ADD requires MTE and a GM destination"), failure();
 
@@ -302,7 +314,13 @@ public:
         std::string route = gmToGm ? "gm_row_major_to_gm_row_major" :
                             gmToUb ? "gm_row_major_to_ub_row_major" :
                                      "ub_row_major_to_gm_row_major";
-        std::string calleeName = "shmem_remote_" + mode.str() + "_" + route + "_float";
+        std::string dtype = srcDesc.elementType.isBF16() ? "bfloat16_t" :
+                            srcDesc.elementType.isF32()  ? "float" :
+                            integerType.isUnsigned()     ? "uint32_t" :
+                                                           "int32_t";
+        std::string calleeName = "shmem_remote_" + mode.str() + "_" + route + "_" + dtype;
+        if (compact)
+            calleeName += "_compact";
 
         if (transport != "mte") {
             calleeName =

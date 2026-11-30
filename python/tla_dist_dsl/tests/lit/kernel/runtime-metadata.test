@@ -1,0 +1,85 @@
+// Copyright (c) 2026 Huawei Technologies Co., Ltd.
+// This file is a part of the CANN Open Software.
+// Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+
+// RUN: split-file %s %t
+// RUN: %tla_dist_compile %t/aic.mlir -o %t/aic.out.mlir --tla-dist-runtime-metadata=%t/aic.json
+// RUN: %python -m json.tool %t/aic.json | %filecheck %s --check-prefixes=AIC,COMMON
+// RUN: %tla_dist_compile %t/aiv.mlir -o %t/aiv.out.mlir --tla-dist-runtime-metadata=%t/aiv.json
+// RUN: %python -m json.tool %t/aiv.json | %filecheck %s --check-prefixes=AIV,COMMON
+// RUN: %tla_dist_compile %t/mix.mlir -o %t/mix11.out.mlir --tla-dist-runtime-metadata=%t/mix11.json
+// RUN: %python -m json.tool %t/mix11.json | %filecheck %s --check-prefixes=MIX11,COMMON
+// RUN: sed 's/array<i64: 1, 1>/array<i64: 1, 2>/' %t/mix.mlir | %tla_dist_compile - -o %t/mix12.out.mlir --tla-dist-runtime-metadata=%t/mix12.json
+// RUN: %python -m json.tool %t/mix12.json | %filecheck %s --check-prefixes=MIX12,COMMON
+// RUN: not %tla_dist_compile %t/invalid.mlir -o %t/invalid.out.mlir --tla-dist-runtime-metadata=%t/invalid.json 2>&1 | %filecheck %s --check-prefix=INVALID
+// RUN: test ! -e %t/invalid.json
+// RUN: not %tla_dist_compile %t/aic.mlir --emit=tlair --tla-dist-runtime-metadata=%t/raw.json 2>&1 | %filecheck %s --check-prefix=MODE
+// RUN: test ! -e %t/raw.json
+// RUN: not %tla_dist_compile %t/aic.mlir -o %t/io.out.mlir --tla-dist-runtime-metadata=%t/missing/metadata.json 2>&1 | %filecheck %s --check-prefix=IO
+// RUN: test ! -e %t/io.out.mlir
+
+// AIC: "aiv_subblock_count": 1
+// AIC: "entrypoint": "aic"
+// AIC: "kernel_mode": "aic"
+// AIV: "aiv_subblock_count": 1
+// AIV: "entrypoint": "aiv"
+// AIV: "kernel_mode": "aiv"
+// MIX11: "aiv_subblock_count": 1
+// MIX11: "entrypoint": "mixed"
+// MIX11: "kernel_mode": "mix"
+// MIX12: "aiv_subblock_count": 2
+// MIX12: "entrypoint": "mixed"
+// MIX12: "kernel_mode": "mix"
+// COMMON: "schema_version": 2
+// COMMON: "target_arch": "c310"
+// INVALID: Failed to parse input MLIR.
+// MODE: --tla-dist-runtime-metadata requires --emit=mlir.
+// IO: Failed to open runtime metadata output:
+
+//--- aic.mlir
+module {
+  tla.func @aic() {
+    "tla.cube"() ({
+      %flag = tla.flag "local" {src_pipe = #tla.pipe<mte2>, dst_pipe = #tla.pipe<mte1>} -> !tla.flag
+      tla.set_flag %flag : !tla.flag
+      tla.wait_flag %flag : !tla.flag
+    }) : () -> ()
+    tla.return
+  }
+}
+
+//--- aiv.mlir
+module {
+  tla.func @aiv() {
+    "tla.vector"() ({
+      %flag = tla.flag "local" {src_pipe = #tla.pipe<mte2>, dst_pipe = #tla.pipe<mte3>} -> !tla.flag
+      tla.set_flag %flag : !tla.flag
+      tla.wait_flag %flag : !tla.flag
+    }) : () -> ()
+    tla.return
+  }
+}
+
+//--- mix.mlir
+module {
+  tla.func @mixed() attributes {tla.core_ratio = array<i64: 1, 1>} {
+    "tla.cube"() ({
+      %cube_flag = tla.flag "cube" {src_pipe = #tla.pipe<mte2>, dst_pipe = #tla.pipe<mte1>} -> !tla.flag
+      tla.set_flag %cube_flag : !tla.flag
+      tla.wait_flag %cube_flag : !tla.flag
+    }) : () -> ()
+    "tla.vector"() ({
+      %vector_flag = tla.flag "vector" {src_pipe = #tla.pipe<mte2>, dst_pipe = #tla.pipe<mte3>} -> !tla.flag
+      tla.set_flag %vector_flag : !tla.flag
+      tla.wait_flag %vector_flag : !tla.flag
+    }) : () -> ()
+    tla.return
+  }
+}
+
+//--- invalid.mlir
+invalid input

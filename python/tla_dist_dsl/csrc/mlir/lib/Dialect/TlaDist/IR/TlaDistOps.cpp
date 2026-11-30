@@ -23,8 +23,8 @@ mlir::LogicalResult tla_dist::ShmemPtrOp::verify()
         return emitOpError("requires GM input and result pointers");
     if (src.getPointee() != dst.getPointee())
         return emitOpError("result pointee type must match the input pointee type");
-    if (dst.getAlignment() != 1)
-        return emitOpError("requires byte alignment for the result pointer");
+    if (!dst.getAlignment() || dst.getAlignment() != src.getAlignment())
+        return emitOpError("result alignment must be positive and match the input alignment");
     if (!getOperation()->getParentOfType<::tla::VectorOp>() || getOperation()->getParentOfType<::tla::VecFuncOp>())
         return emitOpError("requires the scalar body of a tla.vector region");
     return mlir::success();

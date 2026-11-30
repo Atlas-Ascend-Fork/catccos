@@ -1,3 +1,11 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This file is a part of the CANN Open Software.
+# Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
 """Patchless CATCCOS compiler entry layered over ``catlass.execution``."""
 
 from __future__ import annotations
@@ -53,7 +61,22 @@ def _runtime_options_from_kwargs(kwargs: dict[str, Any]) -> Any:
     return replace(runtime, **updates) if updates else runtime
 
 
-def _resolve_base_bitcode(runtime: Any) -> str:
+def _find_base_template(kind: str, *, icache: bool) -> Path | None:
+    suffix = ".icache" if icache else ""
+    name = f"meta_op.{kind}{suffix}.c310.bc"
+    build_dir = _project_root() / "csrc" / "mlir" / "build"
+    candidates = [
+        Path(__file__).resolve().parent / "bc" / name,
+        build_dir / "python" / "catccos" / "tla_dist" / "bc" / name,
+    ]
+    if kind == "aic":
+        candidates.extend((build_dir / "bc" / "base" / name, build_dir / "tla" / "bc" / name))
+    else:
+        candidates.append(build_dir / "bc" / f"meta_op.tla_dist.{kind}{suffix}.c310.bc")
+    return next((path.resolve() for path in candidates if path.is_file()), None)
+
+
+def _resolve_base_bitcode(runtime: Any, *, icache_cores: frozenset[str] = frozenset()) -> str:
     """Resolve TLA_DIST templates with SHMEM already linked into the AIV image."""
     explicit = os.getenv("TLA_DIST_DSL_BASE_BITCODE")
     if explicit:
@@ -65,52 +88,27 @@ def _resolve_base_bitcode(runtime: Any) -> str:
             )
         return ",".join(str(path) for path in paths)
 
-    package_dir = Path(__file__).resolve().parent
-    build_dir = _project_root() / "csrc" / "mlir" / "build"
-    package_dirs = (
-        package_dir / "bc",
-        build_dir / "python" / "catccos" / "tla_dist" / "bc",
-    )
-
-    def find_packaged(name: str) -> Path | None:
-        for root in package_dirs:
-            candidate = root / name
-            if candidate.is_file():
-                return candidate.resolve()
-        return None
-
-    aic = find_packaged("meta_op.aic.c310.bc")
-    # A mixed kernel must never fall back to the pure-AIV soft barrier image.
-    aiv_kind = "mix_aiv" if runtime.kernel_mode == "mix" else "aiv"
-    aiv = find_packaged(f"meta_op.{aiv_kind}.c310.bc")
-    if aic is None:
-        raw_aic = build_dir / "tla" / "bc" / "meta_op.aic.c310.bc"
-        if raw_aic.is_file():
-            aic = raw_aic.resolve()
-    if aiv is None:
-        raw_aiv = build_dir / "bc" / f"meta_op.tla_dist.{aiv_kind}.c310.bc"
-        if raw_aiv.is_file():
-            aiv = raw_aiv.resolve()
-
     if runtime.kernel_mode == "mix":
-        if aic is not None and aiv is not None:
-            return f"{aic},{aiv}"
+        kinds = ("aic", "mix_aiv")
     else:
-        bitcode = aic if str(runtime.arch_scope).startswith("aic") else aiv
-        if bitcode is not None:
-            return str(bitcode)
+        kinds = ("aic",) if str(runtime.arch_scope).startswith("aic") else ("aiv",)
+    paths = []
+    for kind in kinds:
+        icache = kind.removeprefix("mix_") in icache_cores
+        path = _find_base_template(kind, icache=icache)
+        if path is None:
+            name = f"meta_op.{kind}{'.icache' if icache else ''}.c310.bc"
+            raise TlaRuntimeUnavailableError(
+                f"Required TLA_DIST template {name} was not found. "
+                "Run python/tla_dist_dsl/build.sh or set TLA_DIST_DSL_BASE_BITCODE."
+            )
+        paths.append(str(path))
+    return ",".join(paths)
 
-    raise TlaRuntimeUnavailableError(
-        "C310 base TLA bitcode was not found in the TLA_DIST build/package tree. "
-        f"Required AIV template: meta_op.{aiv_kind}.c310.bc. "
-        "Run python/tla_dist_dsl/build.sh or set TLA_DIST_DSL_BASE_BITCODE."
-    )
 
-
-def _bitcode_fingerprint(paths: str) -> str:
+def _bitcode_fingerprint(paths: list[Path]) -> str:
     digest = hashlib.sha256()
-    for value in paths.split(","):
-        path = Path(value)
+    for path in paths:
         digest.update(path.name.encode())
         with path.open("rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -123,6 +121,7 @@ def _catccos_execution_hooks() -> Iterator[None]:
     original_lower_driver = _execution._run_tla_lowering_to_mlir
     original_bridge_path = _execution.resolve_bridge_extension_path
     original_bitcode = _execution._resolve_hivm_template_bitcode
+    original_hivmc_input = _execution._create_stamped_hivmc_input
     original_cache_key = _execution._cache_key
 
     def lower_driver(
@@ -146,31 +145,45 @@ def _catccos_execution_hooks() -> Iterator[None]:
             compile_option=compile_option,
         )
 
-    def resolve_bitcode(runtime: Any, *, variant: str = "normal") -> str:
-        # Current TLA_DIST aggregates contain normal compute helpers and SHMEM,
-        # but do not include Catlass's device print/debug helpers.
+    def resolve_bitcode(runtime: Any, *, variant: str = "normal", icache_cores: frozenset[str] = frozenset()) -> str:
         if variant != "normal" and not os.getenv("TLA_DIST_DSL_BASE_BITCODE"):
             raise TlaRuntimeUnavailableError(
                 f"TLA_DIST bitcode variant {variant!r} is not built. "
                 "Device print/debug helpers require compatible bitcode supplied "
                 "through TLA_DIST_DSL_BASE_BITCODE."
             )
-        return _resolve_base_bitcode(runtime)
+        return _resolve_base_bitcode(runtime, icache_cores=icache_cores)
+
+    def hivmc_input(mlir_path: Path, module: Any, metadata: Any, *, bitcodes: str) -> tuple[Path, None]:
+        # TlaDistCompile lowered the file in another process. The live Python
+        # module still contains TLAIR. HIVMC receives the selected templates
+        # through --link-aicore-bitcode alongside the lowered file.
+        return mlir_path, None
 
     def cache_key(**kwargs: Any) -> str:
         runtime = kwargs["compile_option"]
-        # Cache lookup precedes mixed-function splitting. An initial AIC target
-        # can become MIX, so include its mixed AIV template in the fingerprint.
-        template_runtime = replace(runtime, kernel_mode="mix") if runtime.kernel_mode == "aic" else runtime
-        template = _resolve_base_bitcode(template_runtime)
+        if '"tla.arch.icache_prefetch"' in kwargs["tlair_mlir"] and not os.getenv("TLA_DIST_DSL_BASE_BITCODE"):
+            # The final core assignment is known only after lowering. A MIX
+            # kernel can link normal bitcode on one core and icache on the other.
+            templates = []
+            for kind in ("aic", "aiv", "mix_aiv"):
+                for icache in (False, True):
+                    path = _find_base_template(kind, icache=icache)
+                    if path is not None:
+                        templates.append(path)
+        else:
+            # An initial AIC target can become MIX after splitting.
+            template_runtime = replace(runtime, kernel_mode="mix") if runtime.kernel_mode == "aic" else runtime
+            templates = [Path(value) for value in _resolve_base_bitcode(template_runtime).split(",")]
         kwargs["tlair_mlir"] = (
-            f"{kwargs['tlair_mlir']}\n// tla_dist-template-bitcode-sha256: {_bitcode_fingerprint(template)}"
+            f"{kwargs['tlair_mlir']}\n// tla_dist-template-bitcode-sha256: {_bitcode_fingerprint(templates)}"
         )
         return original_cache_key(**kwargs)
 
     _execution._run_tla_lowering_to_mlir = lower_driver
     _execution.resolve_bridge_extension_path = bridge_path
     _execution._resolve_hivm_template_bitcode = resolve_bitcode
+    _execution._create_stamped_hivmc_input = hivmc_input
     _execution._cache_key = cache_key
     try:
         yield
@@ -178,6 +191,7 @@ def _catccos_execution_hooks() -> Iterator[None]:
         _execution._run_tla_lowering_to_mlir = original_lower_driver
         _execution.resolve_bridge_extension_path = original_bridge_path
         _execution._resolve_hivm_template_bitcode = original_bitcode
+        _execution._create_stamped_hivmc_input = original_hivmc_input
         _execution._cache_key = original_cache_key
 
 
@@ -188,7 +202,7 @@ class CompileCallable:
         if func is None:
             raise TlaUnsupportedAbiError("Function is not set or invalid.")
         if not isinstance(func, TlaJitFunction):
-            raise TlaUnsupportedAbiError("tla_dist.compile expects a @tla_dist.kernel function.")
+            raise TlaUnsupportedAbiError("tla_dist.compile expects a @tla.kernel or @tla_dist.kernel function.")
 
         type_args = kwargs.pop("type_args", None)
         if type_args is None:

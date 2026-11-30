@@ -431,23 +431,23 @@ def matmul_reduce_scatter(
     block_cols_per_shard = (n + _tiling.l1_tn - 1) // _tiling.l1_tn
     blocks_per_shard = block_rows_per_shard * block_cols_per_shard
 
-    l1a_loaded_0 = tla.flag("l1a_loaded_0", tla.arch.MTE2, tla.arch.MTE1)
-    l1a_loaded_1 = tla.flag("l1a_loaded_1", tla.arch.MTE2, tla.arch.MTE1)
-    l1b_loaded_0 = tla.flag("l1b_loaded_0", tla.arch.MTE2, tla.arch.MTE1)
-    l1b_loaded_1 = tla.flag("l1b_loaded_1", tla.arch.MTE2, tla.arch.MTE1)
-    l1a_available_0 = tla.flag("l1a_available_0", tla.arch.MTE1, tla.arch.MTE2)
-    l1a_available_1 = tla.flag("l1a_available_1", tla.arch.MTE1, tla.arch.MTE2)
-    l1b_available_0 = tla.flag("l1b_available_0", tla.arch.MTE1, tla.arch.MTE2)
-    l1b_available_1 = tla.flag("l1b_available_1", tla.arch.MTE1, tla.arch.MTE2)
-    l0a_available_0 = tla.flag("l0a_available_0", tla.arch.CUBE, tla.arch.MTE1)
-    l0a_available_1 = tla.flag("l0a_available_1", tla.arch.CUBE, tla.arch.MTE1)
-    l0b_available_0 = tla.flag("l0b_available_0", tla.arch.CUBE, tla.arch.MTE1)
-    l0b_available_1 = tla.flag("l0b_available_1", tla.arch.CUBE, tla.arch.MTE1)
-    remote_available_0 = tla.flag("remote_available_0", tla.arch.MTE3, tla.arch.MTE2)
-    remote_available_1 = tla.flag("remote_available_1", tla.arch.MTE3, tla.arch.MTE2)
-    l0_ab_loaded = tla.flag("l0_ab_loaded", tla.arch.MTE1, tla.arch.CUBE)
-    l0c_ready = tla.flag("l0c_ready", tla.arch.CUBE, tla.arch.FIX)
-    l0c_available = tla.flag("l0c_available", tla.arch.FIX, tla.arch.CUBE)
+    l1a_loaded_0 = tla.flag("l1a_loaded_0", tla.pipes.MTE2, tla.pipes.MTE1)
+    l1a_loaded_1 = tla.flag("l1a_loaded_1", tla.pipes.MTE2, tla.pipes.MTE1)
+    l1b_loaded_0 = tla.flag("l1b_loaded_0", tla.pipes.MTE2, tla.pipes.MTE1)
+    l1b_loaded_1 = tla.flag("l1b_loaded_1", tla.pipes.MTE2, tla.pipes.MTE1)
+    l1a_available_0 = tla.flag("l1a_available_0", tla.pipes.MTE1, tla.pipes.MTE2)
+    l1a_available_1 = tla.flag("l1a_available_1", tla.pipes.MTE1, tla.pipes.MTE2)
+    l1b_available_0 = tla.flag("l1b_available_0", tla.pipes.MTE1, tla.pipes.MTE2)
+    l1b_available_1 = tla.flag("l1b_available_1", tla.pipes.MTE1, tla.pipes.MTE2)
+    l0a_available_0 = tla.flag("l0a_available_0", tla.pipes.CUBE, tla.pipes.MTE1)
+    l0a_available_1 = tla.flag("l0a_available_1", tla.pipes.CUBE, tla.pipes.MTE1)
+    l0b_available_0 = tla.flag("l0b_available_0", tla.pipes.CUBE, tla.pipes.MTE1)
+    l0b_available_1 = tla.flag("l0b_available_1", tla.pipes.CUBE, tla.pipes.MTE1)
+    remote_available_0 = tla.flag("remote_available_0", tla.pipes.MTE3, tla.pipes.MTE2)
+    remote_available_1 = tla.flag("remote_available_1", tla.pipes.MTE3, tla.pipes.MTE2)
+    l0_ab_loaded = tla.flag("l0_ab_loaded", tla.pipes.MTE1, tla.pipes.CUBE)
+    l0c_ready = tla.flag("l0c_ready", tla.pipes.CUBE, tla.pipes.FIX)
+    l0c_available = tla.flag("l0c_available", tla.pipes.FIX, tla.pipes.CUBE)
 
     # Each workspace stage owns an independent mode=2 handshake.  One AIC
     # operation therefore synchronizes with both paired AIV sub-blocks without
@@ -467,7 +467,7 @@ def matmul_reduce_scatter(
     l0b_ptr_1 = tla.allocate(_tiling.l0_tk * _tiling.l0_tn, b_gm.ptr.dtype, tla.AddressSpace.l0b, 512)
     remote_ub_ptr_0 = tla.allocate(_tiling.comm_tile_m * _tiling.comm_tile_n, tla.Float32, tla.AddressSpace.ub, 256)
     remote_ub_ptr_1 = tla.allocate(_tiling.comm_tile_m * _tiling.comm_tile_n, tla.Float32, tla.AddressSpace.ub, 256)
-    l0c_ptr = tla.allocate(_tiling.l0_tm * _tiling.l0_tn, tla.Float32, tla.AddressSpace.l0c, 512)
+    l0c_ptr = tla.allocate(_tiling.l0_tm * _tiling.l0_tn, tla.Float32, tla.AddressSpace.l0c, 1024)
 
     buffers = _MmadBuffers(
         l1a_ptr_0=l1a_ptr_0,
@@ -545,9 +545,9 @@ def matmul_reduce_scatter(
             # consumer that previously used this same stage.
             if comm_idx >= WORKSPACE_STAGES:
                 if stage_id == 0:
-                    tla.cross_core_wait_flag(aiv_to_aic_stage_0, tla.arch.FIX)
+                    tla.cross_core_wait_flag(aiv_to_aic_stage_0, tla.pipes.FIX)
                 else:
-                    tla.cross_core_wait_flag(aiv_to_aic_stage_1, tla.arch.FIX)
+                    tla.cross_core_wait_flag(aiv_to_aic_stage_1, tla.pipes.FIX)
 
             blocks_this_rank = min(
                 blocks_per_comm_in_rank,
@@ -644,9 +644,9 @@ def matmul_reduce_scatter(
 
             # Signal both AIVs paired with this AIC on the produced stage.
             if stage_id == 0:
-                tla.cross_core_set_flag(aic_to_aiv_stage_0, tla.arch.FIX)
+                tla.cross_core_set_flag(aic_to_aiv_stage_0, tla.pipes.FIX)
             else:
-                tla.cross_core_set_flag(aic_to_aiv_stage_1, tla.arch.FIX)
+                tla.cross_core_set_flag(aic_to_aiv_stage_1, tla.pipes.FIX)
 
         tla.wait_flag(l1a_available_0)
         tla.wait_flag(l1b_available_0)
@@ -672,9 +672,9 @@ def matmul_reduce_scatter(
         for comm_idx in tla.range(0, comm_loops, 1):
             stage_id = comm_idx % WORKSPACE_STAGES
             if stage_id == 0:
-                tla.cross_core_wait_flag(aic_to_aiv_stage_0, tla.arch.MTE2)
+                tla.cross_core_wait_flag(aic_to_aiv_stage_0, tla.pipes.MTE2)
             else:
-                tla.cross_core_wait_flag(aic_to_aiv_stage_1, tla.arch.MTE2)
+                tla.cross_core_wait_flag(aic_to_aiv_stage_1, tla.pipes.MTE2)
 
             # All ranks publish this round's remote workspace blocks and
             # finish their direct local-GM stores before remote reads/adds.
@@ -781,9 +781,9 @@ def matmul_reduce_scatter(
             tla_dist.barrier_all()
             if comm_idx + WORKSPACE_STAGES < comm_loops:
                 if stage_id == 0:
-                    tla.cross_core_set_flag(aiv_to_aic_stage_0, tla.arch.MTE3)
+                    tla.cross_core_set_flag(aiv_to_aic_stage_0, tla.pipes.MTE3)
                 else:
-                    tla.cross_core_set_flag(aiv_to_aic_stage_1, tla.arch.MTE3)
+                    tla.cross_core_set_flag(aiv_to_aic_stage_1, tla.pipes.MTE3)
 
         tla.wait_flag(remote_available_0)
         tla.wait_flag(remote_available_1)

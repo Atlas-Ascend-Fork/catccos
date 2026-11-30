@@ -46,6 +46,8 @@ class CopyParams(_params.CopyParams):
     An explicit mode must match the GM<->UB route.
     RDMA/UDMA GM->GM requests complete through quiet. The compile-time
     ``event_id`` is passed separately to ``remote_copy`` and ``quiet``.
+    ``compact`` selects byte-packed UB rows for MTE UB->GM PUT. Normal mode
+    uses 32-byte-padded UB rows; compact row strides have element granularity.
     """
 
     mode: CopyMode | None = None
@@ -54,8 +56,15 @@ class CopyParams(_params.CopyParams):
     wqe_pipe: CopyWqePipe | None = None
     # Runtime DSL integers are supported for RDMA/UDMA; MTE ignores this field.
     qp_idx: IndexLike = 0
+    compact: bool = False
 
     def _validate(self) -> None:
+        if not isinstance(self.compact, bool):
+            raise TypeError("CopyParams.compact must be a bool")
+        if self.compact and self.transport != CopyTransport.MTE:
+            raise ValueError("compact copy is only supported for MTE")
+        if self.compact and self.atomic_mode != AtomicMode.NONE:
+            raise ValueError("compact copy does not support atomic ADD")
         if self.mode is not None and self.mode not in (CopyMode.PUT, CopyMode.GET):
             raise ValueError("CopyParams.mode must be None, 'put', or 'get'")
         if self.transport not in tuple(CopyTransport):

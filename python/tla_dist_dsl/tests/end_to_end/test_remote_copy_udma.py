@@ -197,8 +197,8 @@ def quiet_observe(
         ),
     )
     # Observation uses separate scratch and event IDs from UDMA submission.
-    load = tla.flag("observe_load", tla.arch.MTE2, tla.arch.MTE3, id=1)
-    store = tla.flag("observe_store", tla.arch.MTE3, tla.arch.MTE2, id=1)
+    load = tla.flag("observe_load", tla.pipes.MTE2, tla.pipes.MTE3, id=1)
+    store = tla.flag("observe_store", tla.pipes.MTE3, tla.pipes.MTE2, id=1)
     with tla.vector():
         tla_dist.barrier_all()
         for iteration in tla.range(case.rounds):

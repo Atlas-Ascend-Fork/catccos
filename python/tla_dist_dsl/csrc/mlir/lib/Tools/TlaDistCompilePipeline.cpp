@@ -41,6 +41,7 @@ void buildTlaDistPipeline(mlir::OpPassManager& manager)
     manager.addPass(createLowerShmemPtrPass());
     manager.addPass(::tla::createTlaLowerPtrPass());
     manager.addPass(::tla::createTlaSplitMixedFuncPass());
+    manager.addPass(::tla::createTlaUnalignUregPass());
     manager.addPass(::tla::createTlaLowerTensorDescPass());
     // Keep these adjacent: flag lowering must see reservations before DCE.
     manager.addPass(createPrepareCommFlagsPass());
@@ -57,6 +58,7 @@ void buildTlaDistPipeline(mlir::OpPassManager& manager)
     manager.addPass(::tla::createTlaLowerBlockIdxPass());
     manager.addPass(::tla::createTlaLowerMutexToStdPass());
     manager.addPass(::tla::createTlaPrologueEpiloguePass());
+    manager.addPass(::tla::createTlaLowerProfilingPass());
     manager.addPass(mlir::createCSEPass());
     manager.nest<mlir::func::FuncOp>().addPass(mlir::hivmave::createCombineAVEOPsPass());
     manager.nest<mlir::func::FuncOp>().addPass(mlir::hivm::createHIVMDecomposeOpPass());

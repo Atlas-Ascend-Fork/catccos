@@ -16,55 +16,27 @@ from catlass import core_api as _core
 from catlass import runtime as _runtime
 from catlass._mlir import ir as mlir_ir  # type: ignore[import-not-found]
 from catlass.base_dsl.op import dsl_user_op
-from catlass.base_dsl.typing import Numeric, Pointer
+from catlass.base_dsl.typing import Numeric
 from catlass.core_api import IndexLike
 from catlass.execution_lowering import TlaLoweringError
 from catlass.params import AtomicMode
+from catlass.tla import Pointer
 from catlass.tla.typing import Tensor
-from catlass.types import PtrType
 
 from .params import CopyMode, CopyParams, CopyTransport, CopyWqePipe
 
 
-def _resolve_integer(value: Any) -> tuple[Any, bool]:
+def _as_integer_value(value: Any, width: int, *, loc: mlir_ir.Location | None) -> mlir_ir.Value:
+    """Normalize a peer or count operand to the integer width used by the dialect."""
     resolved = _core._resolve_bound_value(value)
     signed = True
     if isinstance(resolved, Numeric):
         if not type(resolved).is_integer:
             raise TlaLoweringError(f"expected an integer communication operand, got {type(resolved).__name__}")
-        signed = bool(type(resolved).signed)
-        if isinstance(resolved.value, (bool, int)):
-            return int(resolved.value), signed
-        resolved = resolved.ir_value()
-    return resolved, signed
+        signed = type(resolved).signed
+        resolved = resolved.value if isinstance(resolved.value, (bool, int)) else resolved.ir_value(loc=loc)
 
-
-def _as_integer_value(value: Any, width: int, *, loc: mlir_ir.Location | None) -> mlir_ir.Value:
-    resolved, signed = _resolve_integer(value)
     result_type = mlir_ir.IntegerType.get_signless(width)
-    if isinstance(resolved, mlir_ir.Value):
-        if isinstance(resolved.type, mlir_ir.IndexType):
-            return mlir_ir.Operation.create(
-                "arith.index_cast", operands=[resolved], results=[result_type], loc=loc
-            ).results[0]
-        if mlir_ir.IntegerType.isinstance(resolved.type):
-            source_type = mlir_ir.IntegerType(resolved.type)
-            if resolved.type == result_type:
-                return resolved
-            if not source_type.is_signless:
-                # Arithmetic integer casts require signless operands. Preserve
-                # the bits first, retaining source signedness for widening.
-                signed = source_type.is_signed
-                resolved = mlir_ir.Operation.create(
-                    "builtin.unrealized_conversion_cast",
-                    operands=[resolved],
-                    results=[mlir_ir.IntegerType.get_signless(source_type.width)],
-                    loc=loc,
-                ).results[0]
-                if resolved.type == result_type:
-                    return resolved
-            cast_name = ("arith.extsi" if signed else "arith.extui") if source_type.width < width else "arith.trunci"
-            return mlir_ir.Operation.create(cast_name, operands=[resolved], results=[result_type], loc=loc).results[0]
     if isinstance(resolved, (bool, int)):
         return mlir_ir.Operation.create(
             "arith.constant",
@@ -72,6 +44,28 @@ def _as_integer_value(value: Any, width: int, *, loc: mlir_ir.Location | None) -
             attributes={"value": mlir_ir.IntegerAttr.get(result_type, int(resolved))},
             loc=loc,
         ).results[0]
+    if isinstance(resolved, mlir_ir.Value):
+        if isinstance(resolved.type, mlir_ir.IndexType):
+            return mlir_ir.Operation.create(
+                "arith.index_cast", operands=[resolved], results=[result_type], loc=loc
+            ).results[0]
+        if mlir_ir.IntegerType.isinstance(resolved.type):
+            source_type = mlir_ir.IntegerType(resolved.type)
+            if not source_type.is_signless:
+                # Preserve signedness for extension before converting to signless bits.
+                signed = source_type.is_signed
+                resolved = mlir_ir.Operation.create(
+                    "builtin.unrealized_conversion_cast",
+                    operands=[resolved],
+                    results=[mlir_ir.IntegerType.get_signless(source_type.width)],
+                    loc=loc,
+                ).results[0]
+            if resolved.type == result_type:
+                return resolved
+            cast_name = "arith.trunci"
+            if source_type.width < width:
+                cast_name = "arith.extsi" if signed else "arith.extui"
+            return mlir_ir.Operation.create(cast_name, operands=[resolved], results=[result_type], loc=loc).results[0]
     raise TlaLoweringError(f"expected an i{width}-like communication operand, got {type(value).__name__}")
 
 
@@ -81,7 +75,7 @@ def shmem_ptr(ptr: Pointer, peer: IndexLike, *, loc: mlir_ir.Location | None = N
 
     Call in the scalar body of ``tla.vector()``. The caller supplies a valid PE
     with a directly accessible mapping and arranges synchronization for later
-    accesses. The result retains the input pointee type.
+    accesses. The result uses the input pointer's type and declared byte alignment.
     """
     name = "tla_dist.shmem_ptr"
     _core._require_frontend_state(name)
@@ -94,9 +88,7 @@ def shmem_ptr(ptr: Pointer, peer: IndexLike, *, loc: mlir_ir.Location | None = N
     if source.memspace != _core.AddressSpace.gm:
         raise TlaLoweringError(f"{name} requires a symmetric GM pointer")
     pe = _as_integer_value(peer, 32, loc=loc)
-    # Use byte alignment because the peer mapping can have a different base.
-    result_type = PtrType.get(source.pointee, "gm", 1)
-    op = mlir_ir.Operation.create(name, operands=[source.value, pe], results=[result_type], loc=loc)
+    op = mlir_ir.Operation.create(name, operands=[source.value, pe], results=[source.value.type], loc=loc)
     return _core._Pointer(op.results[0])
 
 
@@ -160,7 +152,7 @@ def _build_remote_copy(
         raise TlaLoweringError(f"{operation_name} requires tla_dist.params.CopyParams")
     try:
         params._validate()
-    except ValueError as error:
+    except (TypeError, ValueError) as error:
         raise TlaLoweringError(f"{operation_name}: {error}") from error
     _core._require_category(operation_name, "dst", dst, "tensor", 0)
     _core._require_category(operation_name, "src", src, "tensor", 1)
@@ -200,8 +192,14 @@ def _build_remote_copy(
         # by communication lowering; a RowMajor tag alone is insufficient.
         if column_stride is not None and column_stride != 1:
             raise TlaLoweringError(f"{operation_name} requires {name} column stride of 1")
-    if str(src_desc.element_type) != "f32":
-        raise TlaLoweringError(f"{operation_name} currently supports only f32 tensors")
+    if str(src_desc.element_type) not in ("bf16", "f32", "i32", "u32", "ui32"):
+        raise TlaLoweringError(f"{operation_name} supports only bf16, f32, i32 and ui32 tensors")
+    if transport in (CopyTransport.RDMA, CopyTransport.UDMA) and str(src_desc.element_type) != "f32":
+        raise TlaLoweringError(f"{operation_name}: RDMA/UDMA support only f32 tensors")
+    if params.compact and route != ("ub", "gm"):
+        raise TlaLoweringError(f"{operation_name}: compact requires UB -> GM")
+    if params.atomic_mode == AtomicMode.ADD and str(src_desc.element_type) != "f32":
+        raise TlaLoweringError(f"{operation_name}: atomic ADD currently requires f32 tensors")
     if params.atomic_mode == AtomicMode.ADD and route[1] != "gm":
         raise TlaLoweringError(f"{operation_name}: atomic ADD requires a GM destination")
 
@@ -231,6 +229,8 @@ def _build_remote_copy(
         attributes["event_id"] = _event_id_attr(operation_name, event_id)
     if params.atomic_mode == AtomicMode.ADD:
         attributes["atomic_add"] = mlir_ir.UnitAttr.get()
+    if params.compact:
+        attributes["compact"] = mlir_ir.UnitAttr.get()
     if wqe_pipe is not None:
         attributes["wqe_pipe"] = mlir_ir.StringAttr.get(wqe_pipe.value)
     mlir_ir.Operation.create(
@@ -252,7 +252,7 @@ def remote_copy(
     event_id: int | None = None,
     loc: mlir_ir.Location | None = None,
 ) -> None:
-    """Asynchronously copy a RowMajor FP32 tile to or from a symmetric peer.
+    """Asynchronously copy a RowMajor BF16/FP32/Int32/UInt32 tile to/from a peer.
 
     The third argument contains copy parameters. ``qp_idx`` can be a runtime
     DSL integer for RDMA/UDMA and is ignored by MTE.
@@ -279,6 +279,9 @@ def remote_copy(
     Return does not imply completion. The caller arranges completion waits,
     remote readiness and scratch reuse. MTE staging rows are padded to 32 B;
     control scratch capacity/alignment for other transports is caller-owned.
+    ``compact=True`` selects compact UB rows for MTE UB->GM PUT, with row
+    strides in elements instead of the normal 32-byte padding. Atomic ADD
+    remains FP32-only and cannot be combined with compact mode.
     """
     _build_remote_copy(
         dst,
@@ -336,4 +339,4 @@ def barrier_all(*, loc: mlir_ir.Location | None = None) -> None:
     mlir_ir.Operation.create("tla_dist.barrier_all", loc=loc)
 
 
-__all__ = ["barrier_all", "quiet", "remote_copy"]
+__all__ = ["barrier_all", "quiet", "remote_copy", "shmem_ptr"]

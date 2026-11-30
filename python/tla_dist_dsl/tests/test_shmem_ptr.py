@@ -34,9 +34,38 @@ def test_shmem_ptr_frontend_preserves_pointee():
     assert "shmem_ptr" in tla_dist.__all__
     ir = load_from_peer.dump_mlir(type_args=_args(False))
     op = next(line for line in ir.splitlines() if '"tla_dist.shmem_ptr"' in line)
-    assert "(!tla.ptr<f32, gm, 4>, i32) -> !tla.ptr<f32, gm, 1>" in op
+    assert "(!tla.ptr<f32, gm, 4>, i32) -> !tla.ptr<f32, gm, 4>" in op
     assert "tla.ptrtoint" not in ir
     assert "tla.inttoptr" not in ir
+
+
+@pytest.mark.parametrize(("source_dtype", "alignment"), [(tla.Int8, 1), (tla.Int64, 8)])
+@pytest.mark.parametrize("dynamic_offset", [False, True])
+def test_shmem_ptr_copies_declared_alignment(tmp_path, source_dtype, alignment, dynamic_offset):
+    @tla.kernel
+    def kernel(src: tla.Tensor, peer: tla.Int32):
+        with tla.vector():
+            byte_ptr = tla.recast_ptr(src.ptr, dtype=tla.Int8)
+            if tla.const_expr(dynamic_offset):
+                byte_ptr = byte_ptr + peer
+            else:
+                byte_ptr = byte_ptr + 1
+            word_ptr = tla.recast_ptr(byte_ptr, dtype=tla.Int32)
+            tla_dist.shmem_ptr(word_ptr, peer)
+
+    src = tla.make_fake_tensor(source_dtype, (1, 8), (8, 1), layout_tag=tla.arch.RowMajor)
+    ir = kernel.dump_mlir(type_args=(src, tla.Int32(1)))
+    op = next(line for line in ir.splitlines() if '"tla_dist.shmem_ptr"' in line)
+    ptr_type = f"!tla.ptr<i32, gm, {alignment}>"
+    assert op.endswith(f"({ptr_type}, i32) -> {ptr_type}")
+
+    compiler = resolve_tla_dist_compile()
+    if compiler is None:
+        pytest.skip("build the DSL compiler to check native verification")
+    source = tmp_path / "shmem_ptr.mlir"
+    source.write_text(ir)
+    result = subprocess.run([str(compiler), str(source), "-o", "-"], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
 
 
 def test_shmem_ptr_rejects_ub():
@@ -55,7 +84,8 @@ def test_shmem_ptr_rejects_ub():
     [
         ("!tla.ptr<f32, ub, 1>", "requires GM input and result pointers"),
         ("!tla.ptr<i32, gm, 1>", "result pointee type must match the input pointee type"),
-        ("!tla.ptr<f32, gm, 4>", "requires byte alignment for the result pointer"),
+        ("!tla.ptr<f32, gm, 1>", "match the input alignment"),
+        ("!tla.ptr<f32, gm, 8>", "match the input alignment"),
     ],
 )
 def test_shmem_ptr_verifies_result_type(tmp_path, result_type, error):
