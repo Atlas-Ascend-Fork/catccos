@@ -1,4 +1,13 @@
 #!/bin/bash
+#
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This file is a part of the CANN Open Software.
+# Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+#
 # Usage:
 #   run.sh [local] <local_device_list> [fmt] [ignored_slots] [lanes] [rpn] [world_size] [rank_start] [ip_port]
 #   run.sh cross <node_id> <node0_ip> [local_device_start]
@@ -10,6 +19,7 @@ SCRIPT_DIR=$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PROJECT_ROOT=$(cd -- "${SCRIPT_DIR}/../../.." && pwd)
 BUILD_DIR=${QMMA_BUILD_DIR:-${PROJECT_ROOT}/build/ascend950_quant_matmul_alltoall}
 EXEC_BIN=${BUILD_DIR}/bin/ascend950_quant_matmul_alltoall
+SKIP_VERIFY=${QMMA_SKIP_VERIFY:-0}
 TIMER_ENABLED=OFF
 BUILD_QP=OFF
 HIERARCHICAL_GROUP_SIZE=16
@@ -111,8 +121,8 @@ trim() {
 # local mode, which keeps the rank launch and precision checks identical.
 run_cross_node() {
     local node_id node0_ip device_start port rank_start remaining local_ranks
-    local fmt slots lanes rpn world_size cross_rendezvous m n k seed data_dir ipport gh gen_script
-    local device_id local_device_list local_device_ids ready_port_default i prev
+    local fmt slots lanes rpn world_size cross_rendezvous m n k seed data_dir ipport
+    local local_device_list ready_port_default
 
     (( $# >= 2 && $# <= 3 )) || { usage >&2; exit 1; }
     node_id=$1
@@ -142,18 +152,13 @@ run_cross_node() {
 
     (( device_start == 0 )) || fail "local_device_start must be 0; SHMEM binds PE 0 to local device 0"
     (( rpn >= 1 && rpn <= 16 )) || fail "QMMA_RPN must be in [1, 16] for cross-node runs"
-    (( rpn == HIERARCHICAL_GROUP_SIZE )) || \
-        fail "QMMA_RPN=$rpn must match CATCCOS_HIERARCHICAL_GROUP_SIZE=$HIERARCHICAL_GROUP_SIZE"
     (( world_size > rpn && world_size <= 2 * rpn && world_size <= 32 )) || \
         fail "QMMA_WORLD_SIZE must be in (QMMA_RPN, min(2*QMMA_RPN, 32)] for cross-node runs"
-    (( port >= 1 && port <= 65535 )) || fail "QMMA_PORT must be in [1, 65535]"
     if (( port <= 64535 )); then
         ready_port_default=$((port + 1000))
     else
         ready_port_default=$((port - 1000))
     fi
-    (( fmt <= 2 && lanes >= 1 && lanes <= 4 )) || \
-        fail "QMMA_FMT must be 0/1/2, QMMA_LANES in [1, 4]"
     rank_start=$((node_id * rpn))
     remaining=$((world_size - rank_start))
     (( remaining > 0 )) || fail "node_id=$node_id has no global ranks in QMMA_WORLD_SIZE=$world_size"
@@ -163,48 +168,21 @@ run_cross_node() {
     if [[ -n "${QMMA_LOCAL_DEVICES:-}" ]]; then
         local_device_list=$QMMA_LOCAL_DEVICES
     else
-        local_device_list=
-        for (( i = 0; i < local_ranks; ++i )); do
-            parse_uint device_id "local device" "$((device_start + i))"
-            (( device_id <= 2147483647 )) || fail "local device id exceeds int32"
-            [[ -z "$local_device_list" ]] || local_device_list+=,
-            local_device_list+=$device_id
-        done
+        local_device_list=$(seq -s, "$device_start" $((device_start + local_ranks - 1)))
     fi
-
-    IFS=',' read -ra local_device_ids <<< "$local_device_list"
-    (( ${#local_device_ids[@]} == local_ranks )) || \
-        fail "QMMA_LOCAL_DEVICES must contain exactly $local_ranks device id(s), got: $local_device_list"
-    for (( i = 0; i < local_ranks; ++i )); do
-        parse_uint device_id "QMMA_LOCAL_DEVICES[$i]" "${local_device_ids[i]}"
-        (( device_id <= 2147483647 )) || fail "local device id exceeds int32"
-        local_device_ids[i]=$device_id
-        for (( prev = 0; prev < i; ++prev )); do
-            (( device_id != local_device_ids[prev] )) || fail "duplicate local device id: $device_id"
-        done
-        (( device_id == i )) || fail \
-            "cross-node local devices must be 0,1,...,$((local_ranks - 1)); SHMEM binds each PE to its local device id"
-    done
-    local_device_list=$(IFS=,; echo "${local_device_ids[*]}")
-
-    gen_script="${SCRIPT_DIR}/gen_data_slice_n.py"
-    [[ -f "$gen_script" ]] || fail "data generator not found: $gen_script"
-    grep -q "torch.manual_seed" "$gen_script" || \
-        fail "data generator does not support a deterministic torch.manual_seed path"
 
     m=${QMMA_M:-256}
     n=${QMMA_N:-$((world_size * 256))}
     k=${QMMA_K:-64}
     seed=${QMMA_SEED:-20261024}
-    [[ "$seed" =~ ^[0-9]{1,20}$ ]] || fail "QMMA_SEED must be a non-negative integer"
     [[ "$m" =~ ^[0-9]{1,10}$ && "$n" =~ ^[0-9]{1,10}$ && "$k" =~ ^[0-9]{1,10}$ ]] || \
         fail "QMMA_M, QMMA_N and QMMA_K must be unsigned integers"
     m=$((10#$m))
     n=$((10#$n))
     k=$((10#$k))
     (( m > 0 && n > 0 && k > 0 )) || fail "QMMA_M, QMMA_N and QMMA_K must be positive"
-    (( n % world_size == 0 && (n / world_size) % 256 == 0 )) || \
-        fail "N must be divisible by P and N/P must be a multiple of 256: N=$n P=$world_size"
+    (( n % world_size == 0 )) || \
+        fail "N must be divisible by P: N=$n P=$world_size"
     (( k % 32 == 0 )) || fail "K must be a multiple of 32: K=$k"
 
     data_dir=${QMMA_DATA_DIR:-${PROJECT_ROOT}/out/qmma/cross_node_P${world_size}/node${node_id}}
@@ -229,7 +207,11 @@ run_cross_node() {
         QMMA_DETERMINISTIC_DATA=1 QMMA_SEED="$seed" QMMA_CROSS_RENDEZVOUS="$cross_rendezvous" \
         bash "$0" local "$local_device_list" "$fmt" "$slots" "$lanes" "$rpn" \
             "$world_size" "$rank_start" "$ipport"; then
-        echo "[$(TS)] [cross-node] node=$node_id local ranks completed and were verified"
+        if [[ "$SKIP_VERIFY" == "1" ]]; then
+            echo "[$(TS)] [cross-node] node=$node_id local ranks completed (precision verification skipped)"
+        else
+            echo "[$(TS)] [cross-node] node=$node_id local ranks completed and were verified"
+        fi
     else
         local rc=$?
         echo "[$(TS)] [cross-node] node=$node_id failed with status=$rc" >&2
@@ -350,6 +332,7 @@ cross_node_rendezvous() {
     local n=$2
     local k=$3
     local case_index=$4
+    local h=$5
     local role
     local host
     local gate_host
@@ -385,7 +368,7 @@ cross_node_rendezvous() {
     echo "[$(TS)] [rendezvous] role=$role peer=$gate_host:$ready_port timeout=${timeout}s"
     if ! python3 - "$role" "$gate_host" "$ready_port" "$timeout" \
         "$RANK_SIZE" "$m" "$n" "$k" "$DATA_SEED" "$FMT" "$SLOT" "$LANE" "$RPN" \
-        "$case_index" "$SHAPE_COUNT" "$COMM_INTERVAL" "$IPPORT" "$RDMA_BACKEND" "$INSTALLED_COMMIT" <<'PY'
+        "$case_index" "$SHAPE_COUNT" "$h" "$IPPORT" "$RDMA_BACKEND" "$INSTALLED_COMMIT" <<'PY'
 import json
 import socket
 import sys
@@ -394,8 +377,7 @@ import time
 role, host, port_text, timeout_text = sys.argv[1:5]
 port = int(port_text)
 deadline = time.monotonic() + float(timeout_text)
-names = ("world_size", "M", "N", "K", "seed", "fmt", "slots", "lanes", "rpn", "case", "case_count",
-         "comm_interval")
+names = ("world_size", "M", "N", "K", "seed", "fmt", "slots", "lanes", "rpn", "case", "case_count", "H")
 config = {name: int(value) for name, value in zip(names, sys.argv[5:17])}
 config.update(bootstrap=sys.argv[17], rdma_backend=sys.argv[18], shmem_commit=sys.argv[19])
 protocol = "qmma-rendezvous-v1"
@@ -887,8 +869,15 @@ run_shape() {
         return 2
     fi
     chunk_n=$((n / RANK_SIZE))
-    if (( chunk_n % 256 != 0 )); then
-        echo "[$(TS)] $label [SKIP] source=$source M=$m K=$k N=$n: N/P must be divisible by 256 (got $chunk_n)"
+    # Match the executable's tile selection before generating data or starting ranks.
+    local m0=128
+    local n0=256
+    if (( FMT == 2 && chunk_n % n0 != 0 )); then
+        m0=256
+        n0=128
+    fi
+    if (( chunk_n % n0 != 0 )); then
+        echo "[$(TS)] $label [SKIP] source=$source M=$m K=$k N=$n: N/P=$chunk_n must be a multiple of $n0 for fmt=$FMT"
         return 2
     fi
     if (( k % 32 != 0 )); then
@@ -896,7 +885,18 @@ run_shape() {
         return 2
     fi
 
-    echo "[$(TS)] $label start: M=$m K=$k N=$n chunkN=$chunk_n data_dir=$case_data_dir"
+    local interval=$COMM_INTERVAL
+    if [[ "$COMM_INTERVAL_DISPLAY" == "auto" ]]; then
+        interval=$(((m + 255) / 256))
+        (( interval <= 32 )) || interval=32
+    fi
+    local h=$((m0 * interval))
+    if (( h > 8192 )); then
+        echo "[$(TS)] $label [FAIL] H=$h (M0=$m0, interval=$interval) exceeds 8192" >&2
+        return 1
+    fi
+
+    echo "[$(TS)] $label start: M=$m K=$k N=$n chunkN=$chunk_n H=$h data_dir=$case_data_dir"
     echo "[$(TS)] $label [1/4] checking shape data cache"
     if case_cache_valid "$case_data_dir" "$m" "$k" "$n"; then
         echo "[$(TS)] $label [cache hit] fmt=$FMT P=$RANK_SIZE seed=$DATA_SEED data_dir=$case_data_dir"
@@ -938,7 +938,7 @@ run_shape() {
 
     if (( RANK_SIZE > RPN )) && [[ "${QMMA_CROSS_RENDEZVOUS:-1}" != "0" ]]; then
         echo "[$(TS)] $label [2.5/4] cross-node launch gate before starting ranks"
-        cross_node_rendezvous "$m" "$n" "$k" "$((shape_idx + 1))"
+        cross_node_rendezvous "$m" "$n" "$k" "$((shape_idx + 1))" "$h"
         echo "[$(TS)] $label       launch gate passed"
     fi
 
@@ -1072,17 +1072,21 @@ run_shape() {
         fi
     fi
 
-    echo "[$(TS)] $label [4/4] verifying $LOCAL_RANKS rank output(s)"
+    echo "[$(TS)] $label [4/4] checking $LOCAL_RANKS rank output(s)"
+    local output_file
     for (( idx = 0; idx < LOCAL_RANKS; ++idx )); do
         rank=$((RANK_START + idx))
-        if [[ ! -f "${case_data_dir}/output_${rank}.bin" ]]; then
+        output_file="${case_data_dir}/output_${rank}.bin"
+        if [[ ! -f "$output_file" || ! -s "$output_file" ]]; then
             status=1
-            echo "[$(TS)] $label [FAIL] output_${rank}.bin missing" >&2
+            echo "[$(TS)] $label [FAIL] output_${rank}.bin missing or empty" >&2
+            continue
+        fi
+        if [[ "$SKIP_VERIFY" == "1" ]]; then
             continue
         fi
         echo "[$(TS)] $label verifying rank=$rank"
-        if python3 "$VERIFY_SCRIPT" "${case_data_dir}/output_${rank}.bin" "${case_data_dir}/golden_${rank}.bin" \
-            bf16 "$m" "$n" "$k"; then
+        if python3 "$VERIFY_SCRIPT" "$output_file" "${case_data_dir}/golden_${rank}.bin" bf16 "$m" "$n" "$k"; then
             echo "[$(TS)] $label rank=$rank precision PASS"
         else
             rc=$?
@@ -1091,20 +1095,22 @@ run_shape() {
         fi
     done
 
-    if (( status == 0 )); then
-        echo "[$(TS)] $label [PASS] M=$m K=$k N=$n"
-    else
+    if (( status != 0 )); then
         echo "[$(TS)] $label [FAIL] M=$m K=$k N=$n" >&2
+    elif [[ "$SKIP_VERIFY" == "1" ]]; then
+        echo "[$(TS)] $label [SKIP VERIFY] M=$m K=$k N=$n completed"
+    else
+        echo "[$(TS)] $label [PASS] M=$m K=$k N=$n"
     fi
     return "$status"
 }
 
 OVERALL_STATUS=0
-PASSED=0
+COMPLETED=0
 SKIPPED=0
 for (( shape_idx = 0; shape_idx < SHAPE_COUNT; ++shape_idx )); do
     if run_shape "$shape_idx"; then
-        PASSED=$((PASSED + 1))
+        COMPLETED=$((COMPLETED + 1))
     else
         rc=$?
         if (( rc == 2 )); then
@@ -1116,12 +1122,14 @@ for (( shape_idx = 0; shape_idx < SHAPE_COUNT; ++shape_idx )); do
     fi
 done
 
-if (( OVERALL_STATUS == 0 && PASSED == 0 && SKIPPED > 0 )); then
-    echo "[$(TS)] [ERROR] no CSV shape is compatible with P=$RANK_SIZE" >&2
+if (( OVERALL_STATUS != 0 )); then
+    echo "[$(TS)] [FAIL] test stopped after $COMPLETED completed shape(s) (skipped=$SKIPPED)" >&2
+elif (( COMPLETED == 0 && SKIPPED > 0 )); then
+    echo "[$(TS)] [ERROR] no shape is compatible with fmt=$FMT P=$RANK_SIZE" >&2
     OVERALL_STATUS=1
-elif (( OVERALL_STATUS == 0 )); then
-    echo "[$(TS)] [PASS] all $PASSED executed shape(s) verified (fmt=$FMT, P=$RANK_SIZE, skipped=$SKIPPED)"
+elif [[ "$SKIP_VERIFY" == "1" ]]; then
+    echo "[$(TS)] [SKIP VERIFY] all $COMPLETED executed shape(s) completed (fmt=$FMT, P=$RANK_SIZE, skipped=$SKIPPED)"
 else
-    echo "[$(TS)] [FAIL] test stopped after $PASSED passed shape(s) (skipped=$SKIPPED)" >&2
+    echo "[$(TS)] [PASS] all $COMPLETED executed shape(s) verified (fmt=$FMT, P=$RANK_SIZE, skipped=$SKIPPED)"
 fi
 exit "$OVERALL_STATUS"

@@ -33,7 +33,10 @@
 // the compatibility local to the QP users so public headers retain stock
 // semantics.
 #if defined(__CCE_AICORE__)
-#include "tiling/platform/platform_ascendc.h"
+// OAT can misread adjacent segments of the SDK path as a license identifier.
+#define CATCCOS_QMMA_PLATFORM_HEADER(directory) <directory/platform/platform_ascendc.h>
+#include CATCCOS_QMMA_PLATFORM_HEADER(tiling)
+#undef CATCCOS_QMMA_PLATFORM_HEADER
 #ifdef ASCENDC_ASSERT
 #undef ASCENDC_ASSERT
 #endif
@@ -93,11 +96,13 @@ CATLASS_HOST_DEVICE inline uint32_t QuantA2AActualRoundRows(uint32_t m, uint32_t
     return remaining < h ? static_cast<uint32_t>(remaining) : h;
 }
 
-// 完整的本地 MatMul 结果先写入对称 TX 区:每一轮都有自己独立的目标窗口,
-// 因此不需要任何"消费确认"(ACK)——数据不会被覆盖,窗口之间互不重叠。
+// TX 和生产票按物理槽分配，远端 PUT 直接写入最终输出 Y。
 struct QuantA2ASymLayout {
     static constexpr uint32_t FLAG_BYTES = 64;
     static constexpr uint32_t MAX_PEERS = 32;
+    static constexpr uint32_t TX_STAGES = 2;
+
+    static CATLASS_HOST_DEVICE uint32_t SlotCount(uint32_t rounds) { return rounds < TX_STAGES ? rounds : TX_STAGES; }
 
     /// 把字节数向上对齐到 64B(FLAG_BYTES)边界。
     static CATLASS_HOST_DEVICE uint64_t AlignFlag(uint64_t value)
@@ -105,11 +110,11 @@ struct QuantA2ASymLayout {
         return (value + FLAG_BYTES - 1) / FLAG_BYTES * FLAG_BYTES;
     }
 
-    /// TX 区容量:每轮每个 peer 一个 (H, q) 行块,共 rounds × P 块。
+    /// TX 区容量:每槽每个 peer 一个 (H, q) 行块。
     static CATLASS_HOST_DEVICE uint64_t
-    TxBytes(uint32_t rounds, uint32_t p, uint32_t h, uint32_t q, uint32_t elementBytes)
+    TxBytes(uint32_t slots, uint32_t p, uint32_t h, uint32_t q, uint32_t elementBytes)
     {
-        return static_cast<uint64_t>(rounds) * p * h * q * elementBytes;
+        return static_cast<uint64_t>(slots) * p * h * q * elementBytes;
     }
 
     /// 输出区容量:Y=[P*m, q] 的 bf16 字节数。
@@ -126,28 +131,27 @@ struct QuantA2ASymLayout {
         return static_cast<uint64_t>(2 * p + 1) * FLAG_BYTES + FLAG_BYTES - 1;
     }
 
-    // 生产票区:每个 (轮, peer, AIC) 一个标志、独占 cache line——
+    // 生产票区:每个 (槽, peer, AIC) 一个标志、独占 cache line——
     // AIV 解锁一个 peer 的票时,不必等其他 peer 同轮完成。
-    static CATLASS_HOST_DEVICE uint64_t ProdPeerDoneBytes(uint32_t rounds, uint32_t p, uint32_t aicNum)
+    static CATLASS_HOST_DEVICE uint64_t ProdPeerDoneBytes(uint32_t slots, uint32_t p, uint32_t aicNum)
     {
-        return static_cast<uint64_t>(rounds) * p * aicNum * FLAG_BYTES;
+        return static_cast<uint64_t>(slots) * p * aicNum * FLAG_BYTES;
     }
 
-    // 对称区总容量 = TX(各轮) + Y(输出) + Ready 工作区 + producer tickets;
+    // 对称区总容量 = TX + Y(输出) + Ready 工作区 + producer tickets;
     // main.cpp 按 4K 对齐申请。
     static CATLASS_HOST_DEVICE uint64_t
-    TotalBytes(uint32_t rounds, uint32_t p, uint32_t m, uint32_t h, uint32_t q, uint32_t elementBytes, uint32_t aicNum)
+    TotalBytes(uint32_t slots, uint32_t p, uint32_t m, uint32_t h, uint32_t q, uint32_t elementBytes, uint32_t aicNum)
     {
-        return AlignFlag(TxBytes(rounds, p, h, q, elementBytes) + YBytes(m, p, q, elementBytes) + ReadyBytes(p)) +
-               ProdPeerDoneBytes(rounds, p, aicNum);
+        return AlignFlag(TxBytes(slots, p, h, q, elementBytes) + YBytes(m, p, q, elementBytes) + ReadyBytes(p)) +
+               ProdPeerDoneBytes(slots, p, aicNum);
     }
 
-    /// TX 内偏移:第 round 轮中"给 peer 的行块"的字节基址
-    /// ((round*P + peer) * H * q * b)。
+    /// 物理槽中给 peer 的行块偏移:((slot*P + peer) * H * q * b)。
     static CATLASS_HOST_DEVICE uint64_t
-    TxPeerOff(uint32_t round, uint32_t p, uint32_t peer, uint32_t h, uint32_t q, uint32_t elementBytes)
+    TxPeerOff(uint32_t slot, uint32_t p, uint32_t peer, uint32_t h, uint32_t q, uint32_t elementBytes)
     {
-        return (static_cast<uint64_t>(round) * p + peer) * h * q * elementBytes;
+        return (static_cast<uint64_t>(slot) * p + peer) * h * q * elementBytes;
     }
 };
 
@@ -242,7 +246,7 @@ public:
 #endif
     }
 
-    /// 开始 UDMA/RDMA 提交段计时(按引擎分槽,互不覆盖)。
+    /// 开始 UDMA/RDMA 提交及本轮所需的 quiet 计时。
     CATLASS_DEVICE void BeginCopy(bool isUdma)
     {
 #ifdef ENABLE_TIMER
@@ -256,7 +260,7 @@ public:
 #endif
     }
 
-    /// 结束当前 UDMA/RDMA 提交段。
+    /// 结束当前 UDMA/RDMA 搬运段。
     CATLASS_DEVICE void EndCopy(bool isUdma)
     {
 #ifdef ENABLE_TIMER
@@ -347,13 +351,12 @@ using Catlass::MatrixCoord;
 ///   本版与主算子(GET 拉模式)的根本差异:**peer 粒度就绪的 PUT 推模式**。
 ///   一轮的时序:
 ///     1) AIC 每轮按跨机、同机、本卡顺序处理 peer:
-///        self 列块直写 Y,远端列块写本卡对称 TX[round];
+///        self 列块直写 Y,远端列块写本卡对称 TX[round % 2];
 ///     2) 每个 peer 的所有分片同步落 GM 后,各 AIC 立即发布该 peer 的完成票;
 ///     3) 对应 AIV 只轮询自己 peer 的完成票,就绪后立刻用 CommBlock PUT
 ///        整窗到对端 Y;某一 peer 就绪不再等待其它 peer 或其它 rank;
-///     4) 尾部 Ready.Notify/WaitAll:确认所有 peer 推完,才能释放对称区。
-///   窗口互不重叠,无 ACK。AIC 处理下一个 peer 时,上一 peer 的 UDMA/RDMA
-///   搬运已经可以与 Cube 计算重叠。
+///     4) 复用前,本卡 AIV 先等所有旧窗搬完,再发硬件 flag 交还整槽;
+///     5) 尾部 Ready.Notify/WaitAll 确认所有 peer 推完,才能释放对称区。
 /// ------------------------------------------------------------------------
 template <class BlockMmad_, class BlockMmadScheduler_, class BlockComm_, class CommScheduler_, bool IsQuantized_>
 class QuantMatmulAllToAll {
@@ -374,6 +377,7 @@ public:
     using LayoutY = typename BlockMmad::LayoutC;
     using CopyTransport = Catccos::detail::CopyTransport;
     using Ready = Catccos::Comm::Tile::TileHierarchicalReady;
+    using SymLayout = detail::QuantA2ASymLayout;
 
     static constexpr bool IS_QUANTIZED = IsQuantized_;
     using ScaleTraits = detail::QuantA2AScaleTraits<BlockMmad, IS_QUANTIZED>;
@@ -402,7 +406,7 @@ public:
         uint32_t aicNum;
         uint32_t commInterval;
         uint32_t laneNum;
-        uint32_t epoch; // 跨调用代数:Ready 协议用它区分不同调用
+        uint32_t epoch; // 跨调用代数，供 Ready 和生产票使用
         GM_ADDR ptrA;
         GM_ADDR ptrB;
         GM_ADDR ptrAScale;
@@ -420,7 +424,7 @@ public:
         uint32_t h;
         uint32_t laneNum;
         uint32_t epoch; // 跨调用代数(与 Arguments.epoch 一致)
-        uint32_t targetOrder[detail::QuantA2ASymLayout::MAX_PEERS];
+        uint32_t targetOrder[SymLayout::MAX_PEERS];
         __gm__ ElementA* ptrA;
         LayoutA layoutA;
         __gm__ ElementB* ptrB;
@@ -441,7 +445,7 @@ public:
 
     /// host 侧烘焙 Params:构建 layout、预生成 targetOrder
     /// (跨节点→同节点→本卡),并把对称区切出
-    /// [TX 各轮][Y 输出][Ready 工作区][生产票] 四个子指针。
+    /// [TX 槽][Y 输出][Ready 工作区][生产票] 四个子指针。
     static Params ToUnderlyingArguments(Arguments const& args, uint8_t* = nullptr)
     {
         Params p{};
@@ -479,16 +483,15 @@ public:
 
         const uint32_t q = args.problemShape.n() / args.rankSize;
         const uint32_t rounds = detail::QuantA2ARoundCount(args.problemShape.m(), p.h);
+        const uint32_t slots = SymLayout::SlotCount(rounds);
         auto* sym = reinterpret_cast<__gm__ uint8_t*>(args.ptrSymmetric);
         p.txBase = sym;
-        __gm__ uint8_t* cur = sym + detail::QuantA2ASymLayout::TxBytes(rounds, args.rankSize, p.h, q, sizeof(ElementY));
+        __gm__ uint8_t* cur = sym + SymLayout::TxBytes(slots, args.rankSize, p.h, q, sizeof(ElementY));
         p.ptrY = reinterpret_cast<__gm__ ElementY*>(cur);
-        cur += detail::QuantA2ASymLayout::YBytes(args.problemShape.m(), args.rankSize, q, sizeof(ElementY));
+        cur += SymLayout::YBytes(args.problemShape.m(), args.rankSize, q, sizeof(ElementY));
         p.readyWorkspace = cur;
-        cur += detail::QuantA2ASymLayout::ReadyBytes(args.rankSize);
-        cur = reinterpret_cast<__gm__ uint8_t*>(
-            (reinterpret_cast<uintptr_t>(cur) + detail::QuantA2ASymLayout::FLAG_BYTES - 1) &
-            ~(static_cast<uintptr_t>(detail::QuantA2ASymLayout::FLAG_BYTES) - 1));
+        cur += SymLayout::ReadyBytes(args.rankSize);
+        cur = reinterpret_cast<__gm__ uint8_t*>(SymLayout::AlignFlag(reinterpret_cast<uintptr_t>(cur)));
         p.prodPeerDone = reinterpret_cast<__gm__ volatile uint64_t*>(cur);
         return p;
     }
@@ -538,16 +541,20 @@ public:
             tensorScaleB = tla::MakeTensor(gmScaleB, params.layoutBScale, Catlass::Arch::PositionGM{});
         }
 
-        // TX 按 (H, q) 行主序视图;每轮每 peer 的行块用 TxPeerOff 再偏移。
+        // TX 按 (H, q) 行主序视图;每槽每 peer 的行块用 TxPeerOff 再偏移。
         const auto layoutTagRound = Catlass::layout::RowMajor::MakeLayout<ElementY>(params.h, q);
         const auto layoutRound = tla::MakeLayoutFromTag(layoutTagRound);
         AscendC::GlobalTensor<ElementY> gmTX;
         gmTX.SetGlobalBuffer(reinterpret_cast<__gm__ ElementY*>(params.txBase));
 
         // ---- 逐轮计算:第 round 轮负责行 [round*H, round*H+actualH) ----
-        // AIC 全程零等待:不等 AIV、不等对端;每完成一个 peer 就发完成票,
-        // 对应 AIV 即可开始推该窗,与后续 peer 的计算重叠。
         for (uint32_t round = 0; round < rounds; ++round) {
+            const uint32_t slot = round % SymLayout::TX_STAGES;
+            if (round >= SymLayout::TX_STAGES) {
+                Catlass::Arch::CrossCoreFlag slotReleased(slot);
+                Catlass::Arch::CrossCoreWaitFlag(slotReleased);
+            }
+            const uint64_t ticket = ProductionTicket(params.epoch, round);
             const uint32_t actualH = detail::QuantA2AActualRoundRows(problem.m(), params.h, round);
             const GemmCoord actualProblemShape{actualH, problem.n(), problem.k()};
             BlockMmadScheduler mmadScheduler(actualProblemShape, mmadBlockShape.GetCoordMN());
@@ -604,10 +611,9 @@ public:
                             blockMmad(tensorBlockA, tensorBlockB, tensorBlockY, actualBlockShape);
                         }
                     } else {
-                        // remote:写 TX[round] 的 peer 行块,供本卡对应 AIV 立即 PUT。
+                        // remote:写 TX[slot] 的 peer 行块,供本卡对应 AIV 立即 PUT。
                         const uint64_t txElementOffset =
-                            detail::QuantA2ASymLayout::TxPeerOff(
-                                round, params.rankSize, peer, params.h, q, sizeof(ElementY)) /
+                            SymLayout::TxPeerOff(slot, params.rankSize, peer, params.h, q, sizeof(ElementY)) /
                             sizeof(ElementY);
                         const auto txOffset = tla::MakeCoord(offsetMN.row(), offsetMN.column() - peer * q);
                         auto gmTXBlock = gmTX[txElementOffset];
@@ -642,17 +648,14 @@ public:
                     }
                 }
                 AscendC::PipeBarrier<PIPE_ALL>();
-                PublishAicPeerFlag(params, round, peer, aicoreIdx, params.epoch);
+                PublishAicPeerFlag(params, slot, peer, aicoreIdx, ticket);
             }
             timer.EndCompute();
         }
         AscendC::PipeBarrier<PIPE_ALL>();
     }
 
-    /// AIV(通信侧):一 AIV 绑一 peer(CommScheduler 绑定)。每轮只轮询该 peer
-    /// 的全部 AIC 完成票,不等待其它 peer、其它 rank,也不执行全 rank barrier;
-    /// 到齐后立即把 TX[round] 中的整窗 PUT 推到对端 Y。
-    /// 尾部 Ready.Notify/WaitAll 收账:所有 peer 推完才可释放对称区。
+    /// AIV 按 peer 等生产票并开始 PUT。需要复用槽时，本卡 AIV 共同确认该槽已搬完。
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIV>(Params const& params)
     {
@@ -662,6 +665,11 @@ public:
         const uint32_t rounds = detail::QuantA2ARoundCount(params.problemShape.m(), params.h);
         // 绑定 peer:aivIdx 即 peer 序号(一 AIV 一 peer);transport 由节点归属决定。
         CommScheduler commScheduler({params.h, rowBytes, params.rankSize}, params.rankIdx, aivIdx);
+        const bool active = commScheduler.IsActiveCore();
+        const uint32_t peer = commScheduler.GetPeer();
+        const bool remote = active && peer != params.rankIdx;
+        const CopyTransport transport = active ? commScheduler.GetTransport() : CopyTransport::Mte;
+        const bool isUdma = transport == CopyTransport::Udma;
 
         typename BlockComm::Params blockParams{};
         if constexpr (BlockComm::IsDynamic) {
@@ -674,35 +682,42 @@ public:
 
         timer.BeginAivEnvelope();
         for (uint32_t round = 0; round < rounds; ++round) {
-            if (!commScheduler.IsActiveCore()) {
-                continue;
+            const uint32_t slot = round % SymLayout::TX_STAGES;
+            const bool willReuseSlot = round + SymLayout::TX_STAGES < rounds;
+            if (remote) {
+                timer.BeginWait();
+                PollPeerProduction(params, slot, peer, ProductionTicket(params.epoch, round));
+                timer.EndWait();
+
+                const uint32_t actualH = detail::QuantA2AActualRoundRows(params.problemShape.m(), params.h, round);
+                timer.BeginCopy(isUdma);
+                CopyWindow(blockCopy, params, peer, transport, round, slot, actualH);
+                // BlockComm 已等待 RDMA 完成。UDMA 的源槽须保留到所有数据 QP quiet。
+                if (willReuseSlot && isUdma) {
+                    for (uint32_t qp = 0; qp < params.laneNum; ++qp) {
+                        aclshmemx_udma_qp_quiet(peer, qp);
+                    }
+                }
+                timer.EndCopy(isUdma);
             }
-            const uint32_t peer = commScheduler.GetPeer();
-            // ① 忙等本轮该 peer 的全部 AIC 生产票(刻意自旋:就绪即刻推窗)
-            timer.BeginWait();
-            PollPeerProduction(params, round, peer, params.epoch);
-            timer.EndWait();
-            // ② self 轮:AIC 已把本卡列块直写 Y,无搬运
-            if (peer == params.rankIdx) {
-                continue;
+            if (willReuseSlot) {
+                // self 和空闲 AIV 也参加汇合，每组两个 AIV 向配对 AIC 交还同一槽。
+                Catlass::Arch::CrossCoreBarrier<0x0, PIPE_MTE3>();
+                Catlass::Arch::CrossCoreFlag slotReleased(slot);
+                Catlass::Arch::CrossCoreSetFlag<0x2, PIPE_MTE3>(slotReleased);
             }
-            // ③ 推送整窗:本地生产票已齐,PUT 直接起飞(无跨 rank 握手);
-            //    多轮的 PUT 在 QP 中异步在途,由尾部 Notify 的 quiet 统一确认。
-            const uint32_t actualH = detail::QuantA2AActualRoundRows(params.problemShape.m(), params.h, round);
-            const CopyTransport transport = commScheduler.GetTransport();
-            timer.BeginCopy(transport == CopyTransport::Udma);
-            CopyWindow(blockCopy, params, peer, transport, round, actualH);
-            timer.EndCopy(transport == CopyTransport::Udma);
         }
 
-        // ---- 尾部收账 ----
-        // 活跃 AIV 通知对端"我的全部轮次已推完"(Ready 协议,带 epoch 防跨调用混淆):
-        // 先 quiet 该 peer 的全部 payload QP(在途 PUT 全部送达),再经 QP0 推通知;
-        // 仅 AIV0 等待所有对端的通知——之后本卡对称 TX 区才可安全释放/复用。
-        if (commScheduler.IsActiveCore()) {
-            ready.Notify(
-                commScheduler.GetPeer(), commScheduler.GetTransport(), params.epoch, params.laneNum, readyScratch,
-                READY_EVENT_ID);
+        // Notify 确认剩余 PUT 完成后发 Ready；本卡 Y 由 AIC 直写，等到最后一轮生产票即可。
+        if (active) {
+            if (peer == params.rankIdx && rounds != 0) {
+                const uint32_t lastRound = rounds - 1;
+                timer.BeginWait();
+                PollPeerProduction(
+                    params, lastRound % SymLayout::TX_STAGES, peer, ProductionTicket(params.epoch, lastRound));
+                timer.EndWait();
+            }
+            ready.Notify(peer, transport, params.epoch, params.laneNum, readyScratch, READY_EVENT_ID);
         }
         if (aivIdx == 0) {
             ready.WaitAll(params.epoch);
@@ -712,48 +727,52 @@ public:
     }
 
 private:
-    static CATLASS_DEVICE __gm__ volatile uint64_t* ProdPeerDoneSlot(
-        Params const& params, uint32_t round, uint32_t peer, uint32_t aic)
+    static CATLASS_DEVICE uint64_t ProductionTicket(uint32_t epoch, uint32_t round)
     {
-        /// 生产票寻址:[round][peer][aic] 三级,每票独占 64B cache line。
-        constexpr uint64_t wordsPerFlag = detail::QuantA2ASymLayout::FLAG_BYTES / sizeof(uint64_t);
-        const uint64_t index = ((static_cast<uint64_t>(round) * params.rankSize + peer) * params.aicNum) + aic;
+        // 物理槽复用时，用绝对轮次区分同一 epoch 内的旧票。
+        return (static_cast<uint64_t>(epoch) << 32) | (static_cast<uint64_t>(round) + 1);
+    }
+
+    static CATLASS_DEVICE __gm__ volatile uint64_t* ProdPeerDoneSlot(
+        Params const& params, uint32_t slot, uint32_t peer, uint32_t aic)
+    {
+        /// 生产票寻址:[slot][peer][aic] 三级,每票独占 64B cache line。
+        constexpr uint64_t wordsPerFlag = SymLayout::FLAG_BYTES / sizeof(uint64_t);
+        const uint64_t index = ((static_cast<uint64_t>(slot) * params.rankSize + peer) * params.aicNum) + aic;
         return params.prodPeerDone + index * wordsPerFlag;
     }
 
     /// 发布"本 AIC 对 (round, peer) 的份额已完成":写 ticket 并刷新 cache line。
     static CATLASS_DEVICE void PublishAicPeerFlag(
-        Params const& params, uint32_t round, uint32_t peer, uint32_t aic, uint64_t ticket)
+        Params const& params, uint32_t slot, uint32_t peer, uint32_t aic, uint64_t ticket)
     {
-        QuantA2AQp::PublishFlag(ProdPeerDoneSlot(params, round, peer, aic), ticket);
+        QuantA2AQp::PublishFlag(ProdPeerDoneSlot(params, slot, peer, aic), ticket);
     }
 
     /// 忙等"round 轮 peer 的全部 AIC 生产票"到位:每票先 DcciLine 刷新
     /// 再 volatile 读,>= ticket 即该 AIC 的份额完成。刻意不睡眠——
     /// AIV 就绪后立刻推窗,不让已就绪的数据干等。
-    static CATLASS_DEVICE void PollPeerProduction(Params const& params, uint32_t round, uint32_t peer, uint64_t ticket)
+    static CATLASS_DEVICE void PollPeerProduction(Params const& params, uint32_t slot, uint32_t peer, uint64_t ticket)
     {
         for (uint32_t aic = 0; aic < params.aicNum; ++aic) {
-            auto* flag = ProdPeerDoneSlot(params, round, peer, aic);
+            auto* flag = ProdPeerDoneSlot(params, slot, peer, aic);
             do {
                 QuantA2AQp::DcciLine(reinterpret_cast<__gm__ void*>(const_cast<__gm__ uint64_t*>(flag)));
             } while (QuantA2AQp::VolatileLoad64(flag) < ticket);
         }
     }
 
-    /// 推送一个通信窗:src = 本卡 TX[round] 里给 peer 的整窗(actualH×q 行),
-    /// dst = 对端 Y 的 peer 行块第 round 轮窗口;整窗交给 BlockComm,
+    /// 推送一个通信窗:src = 本卡 TX[slot] 里给 peer 的整窗(actualH×q 行),
+    /// dst = 对端 Y 中本源 rank 的第 round 轮窗口;整窗交给 BlockComm,
     /// 由它按 transport(UDMA/RDMA)与 laneNum 拆分到各数据 QP 执行。
     CATLASS_DEVICE void CopyWindow(
         BlockComm& blockCopy, Params const& params, uint32_t peer, CopyTransport transport, uint32_t round,
-        uint32_t actualH) const
+        uint32_t slot, uint32_t actualH) const
     {
         const uint32_t q = params.problemShape.n() / params.rankSize;
         const uint32_t rowBytes = q * sizeof(ElementY);
-        // src:本卡 TX[round] 的 peer 行块(TxPeerOff 定位);
-        // dst:对端 Y 的 peer 行块第 round 轮窗口(行 rankIdx*m + round*H 起)。
-        const uint64_t srcOffset =
-            detail::QuantA2ASymLayout::TxPeerOff(round, params.rankSize, peer, params.h, q, sizeof(ElementY));
+        // dst 从本源 rank 的绝对行偏移开始，与物理槽无关。
+        const uint64_t srcOffset = SymLayout::TxPeerOff(slot, params.rankSize, peer, params.h, q, sizeof(ElementY));
         const uint64_t dstOffset =
             static_cast<uint64_t>(static_cast<uint64_t>(params.rankIdx) * params.problemShape.m() + round * params.h) *
             rowBytes;

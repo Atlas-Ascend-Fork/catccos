@@ -6,6 +6,7 @@
 # Please refer to the License for details. You may not use this file except in compliance with the License.
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
 #
 """Fast input and golden generator for QuantMatmul AllToAll along N."""
 
@@ -26,6 +27,9 @@ GOLDEN_MEMORY_CAP = 128 << 20
 FP8_PATTERN_BYTES = np.array([0x30, 0x38, 0x3C, 0x40], dtype=np.uint8)
 FP4_PATTERN_NIBBLES = np.array([0x1, 0x2, 0x3, 0x4], dtype=np.uint8)
 PATTERN_VALUES = np.array([0.5, 1.0, 1.5, 2.0], dtype=np.float32)
+# Encodings of the same values doubled.
+FP8_DOUBLE_BYTES = np.array([0x38, 0x40, 0x44, 0x48], dtype=np.uint8)
+FP4_DOUBLE_NIBBLES = np.array([0x2, 0x4, 0x5, 0x6], dtype=np.uint8)
 
 
 def _log(message):
@@ -45,12 +49,12 @@ def _write_array(handle, array):
     np.ascontiguousarray(array).tofile(handle)
 
 
-def _a_value_index(rows, groups, source, seed_phase):
-    return (rows % 7 + groups + 3 * source + seed_phase) % 4
+def _a_value_index(rows, groups, seed_phase):
+    return (rows % 7 + groups + seed_phase) % 4
 
 
-def _a_scale_raw(rows, groups, source, seed_phase):
-    return (125 + (rows // 7 + groups + source + seed_phase) % 3).astype(np.uint8)
+def _a_scale_raw(rows, groups, seed_phase):
+    return (125 + (rows // 7 + groups + seed_phase) % 3).astype(np.uint8)
 
 
 def _b_value_index(columns, groups, seed_phase):
@@ -61,24 +65,38 @@ def _b_scale_raw(groups, columns, seed_phase):
     return np.broadcast_to(123 + ((groups + seed_phase) % 2), (groups.shape[0], columns.shape[1])).astype(np.uint8)
 
 
-def _write_a(fmt, path, m, k, scale_groups, padded_groups, source, seed_phase):
+def _write_a(fmt, path, m, scale_groups, source, seed_phase):
+    if fmt == 0:
+        values, doubled, sign_bit = FP8_PATTERN_BYTES, FP8_DOUBLE_BYTES, 0x80
+    else:
+        values, doubled, sign_bit = FP4_PATTERN_NIBBLES, FP4_DOUBLE_NIBBLES, 0x8
+    # Double the first source elements of every K group. Alternating signs
+    # separate adjacent ranks even after the output is rounded to BF16.
+    pattern = np.repeat(values[:, None], BLOCK_SIZE, axis=1)
+    pattern[:, :source] = doubled[:, None]
+    if source % 2:
+        pattern |= sign_bit
+    if fmt == 1:
+        pattern = pattern[:, 0::2] | (pattern[:, 1::2] << 4)
+
+    # Existing data directories may contain hard links to rank 0's A.
+    path.unlink(missing_ok=True)
     groups = np.arange(scale_groups, dtype=np.int64)[None, :]
     with path.open("wb") as data_file:
         for first in range(0, m, GEN_ROW_BLOCK):
             rows = np.arange(first, min(first + GEN_ROW_BLOCK, m), dtype=np.int64)[:, None]
-            index = _a_value_index(rows, groups, source, seed_phase)
-            if fmt == 0:
-                block = np.repeat(FP8_PATTERN_BYTES[index], BLOCK_SIZE, axis=1)[:, :k]
-            else:
-                nibble = np.repeat(FP4_PATTERN_NIBBLES[index], BLOCK_SIZE, axis=1)[:, :k]
-                block = np.bitwise_or(nibble[:, 0::2], np.left_shift(nibble[:, 1::2], 4))
-            _write_array(data_file, block)
+            index = _a_value_index(rows, groups, seed_phase)
+            _write_array(data_file, pattern[index].reshape(rows.size, -1))
 
-    with path.with_name(path.name.replace("_a.bin", "_a_scale.bin")).open("wb") as scale_file:
+
+def _write_a_scale(path, m, scale_groups, padded_groups, seed_phase):
+    path.unlink(missing_ok=True)
+    groups = np.arange(scale_groups, dtype=np.int64)[None, :]
+    with path.open("wb") as scale_file:
         for first in range(0, m, GEN_ROW_BLOCK):
             rows = np.arange(first, min(first + GEN_ROW_BLOCK, m), dtype=np.int64)[:, None]
             scale = np.full((rows.shape[0], padded_groups), 127, dtype=np.uint8)
-            scale[:, :scale_groups] = _a_scale_raw(rows, groups, source, seed_phase)
+            scale[:, :scale_groups] = _a_scale_raw(rows, groups, seed_phase)
             _write_array(scale_file, scale)
 
 
@@ -116,15 +134,15 @@ def _link_or_copy(source, destination):
         shutil.copyfile(source, destination)
 
 
-def _a_factors(rows, scale_groups, source, seed_phase):
+def _a_factors(rows, scale_groups, seed_phase):
     rows = rows[:, None]
     groups = np.arange(scale_groups, dtype=np.int64)[None, :]
-    value = PATTERN_VALUES[_a_value_index(rows, groups, source, seed_phase)]
-    scale = _e8m0_values(_a_scale_raw(rows, groups, source, seed_phase))
+    value = PATTERN_VALUES[_a_value_index(rows, groups, seed_phase)]
+    scale = _e8m0_values(_a_scale_raw(rows, groups, seed_phase))
     return value * scale
 
 
-def _build_b_factors(k, n, scale_groups, seed_phase):
+def _build_b_factors(n, scale_groups, seed_phase):
     groups = np.arange(scale_groups, dtype=np.int64)[:, None]
     columns = np.arange(n, dtype=np.int64)[None, :]
     value = PATTERN_VALUES[_b_value_index(columns, groups, seed_phase)]
@@ -140,30 +158,40 @@ def _create_golden_files(data_dir, rank_size, m, chunk_n):
     ]
 
 
-def _generate_fast_golden(data_dir, rank_size, m, n, k, seed_phase):
-    chunk_n = n // rank_size
-    scale_groups, _ = _groups(k)
-    golden = _create_golden_files(data_dir, rank_size, m, chunk_n)
-    b_factors = _build_b_factors(k, n, scale_groups, seed_phase)
-    row_block = min(GEN_ROW_BLOCK, max(1, GOLDEN_MEMORY_CAP // max(4 * n, 1)))
+def _write_golden_rows(golden, partial, first_row, chunk_n, factor=1.0):
+    last_row = first_row + partial.shape[0]
+    for rank, output in enumerate(golden):
+        first_column = rank * chunk_n
+        columns = partial[:, first_column : first_column + chunk_n]
+        np.multiply(columns, factor, out=output[first_row:last_row])
 
-    for source in range(rank_size):
-        for first in range(0, m, row_block):
-            last = min(first + row_block, m)
-            rows = np.arange(first, last, dtype=np.int64)
-            partial = _a_factors(rows, scale_groups, source, seed_phase) @ b_factors
-            partial *= np.float32(BLOCK_SIZE)
-            destination_row = source * m + first
-            destination_row_end = source * m + last
-            for rank in range(rank_size):
-                first_column = rank * chunk_n
-                golden[rank][destination_row:destination_row_end, :] = partial[:, first_column : first_column + chunk_n]
-        _log(f"golden source {source + 1}/{rank_size}")
 
+def _flush_golden(golden):
     for rank, output in enumerate(golden):
         output.flush()
         _log(f"golden rank={rank} written")
-    del golden
+
+
+def _generate_fast_golden(data_dir, rank_size, m, n, scale_groups, seed_phase):
+    chunk_n = n // rank_size
+    golden = _create_golden_files(data_dir, rank_size, m, chunk_n)
+    b_factors = _build_b_factors(n, scale_groups, seed_phase)
+    row_block = min(GEN_ROW_BLOCK, max(1, GOLDEN_MEMORY_CAP // (4 * n)))
+
+    # B is constant within each K group, so doubling source entries of A
+    # scales the whole dot product by (32 + source) / 32 before applying its sign.
+    rank_factors = 1 + np.arange(rank_size, dtype=np.float32) / BLOCK_SIZE
+    rank_factors[1::2] *= -1
+    for first in range(0, m, row_block):
+        last = min(first + row_block, m)
+        rows = np.arange(first, last, dtype=np.int64)
+        partial = _a_factors(rows, scale_groups, seed_phase) @ b_factors
+        partial *= np.float32(BLOCK_SIZE)
+        for source, factor in enumerate(rank_factors):
+            _write_golden_rows(golden, partial, source * m + first, chunk_n, factor)
+        _log(f"golden rows {last}/{m}")
+
+    _flush_golden(golden)
 
 
 def _generate_fast(fmt, data_dir, rank_size, m, n, k, seed):
@@ -173,16 +201,13 @@ def _generate_fast(fmt, data_dir, rank_size, m, n, k, seed):
 
     for source in range(rank_size):
         _log(f"A rank {source}: stream E4M3/E2M1 pattern")
-        _write_a(
-            fmt,
-            data_dir / f"rank_{source}_a.bin",
-            m,
-            k,
-            scale_groups,
-            padded_groups,
-            source,
-            seed_phase,
-        )
+        a_data = data_dir / f"rank_{source}_a.bin"
+        _write_a(fmt, a_data, m, scale_groups, source, seed_phase)
+
+    a_scale = data_dir / "rank_0_a_scale.bin"
+    _write_a_scale(a_scale, m, scale_groups, padded_groups, seed_phase)
+    for rank in range(1, rank_size):
+        _link_or_copy(a_scale, data_dir / f"rank_{rank}_a_scale.bin")
 
     b_data = data_dir / "rank_0_b.bin"
     b_scale = data_dir / "rank_0_b_scale.bin"
@@ -194,7 +219,7 @@ def _generate_fast(fmt, data_dir, rank_size, m, n, k, seed):
         _link_or_copy(b_scale, data_dir / f"rank_{rank}_b_scale.bin")
 
     _log("golden: grouped 32-element factors, blockwise output")
-    _generate_fast_golden(data_dir, rank_size, m, n, k, seed_phase)
+    _generate_fast_golden(data_dir, rank_size, m, n, scale_groups, seed_phase)
 
 
 def _tensor_to_file(tensor, file_name):
@@ -210,30 +235,32 @@ def _generate_bf16(data_dir, rank_size, m, n, k, seed):
     import torch
 
     torch.manual_seed(seed)
-    _log("BF16 path: preserve legacy random generation")
-    a_dequant = []
-    for rank in range(rank_size):
-        a = torch.randn((m, k), dtype=torch.float32).to(torch.bfloat16)
-        _tensor_to_file(a, data_dir / f"rank_{rank}_a.bin")
-        a_dequant.append(a.float())
-
+    _log("BF16 path: distinct A per rank, shared B, blockwise golden")
     b = torch.randn((k, n), dtype=torch.float32).to(torch.bfloat16)
-    for rank in range(rank_size):
-        _tensor_to_file(b, data_dir / f"rank_{rank}_b.bin")
+    _tensor_to_file(b, data_dir / "rank_0_b.bin")
+    for rank in range(1, rank_size):
+        _link_or_copy(data_dir / "rank_0_b.bin", data_dir / f"rank_{rank}_b.bin")
+    b = b.float()
 
-    b_fp32 = b.float()
     chunk_n = n // rank_size
-    for rank in range(rank_size):
-        golden = []
-        for source in range(rank_size):
-            partial = torch.matmul(a_dequant[source], b_fp32)
-            golden.append(partial[:, rank * chunk_n : (rank + 1) * chunk_n])
-        _tensor_to_file(torch.cat(golden, dim=0), data_dir / f"golden_{rank}.bin")
-        _log(f"golden rank={rank} written")
+    golden = _create_golden_files(data_dir, rank_size, m, chunk_n)
+    row_block = min(GEN_ROW_BLOCK, max(1, GOLDEN_MEMORY_CAP // (4 * max(k, n))))
+    for source in range(rank_size):
+        a_path = data_dir / f"rank_{source}_a.bin"
+        a_path.unlink(missing_ok=True)
+        with a_path.open("wb") as a_file:
+            for first in range(0, m, row_block):
+                rows = min(row_block, m - first)
+                a = torch.randn((rows, k), dtype=torch.float32).to(torch.bfloat16)
+                _tensor_to_file(a, a_file)
+                partial = torch.matmul(a.float(), b).numpy()
+                _write_golden_rows(golden, partial, source * m + first, chunk_n)
+        _log(f"golden source {source + 1}/{rank_size}")
+    _flush_golden(golden)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Generate QuantMatmulAllToAll-N data (fast MXFP8/MXFP4, legacy BF16)")
+    parser = argparse.ArgumentParser(description="Generate QuantMatmulAllToAll-N data (MXFP8, MXFP4, BF16)")
     parser.add_argument("fmt", type=int, help="Input format: 0=MXFP8, 1=MXFP4, 2=BF16")
     parser.add_argument("rank_size", type=int, help="Number of ranks")
     parser.add_argument("m", type=int, help="Per-rank M dimension")
@@ -245,8 +272,8 @@ def main():
 
     if args.fmt not in (0, 1, 2):
         parser.error("fmt must be 0 (MXFP8), 1 (MXFP4), or 2 (BF16)")
-    if args.rank_size < 2:
-        parser.error("rank_size must be at least 2")
+    if not 2 <= args.rank_size <= 32:
+        parser.error("rank_size must be in [2, 32]")
     if args.m <= 0 or args.n <= 0 or args.k <= 0:
         parser.error("M, N, and K must be positive")
     if args.n % args.rank_size:

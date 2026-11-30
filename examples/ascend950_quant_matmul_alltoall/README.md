@@ -14,14 +14,14 @@
     其中行块 `[i*M : (i+1)*M]` 来自 rank `i`（行聚集 + 列分散）。
 - 实现要点（单融合 AIC/AIV Kernel，同机与跨机同一路径）：
   - AIC 逐轮按“跨机 peer、同机 peer、本卡”的顺序计算，每轮 `H` 行：远端列块写本卡
-    对称区 TX[轮]，本卡列块直写输出 Y；
+    对称区 TX[槽]，本卡列块直写输出 Y；
   - 每个 AIC 完成自己负责的某个 peer 分片后发布该 `(round, peer)` 的独立完成票；
     对应 AIV 只等待这个 peer 的全部 AIC 完成票，不等待其它 peer、其它 rank，也不执行
     `aclshmemx_barrier_all_vec`；
   - 一个物理 AIV 对应一个 peer，经 UDMA（同节点）或 RoCE（跨节点）PUT 完整窗口到
     目标卡对称区 Y；本卡列块不重复搬运；
-  - 每一轮使用独立的对称 TX 窗口，没有 READY/GET、消费 ACK 或槽复用；AIC 写入下一轮
-    窗口时，AIV 可搬运上一轮，从而为后续 MatMul 与通信提供流水重叠。
+  - TX 按 `min(2, ceil(M/H))` 个物理槽申请。AIC 可计算下一槽，同时 AIV 搬运上一槽。
+    从第三轮开始，AIC 等到本卡 AIV 通过 `CrossCoreSetFlag` 交还旧槽再开始计算。
 
 ## 通信组件适配
 
@@ -29,21 +29,20 @@
 
 - AIC 参考 `ascend950_matmul_alltoall_mx_slice_n.hpp`，使用显式通信轮、目标 peer、tile 循环。
   本卡 Y 与远端 TX 使用相同的行布局，按 peer 选择输出基址，共用取 tile 和 MMAD 调用。
-  AIC 只负责生产数据；每个 `(round, peer, AIC)` 通过独立的 64B ticket 通知 AIV，
-  不使用旧的 lane 级 ticket/ACK 状态机，也不依赖整轮 CrossCoreFlag。
+  每个 `(slot, peer, AIC)` 的生产票独占 64B，票值包含 epoch 和绝对轮次。
 
 - 通信结构参考 PR #220 的 `ascend950_hierarchical_alltoall.hpp` 和
   `ascend950_mxfp8_alltoall_matmul_transport.h`：一个物理 AIV 直接对应一个 peer，
   构造 `HierarchicalCommSwizzle` 与公共七参数 `CommBlock`，每个融合轮调用一次 `CommBlock`
   搬运完整 peer 窗口。同节点走 UDMA，跨节点走 RDMA；本卡输出由 AIC 直写 Y，对应 AIV 不搬运。
 - `CommBlock` 在内部按 `laneNum` 条数据 QP 切分当前窗口；本算子不再维护旧的 lane 级
-  状态机。UDMA 的数据 QP 在全部轮次提交后统一 quiet；RDMA 由 `CommBlock` 在每次调用内完成 quiet。
+  状态机。需要回收槽时，各 AIV 对该轮 UDMA 数据 QP 执行 quiet，RDMA 由 `CommBlock`
+  确认完成。全体本卡 AIV 汇合后，每组两个 AIV 发同槽 flag。最后一到两轮由尾部 Ready 确认。
 - `TileHierarchicalReady` 只在本卡全部 PUT 完成后发布完成状态，不再承担远端 READY/GET 控制。
   网络完成通知在数据 QP quiet 之后复用 QP0；AIV 0 等待所有 source 的完成状态后才退出。
-- 完整 TX 按 `[round][peer]` 寻址，各窗口互不覆盖。物理 AIV 编号等于 peer rank；无对应 peer 的 AIV
-  不轮询、不提交数据。
-- 保留 MXFP8/MXFP4/BF16 计算模板、轮粒度、精度比较、数据缓存与打点区间。
-  通信打点表示 AIV 提交/peer 级等待区间，不等同于硬件链路的持续 busy 时间。
+- TX 按 `[round % 2][peer]` 寻址，远端 Y 按源 rank 和绝对轮次定位。
+  self 和空闲 AIV 一起参加本卡槽回收同步。
+- 通信打点覆盖 AIV 提交、peer 级等待和回收槽前的 QP 完成等待。
 
 参考：[PR #220](https://gitcode.com/cann/catccos/pull/220/diffs)，本次对照提交
 `2ab9a31e15cc8e32c7a44493e7fb9129f2bd4107`。
@@ -55,12 +54,12 @@ MTE tile 使用 `tile_remote_copy.hpp`。本算子只使用 PR 提供的公共�
 - `rankSize`（NPU 卡数）：`2..32`；仅支持多卡 AllToAll，最多两节点。`rpn` 必须等于编译期的
   `CATCCOS_HIERARCHICAL_GROUP_SIZE`，单机也会使用该域划分（默认 `16`）。
 - 启动要求物理 AIV 数量不少于 `rankSize`，AIC 数量不超过 64；host 在启动前检查。
-- `N` 必须能被 `rankSize` 整除，且 `(N / rankSize) % 256 == 0`（tile 不跨 peer 边界）。
+- `N` 必须能被 `rankSize` 整除。MX 格式要求 `N / rankSize` 为 256 的倍数，BF16 要求为 128 的倍数。
 - `K` 必须是 `32` 的倍数（MX 量化按 `blockSize=32` 分组对齐）。
 - 数据格式 `fmt`：`0`=MXFP8、`1`=MXFP4、`2`=原生 BF16；输出一律为 BF16。
 - `lanes`（每个对端的数据 QP 数）：`1..4`。完成通知在全部数据 QP quiet 后复用 QP0，
   不额外占用控制 QP。
-- 通信轮粒度 `QMMA_OPT_COMM_INTERVAL`：`1..64`，跨机两端必须一致。
+- 通信轮粒度为 `H = M0 × QMMA_OPT_COMM_INTERVAL`，最多 8192 行。跨机两端校验生效后的 H。
 - 输入 `A_i` 为 `(M, K)`，各卡不同；输入 `B` 为 `(K, N)`，各卡相同（共享权重）。
 
 ## 使用方式
@@ -122,7 +121,7 @@ run.sh cross <node_id> <node0_ip> [local_device_start]
 
 | 环境变量 | 说明 | 默认 |
 | :-- | :-- | :-- |
-| `QMMA_OPT_COMM_INTERVAL` | 通信轮粒度，每轮行数 = 值 × 128，范围 `1..64`；未设置时按 `M` 自适应 `clamp(⌈M/256⌉, 1, 32)`；跨机两端须一致 | 自适应 |
+| `QMMA_OPT_COMM_INTERVAL` | 每轮行数为 `M0 × interval`。BF16 N128 档 `M0=256`，范围 `1..32`。其余档位 `M0=128`，范围 `1..64` | `clamp(⌈M/256⌉, 1, 32)` |
 | `QMMA_M` / `QMMA_K` / `QMMA_N` | 单组 shape 的三个维度 | 读 CSV |
 | `QMMA_TEST_SHAPES` | 自定义 shape CSV 路径 | `scripts/test_shapes.csv` |
 | `QMMA_BUILD_DIR` | 构建目录 | `build/ascend950_quant_matmul_alltoall` |

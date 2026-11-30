@@ -32,7 +32,7 @@
 // 之上追加本算子的四项配置。
 struct QuantMatmulAllToAllTilingParams : CocTilingParams {
     uint32_t fmt = 0;           // 0=MXFP8, 1=MXFP4, 2=BF16
-    uint32_t slotNum = 2;       // 兼容旧命令行；kernel 按轮数分配完整 TX 区
+    uint32_t slotNum = 2;       // 兼容旧命令行；TX 最多使用两个槽
     uint32_t laneNum = 1;       // 每 peer 的数据 QP 数(行条带并行度)
     uint32_t ranksPerNode = 16; // node-major 编址下的每节点 rank 数
 };
@@ -40,6 +40,7 @@ struct QuantMatmulAllToAllTilingParams : CocTilingParams {
 class Ascend950QuantMatmulAllToAllOperator : public CatccosOperator {
 public:
     static constexpr size_t STAGING_BYTES = 8 * 1024 * 1024;
+    static constexpr uint32_t MAX_ROUND_ROWS = 8192;
 
     void AllocateDeviceSpace(
         KernelParams& params, const CocTilingParams& cocTiling, uint32_t rankId, std::string dataFile) override
@@ -123,7 +124,7 @@ public:
         return CocCommType::ASCEND950_QUANT_MATMUL_ALLTOALL;
     }
 
-    /// 本算子专属校验:每个 peer 的每个通信窗口必须小于单 QP 请求上限。
+    /// 校验每轮行数及单 QP 请求大小。
     bool ValidateQuantTilingParams(uint32_t rankSize, const QuantMatmulAllToAllTilingParams& cocTiling)
     {
         if (!ValidateCocTilingParams(rankSize, cocTiling)) {
@@ -144,7 +145,7 @@ public:
 
         const uint64_t h = static_cast<uint64_t>(cocTiling.commInterval) * cocTiling.m0;
         const uint64_t stripeRows = h / cocTiling.laneNum + (h % cocTiling.laneNum != 0);
-        return stripeRows <= (256ULL << 20) / (q * 2);
+        return h <= MAX_ROUND_ROWS && stripeRows <= (256ULL << 20) / (q * 2);
     }
 
     // 参数校验(评审 §8:统一契约 + uint64 溢出检查)

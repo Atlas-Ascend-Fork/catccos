@@ -186,6 +186,8 @@ using ConfigFp4 = Ascend950QuantMatmulAllToAllConfigFp4<
     LayoutY>;
 using ConfigBf16 =
     Ascend950QuantMatmulAllToAllConfigBf16<bfloat16_t, LayoutA, bfloat16_t, LayoutB, bfloat16_t, LayoutY>;
+using ConfigBf16N128 =
+    Ascend950QuantMatmulAllToAllConfigBf16N128<bfloat16_t, LayoutA, bfloat16_t, LayoutB, bfloat16_t, LayoutY>;
 
 struct Options {
     static constexpr auto HELPER =
@@ -343,6 +345,9 @@ static bool RunConfiguredKernel(const Options& opt, Args&&... args)
         case 1:
             return RunQuantA2A<ConfigFp4>(opt, std::forward<Args>(args)...);
         case 2:
+            if ((opt.n / opt.rankSize) % 256 != 0) {
+                return RunQuantA2A<ConfigBf16N128>(opt, std::forward<Args>(args)...);
+            }
             return RunQuantA2A<ConfigBf16>(opt, std::forward<Args>(args)...);
         default:
             return false;
@@ -391,19 +396,20 @@ int main(int argc, char** argv)
     }
     const int32_t deviceId = options.deviceIdList[localRankId];
 
-    // 未显式设置轮粒度时按 M 自适应:H = commInterval×128,上限 4096 行,
-    // 用更少、更大的轮摊薄每个 peer 的控制开销。
+    // 未显式设置轮粒度时按 M 自适应，H 由实际模板的 M0 与生效 interval 决定。
     if (options.commIntervalAuto) {
         options.commInterval = std::min<uint32_t>(32, std::max<uint32_t>(1, (options.m + 255) / 256));
     }
-    // ---- tiling 参数与算子校验(slotNum 已废弃:TX 槽按轮数自动决定) ----
+    // ---- tiling 参数与算子校验，TX 槽数按实际轮数决定 ----
     QuantMatmulAllToAllTilingParams cocTiling;
     cocTiling.m = options.m;
     cocTiling.n = options.n;
     cocTiling.k = options.k;
     cocTiling.fmt = options.fmt;
-    cocTiling.m0 = 128;
-    cocTiling.n0 = 256;
+    // M0/N0 必须与所选 L1 tile 一致，只有 BF16 支持 N128 档。
+    const bool bf16N128 = options.fmt == 2 && (options.n / rankSize) % 256 != 0;
+    cocTiling.m0 = bf16N128 ? 256 : 128;
+    cocTiling.n0 = bf16N128 ? 128 : 256;
     cocTiling.k0 = options.fmt == 1 ? 512 : 256;
     cocTiling.commInterval = options.commInterval;
     cocTiling.laneNum = options.laneNum;
@@ -420,7 +426,9 @@ int main(int argc, char** argv)
     if (!quantOp->ValidateQuantTilingParams(rankSize, cocTiling)) {
         std::cerr << "[ERROR] invalid tiling or problem shape: M=" << options.m << " N=" << options.n
                   << " K=" << options.k << " P=" << rankSize << " lane=" << options.laneNum
-                  << " comm_interval=" << options.commInterval << std::endl;
+                  << " comm_interval=" << options.commInterval
+                  << " H=" << static_cast<uint64_t>(options.commInterval) * cocTiling.m0
+                  << " (max H=" << Ascend950QuantMatmulAllToAllOperator::MAX_ROUND_ROWS << ")" << std::endl;
         return 1;
     }
 
@@ -442,23 +450,24 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    // ---- 多卡:对称区 = [TX 各轮][Y 输出][Ready 工作区],Y 在对称区供对端 PUT 直写 ----
+    // ---- 多卡:对称区 = [TX 槽][Y 输出][Ready 工作区][生产票] ----
     QmmaHost::TracePhase(rankId, "layout.begin");
     const uint32_t h = options.commInterval * cocTiling.m0;
     const uint32_t q = options.n / rankSize;
-    const uint32_t rounds = static_cast<uint32_t>((static_cast<uint64_t>(options.m) + h - 1) / h);
-    const uint64_t yOffset = SymLayout::TxBytes(rounds, rankSize, h, q, sizeof(bfloat16_t));
+    const uint32_t rounds = Catccos::DGemm::Kernel::detail::QuantA2ARoundCount(options.m, h);
+    const uint32_t slots = SymLayout::SlotCount(rounds);
+    const uint64_t yOffset = SymLayout::TxBytes(slots, rankSize, h, q, sizeof(bfloat16_t));
     const uint64_t yBytes = SymLayout::YBytes(options.m, rankSize, q, sizeof(bfloat16_t));
     const uint64_t symmetricBytes =
-        QmmaHost::AlignUp(SymLayout::TotalBytes(rounds, rankSize, options.m, h, q, sizeof(bfloat16_t), blockNum), 4096);
+        QmmaHost::AlignUp(SymLayout::TotalBytes(slots, rankSize, options.m, h, q, sizeof(bfloat16_t), blockNum), 4096);
     const uint32_t groupSize = options.ranksPerNode;
     using BarrierKernel = Catccos::Comm::Kernel::HierarchicalBarrier;
     const BarrierKernel::Arguments barrierArgs{rankId, rankSize, groupSize, 0};
     const uint64_t barrierBytes = BarrierKernel::GetWorkspaceSize(barrierArgs);
     QmmaHost::TracePhase(
         rankId, "layout.done",
-        "rounds=" + std::to_string(rounds) + " h=" + std::to_string(h) + " q=" + std::to_string(q) +
-            " tx_bytes=" + std::to_string(yOffset) + " y_bytes=" + std::to_string(yBytes));
+        "rounds=" + std::to_string(rounds) + " slots=" + std::to_string(slots) + " h=" + std::to_string(h) +
+            " q=" + std::to_string(q) + " tx_bytes=" + std::to_string(yOffset) + " y_bytes=" + std::to_string(yBytes));
     std::string heapError;
     QmmaHost::TracePhase(rankId, "heap.size.begin", "symmetric_bytes=" + std::to_string(symmetricBytes));
     const uint64_t heapBytes = QmmaHost::SelectHeapBytes(symmetricBytes + barrierBytes, heapError);
@@ -469,6 +478,7 @@ int main(int argc, char** argv)
         ACL_CHECK(aclFinalize());
         return 1;
     }
+    std::cout << "[TEST] rounds: " << rounds << ", TX slots: " << slots << ", H: " << h << std::endl;
     std::cout << "[TEST] symmetric bytes: " << symmetricBytes << " (TX " << yOffset << " + Y " << yBytes
               << "); barrier bytes: " << barrierBytes << "; heap bytes: " << heapBytes << "; group size: " << groupSize
               << std::endl;

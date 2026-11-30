@@ -1,4 +1,13 @@
 #!/bin/bash
+#
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This file is a part of the CANN Open Software.
+# Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+#
 # 构建自举:先 source examples/utils/setup.sh(CANN 环境、子模块初始化、
 # 首次构建 SHMEM 并导出 ASCEND_HOME_PATH / SHMEM_HOME_PATH),再 cmake。
 # 跨机场景默认按 HNS_1825 构建 RDMA + multi-link；XSCALE 机器通过
