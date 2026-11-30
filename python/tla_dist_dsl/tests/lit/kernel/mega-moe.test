@@ -1,0 +1,24 @@
+// Copyright (c) 2026 Huawei Technologies Co., Ltd.
+// This file is a part of the CANN Open Software.
+// Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+
+// RUN: %python %S/Inputs/generate_example_ir.py mega_moe/mega_moe.py > %t.mlir
+// RUN: %python -c "from pathlib import Path; p = Path(r'%t.mlir'); s = p.read_text(); p.write_text(s.replace('module {', 'module attributes {tla.ub_reserve_released} {', 1) if s.startswith('module {') else s.replace('\n}) : () -> ()', '\n}) {tla.ub_reserve_released} : () -> ()', 1))"
+// RUN: %tla_dist_compile %t.mlir -o - | %filecheck %s --implicit-check-not=tla_dist.
+
+// CHECK: tla.ub_static_bytes = 262144
+// CHECK-LABEL: func.func @mega_moe_mix_aiv(
+// Clear CTRL[60] after SoC initialization so casts use instruction saturation.
+// CHECK: %[[KEEP_BITS:[0-9]+]] = llvm.mlir.constant(-1152921504606846977 : i64)
+// CHECK: call @_mlir_ciface_tla_init_soc_state_aiv()
+// CHECK: %[[CTRL:[0-9]+]] = "hivm.intr.hivm.GET.CTRL"()
+// CHECK: %[[USE_API:[0-9]+]] = llvm.and %[[CTRL]], %[[KEEP_BITS]]
+// CHECK: "hivm.intr.hivm.SET.CTRL"(%[[USE_API]])
+// CHECK-DAG: call @shmem_remote_get_gm_row_major_to_ub_row_major_int32_t(
+// CHECK-DAG: call @shmem_remote_put_ub_row_major_to_gm_row_major_bfloat16_t(
+// CHECK-DAG: %[[REMOTE:[0-9]+]] = call @shmem_ptr_addr(
+// CHECK-DAG: call @_mlir_ciface_tla_store_bypass_dcache_i32(%[[REMOTE]],

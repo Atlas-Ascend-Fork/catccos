@@ -6,6 +6,10 @@ The Matmul-ReduceScatter example supports Ascend 950PR&950DT products:
 Inputs use matching FP16 or BF16 dtypes and row-major or column-major layouts;
 output and communication use FP32. M must be divisible by the rank count.
 
+The [DeepEP MegaMoE example](examples/mega_moe/README.md) fuses routing,
+SHMEM dispatch, A8W4 GMM1 and GMM2, BF16 SwiGLU, MXFP8 quantization, and
+weighted Unpermute into a single MIX kernel launch.
+
 Compute operations and types come from the pinned `catlass.tla` package.
 CATCCOS owns the `tla_dist` MLIR dialect, communication lowering, SHMEM device
 bitcode, compiler/launch adapter, and SHMEM host lifecycle. The communication
