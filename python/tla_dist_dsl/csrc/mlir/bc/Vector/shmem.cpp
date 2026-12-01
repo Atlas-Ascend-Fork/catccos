@@ -327,8 +327,10 @@ CATLASS_DEVICE bool tlaDistCheckWorld(__gm__ aclshmem_device_host_state_t* state
 }
 CATLASS_DEVICE bool tlaDistResources(__gm__ aclshmem_device_host_state_t* state, bool mte)
 {
-    auto config = mte ? state->mte_config : state->rdma_config;
-    if (!tla_dist_sync::resourcesAllowed(config.aclshmem_ub, config.ub_size, config.sync_id)) {
+    uint64_t offset = mte ? state->mte_config.aclshmem_ub : state->rdma_config.aclshmem_ub;
+    uint32_t bytes = mte ? state->mte_config.ub_size : state->rdma_config.ub_size;
+    uint32_t event = mte ? state->mte_config.sync_id : state->rdma_config.sync_id;
+    if (!tla_dist_sync::resourcesAllowed(offset, bytes, event)) {
         trap();
         return false;
     }

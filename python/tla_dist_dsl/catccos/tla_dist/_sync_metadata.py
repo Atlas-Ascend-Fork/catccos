@@ -59,6 +59,12 @@ class SyncKernelRuntimeMetadata(KernelRuntimeMetadata):
             or ("udma" in transports) != bool(self.sync_state_abi)
         ):
             raise ValueError("invalid collective transport/state metadata")
+        if bool(transports) != (self.kernel_mode in SYNC_MODES):
+            raise ValueError("collective transports require an explicit collective launch carrier")
+        if "auto" in transports and self.kernel_mode != SINGLE_MIX_AIV:
+            raise ValueError("AUTO requires the single-side MIX_AIV_1_0 carrier")
+        if self.kernel_mode == AIV_MTE and transports != ("mte",):
+            raise ValueError("the pure AIV software carrier supports only MTE collectives")
         if self.kernel_mode in {"aic", "aiv", "mix"}:
             KernelRuntimeMetadata.validate(self)
             return

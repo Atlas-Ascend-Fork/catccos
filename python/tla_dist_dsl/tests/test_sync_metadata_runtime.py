@@ -44,7 +44,7 @@ def metadata(monkeypatch):
 
 def test_structured_single_side_round_trip(metadata):
     upstream, own = metadata
-    original = own.SyncKernelRuntimeMetadata("logical", kernel_mode=own.SINGLE_MIX_AIV)
+    original = own.SyncKernelRuntimeMetadata("logical", kernel_mode=own.SINGLE_MIX_AIV, collective_transports=("auto",))
     original.validate()
     restored = own.parse_runtime_metadata(original.to_dict())
     assert restored == original and not restored.is_mixed
@@ -56,7 +56,9 @@ def test_structured_single_side_round_trip(metadata):
 @pytest.mark.parametrize("change", [{"aiv_subblock_count": 2}, {"schema_version": 1}, {"unexpected": 1}])
 def test_single_side_stale_metadata_rejected(metadata, change):
     _, own = metadata
-    data = own.SyncKernelRuntimeMetadata("logical", kernel_mode=own.SINGLE_MIX_AIV).to_dict()
+    data = own.SyncKernelRuntimeMetadata(
+        "logical", kernel_mode=own.SINGLE_MIX_AIV, collective_transports=("auto",)
+    ).to_dict()
     with pytest.raises(ValueError):
         own.parse_runtime_metadata({**data, **change})
 
@@ -161,7 +163,9 @@ def test_mte_pure_aiv_limit_without_changing_vector_load_or_config(runtime):
 @pytest.mark.parametrize("mode,ratio", [("aiv_mte_sync", 1), ("mix_mte_1_1", 1), ("mix_mte_1_2", 2)])
 def test_mte_launch_metadata_retains_actual_ratio(metadata, mode, ratio):
     _, own = metadata
-    value = own.SyncKernelRuntimeMetadata("logical", kernel_mode=mode, aiv_subblock_count=ratio)
+    value = own.SyncKernelRuntimeMetadata(
+        "logical", kernel_mode=mode, aiv_subblock_count=ratio, collective_transports=("mte",)
+    )
     restored = own.parse_runtime_metadata(value.to_dict())
     assert restored == value
     assert restored.is_mixed == (mode != "aiv_mte_sync")
@@ -194,3 +198,29 @@ def test_loaded_collective_handle_rejects_another_context(runtime):
     scope["current_context"] = lambda: 456
     with pytest.raises(ValueError, match="another ACL context"):
         execution.launch_kernel(function_handle=7, device_id=3)
+
+
+@pytest.mark.parametrize(
+    "mode,transports,state",
+    [
+        ("aic", ("udma",), 1),
+        ("aiv", ("udma",), 1),
+        ("mix", ("udma",), 1),
+        ("aiv_mte_sync", ("udma",), 1),
+        ("aiv_mte_sync", ("rdma",), 0),
+        ("mix_mte_1_2", ("auto",), 0),
+        ("mix_aiv_1_0", (), 0),
+    ],
+)
+def test_collective_metadata_cannot_bypass_its_launch_carrier(metadata, mode, transports, state):
+    _, own = metadata
+    item = own.SyncKernelRuntimeMetadata(
+        "logical",
+        kernel_mode=mode,
+        aiv_subblock_count=2 if mode in ("mix", "mix_mte_1_2") else 1,
+        sync_state_abi=state,
+        sync_state_tail_bytes=8 if state else 0,
+        collective_transports=transports,
+    )
+    with pytest.raises(ValueError):
+        own.parse_runtime_metadata(item.to_dict())
