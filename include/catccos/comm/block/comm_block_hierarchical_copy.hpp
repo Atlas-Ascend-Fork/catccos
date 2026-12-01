@@ -140,9 +140,11 @@ public:
                     rdmaCompletion);
                 break;
             case CopyTransport::Rdma:
+#ifndef CATCCOS_UDMA_ONLY
                 submitted = CopyNetwork<CopyTransport::Rdma>(
                     gmSrc, layoutSrc, gmDst, layoutDst, actualCommBlockShape, ubS, copyEventId, rankIdx, qpNum,
                     rdmaCompletion);
+#endif
                 break;
         }
         ubListId = (ubListId + 1 < UB_STAGES) ? (ubListId + 1) : 0;

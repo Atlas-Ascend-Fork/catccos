@@ -21,7 +21,7 @@ namespace Catccos::Comm::Tile {
 
 // Receiver readiness for Put windows: each source publishes ready[source] at its
 // destination after completed or ordered writes of both data and scales. One local coordinator merges
-// all sources into a frontier; consumers wait that frontier before loading data.
+// all sources into a frontier; consumers can wait for that frontier or an individual source.
 // This is not a global barrier and does not acknowledge consumption.
 class TileHierarchicalReady {
 public:
@@ -62,37 +62,38 @@ public:
         uint32_t eventId, __gm__ uint32_t* immutableEpoch = nullptr)
     {
         auto dst = ptrWorkspace + rankIdx * SLOT_WORDS;
-        if (transport == CopyTransport::Rdma && qpNum == 1 && immutableEpoch != nullptr) {
-            aclshmemx_roce_qp_put_nbi<uint32_t>(dst, immutableEpoch, scratch, 1, peer, 0, eventId);
-            return;
-        }
         if (transport == CopyTransport::Mte) {
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(eventId);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(eventId);
             Store(dst, epoch);
             return;
         }
-        if (transport != CopyTransport::Udma && transport != CopyTransport::Rdma) {
-            return;
-        }
         // QP0 carries the notification only AFTER every payload QP is complete.
         // A QP0 signal alone cannot order payload sent through QP1/2/3.
-        for (uint32_t qp = 0; qp < qpNum; ++qp) {
-            if (transport == CopyTransport::Udma) {
-                aclshmemx_udma_qp_quiet(peer, qp);
-            } else {
-                aclshmemx_roce_qp_quiet(peer, qp, scratch, eventId);
-            }
-        }
         auto src = ptrWorkspace + (rankSize + peer) * SLOT_WORDS;
-        Store(src, epoch);
         if (transport == CopyTransport::Udma) {
+            for (uint32_t qp = 0; qp < qpNum; ++qp) {
+                aclshmemx_udma_qp_quiet(peer, qp);
+            }
+            Store(src, epoch);
             aclshmemx_udma_qp_put_nbi<uint32_t>(dst, src, scratch, 1, peer, 0, eventId);
             aclshmemx_udma_qp_quiet(peer, 0);
-        } else {
+            return;
+        }
+#ifndef CATCCOS_UDMA_ONLY
+        if (transport == CopyTransport::Rdma) {
+            if (qpNum == 1 && immutableEpoch != nullptr) {
+                aclshmemx_roce_qp_put_nbi<uint32_t>(dst, immutableEpoch, scratch, 1, peer, 0, eventId);
+                return;
+            }
+            for (uint32_t qp = 0; qp < qpNum; ++qp) {
+                aclshmemx_roce_qp_quiet(peer, qp, scratch, eventId);
+            }
+            Store(src, epoch);
             aclshmemx_roce_qp_put_nbi<uint32_t>(dst, src, scratch, 1, peer, 0, eventId);
             aclshmemx_roce_qp_quiet(peer, 0, scratch, eventId);
         }
+#endif
         // The final quiet also makes sendValue[peer] reusable for the next epoch.
     }
 
@@ -114,6 +115,15 @@ public:
     void WaitReady(uint32_t epoch) const
     {
         aclshmem_uint32_wait_until(ptrWorkspace + 2 * rankSize * SLOT_WORDS, ACLSHMEM_CMP_GE, epoch);
+    }
+
+    // Wait only for source's payload (including scales), without advancing the frontier.
+    // source must be in [0, rankSize); a local input without Notify must bypass this wait.
+    // The caller keeps the window valid until all of its consumers finish reading it.
+    CATLASS_DEVICE
+    void WaitSource(uint32_t source, uint32_t epoch) const
+    {
+        aclshmem_uint32_wait_until(ptrWorkspace + source * SLOT_WORDS, ACLSHMEM_CMP_GE, epoch);
     }
 
 private:

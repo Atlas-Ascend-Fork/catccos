@@ -16,9 +16,14 @@ case "$GROUP_SIZE" in
     1|2|4|8|16) ;;
     *) echo "[ERROR] GROUP_SIZE must be 1, 2, 4, 8, or 16" >&2; exit 1 ;;
 esac
-RDMA_BACKEND=${SHMEM_RDMA_BACKEND:-HNS_1825}
 HNS_PI_ON_CHIP=${SHMEM_HNS_1825_PI_ON_CHIP:-}
+RDMA_BACKEND=${SHMEM_RDMA_BACKEND:-${HNS_PI_ON_CHIP:+HNS_1825}}
+shmem_args=(-multi_link)
 case "$RDMA_BACKEND" in
+    ""|NONE)
+        RDMA_BACKEND=""
+        HNS_PI_ON_CHIP=""
+        ;;
     HNS_1825)
         if [[ "$HNS_PI_ON_CHIP" != 0 && "$HNS_PI_ON_CHIP" != 1 ]]; then
             echo "[ERROR] Set SHMEM_HNS_1825_PI_ON_CHIP=0 or 1 to match the SHMEM SDK and target firmware." >&2
@@ -32,11 +37,16 @@ case "$RDMA_BACKEND" in
         fi
         ;;
     *)
-        echo "[ERROR] SHMEM_RDMA_BACKEND must be HNS_1825 or XSCALE." >&2
+        echo "[ERROR] SHMEM_RDMA_BACKEND must be NONE, HNS_1825 or XSCALE." >&2
         exit 1
         ;;
 esac
-read -r -a shmem_args <<< "${SHMEM_BUILD_ARGS:--enable_rdma -rdma_backend ${RDMA_BACKEND} -multi_link}"
+if [[ -n "$RDMA_BACKEND" ]]; then
+    shmem_args+=(-enable_rdma -rdma_backend "$RDMA_BACKEND")
+fi
+if [[ -n "${SHMEM_BUILD_ARGS:-}" ]]; then
+    read -r -a shmem_args <<< "$SHMEM_BUILD_ARGS"
+fi
 source "${PROJECT_ROOT}/examples/utils/setup.sh" -soc_type Ascend950 "${shmem_args[@]}"
 set -u
 cmake -B "${PROJECT_ROOT}/build" -S "${PROJECT_ROOT}" -DCATCCOS_BUILD_TESTS=OFF -DCATLASS_BISHENG_ARCH=a5 \

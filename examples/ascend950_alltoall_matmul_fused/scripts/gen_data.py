@@ -20,12 +20,6 @@ PATTERN_BYTES = np.array([0x30, 0x38, 0x3C, 0x40], dtype=np.uint8)
 PATTERN_VALUES = np.array([0.5, 1.0, 1.5, 2.0], dtype=np.float32)
 
 
-def sample_rows(chunk_m):
-    # Keep all 256-row compute-tile boundaries, including every 512/1024-row communication boundary.
-    starts = np.arange(0, chunk_m, 256, dtype=np.uint32)
-    return np.unique(np.concatenate((starts, np.minimum(starts + 256, chunk_m) - 1)))
-
-
 def expected_pattern(world, destination, local_k=256):
     # Sum independent FP32 dot products over source/local-K groups. No device layout code is imported.
     result = np.zeros((21, 11), dtype=np.float32)
@@ -88,7 +82,6 @@ def generate_periodic(directory, world, chunk_m, local_k=256, n=4096):
     for rank in range(1, world):
         os.link(directory / 'input_b_0.bin', directory / f'input_b_{rank}.bin')
         os.link(directory / 'input_b_scale_0.bin', directory / f'input_b_scale_{rank}.bin')
-    sample_rows(chunk_m).astype('<u4').tofile(directory / 'sample_rows.bin')
     manifest.write_text(json.dumps(metadata, indent=2) + '\n')
     check_inputs(directory, world, chunk_m, local_k, n)
 
@@ -107,12 +100,9 @@ def check_inputs(directory, world, chunk_m, local_k=256, n=4096):
         files[f'input_a_scale_{rank}.bin'] = world * chunk_m * scale_k
         files[f'input_b_{rank}.bin'] = world * local_k * n
         files[f'input_b_scale_{rank}.bin'] = world * scale_k * n
-    files['sample_rows.bin'] = len(sample_rows(chunk_m)) * 4
     for name, size in files.items():
         if not (directory / name).is_file() or (directory / name).stat().st_size != size:
             raise ValueError(f'missing or wrong-size input: {directory / name}, expected {size} bytes')
-    if not np.array_equal(np.fromfile(directory / 'sample_rows.bin', dtype='<u4'), sample_rows(chunk_m)):
-        raise ValueError('sample_rows.bin must cover the first and last row of every 256-row compute tile')
 
 
 def check(directory, world, chunk_m, rank_start=0, rank_count=None, local_k=256, n=4096):
@@ -121,29 +111,26 @@ def check(directory, world, chunk_m, rank_start=0, rank_count=None, local_k=256,
         rank_count = world - rank_start
     if rank_start < 0 or rank_count < 1 or rank_start + rank_count > world:
         raise ValueError('rank range must be within world')
-    rows = sample_rows(chunk_m)
     for rank in range(rank_start, rank_start + rank_count):
-        # BF16 stores the high 16 bits of an FP32 value; NumPy has no built-in BF16 dtype.
-        bits = np.fromfile(directory / f'output_samples_{rank}.bin', dtype='<u2')
-        actual = (bits.astype('<u4') << 16).view('<f4')
-        if actual.size != len(rows) * n:
-            raise ValueError(f'rank {rank}: sampled output has incorrect size')
-        actual = actual.reshape(len(rows), n)
-        # Round the finite FP32 reference to BF16 using round-to-nearest, ties-to-even.
+        path = directory / f'output_{rank}.bin'
+        if path.stat().st_size != chunk_m * n * 2:
+            raise ValueError(f'rank {rank}: output has incorrect size')
+        actual = np.memmap(path, dtype='<u2', mode='r', shape=(chunk_m, n))
         bits = expected_pattern(world, rank, local_k).view(np.uint32)
-        rounded = ((bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000).view(np.float32)
-        reference = rounded[rows[:, None] % 21, np.arange(n)[None, :] % 11]
-        difference = np.abs(actual - reference)
-        failures = ~np.isfinite(actual) | (difference > 0.01 + 0.0006 * np.abs(reference))
+        rounded = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
+        columns = np.arange(n)[None, :] % 11
+        failures = 0
+        for first in range(0, chunk_m, 2048):
+            last = min(first + 2048, chunk_m)
+            reference = rounded[np.arange(first, last)[:, None] % 21, columns]
+            failures += int(np.count_nonzero(actual[first:last] != reference))
         print(
-            f'VALIDATE rank={rank} M={chunk_m} sampled_rows={len(rows)} elements={actual.size} '
-            f'failures={failures.sum()} max_abs={difference.max():.6g}'
+            f'CHECK rank={rank} elements={chunk_m * n} bad={failures} '
+            f'reference=cpu_fp32_to_bf16 full=1 status={"PASS" if failures == 0 else "FAIL"}',
+            flush=True,
         )
-        if np.any(failures):
-            r, c = np.argwhere(failures)[0]
-            raise AssertionError(
-                f'rank {rank}, row {rows[r]}, column {c}: got {actual[r, c]}, expected {reference[r, c]}'
-            )
+        if failures:
+            raise AssertionError(f'rank {rank}: {failures} incorrect output elements')
 
 
 def bf16_metadata(args):
@@ -262,8 +249,8 @@ def main():
         args.m = 3667 if use_bf16 else 10000
     if args.n is None:
         args.n = 3328 if use_bf16 else 4096
-    if not 1 <= args.m <= 300000:
-        parser.error('--m must be in [1,300000]')
+    if not 0 < args.m <= 0xFFFFFFFF // args.world:
+        parser.error('--m * world must fit a positive uint32')
     full_k = args.k if args.k is not None else (12288 if use_bf16 else args.world * 256)
     k_multiple = args.world * (1 if use_bf16 else 64)
     if full_k <= 0 or full_k > 0xFFFFFFFF or full_k % k_multiple:

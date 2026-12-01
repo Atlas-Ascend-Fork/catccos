@@ -31,10 +31,11 @@ using AllToAllMatmulCommScheduler =
 
 template <
     class ElementA, class LayoutA, class ElementB, class LayoutB, class ElementMxScaleA, class LayoutMxScaleA,
-    class ElementMxScaleB, class LayoutMxScaleB, class ElementC, class LayoutC, uint32_t TileK = 256>
+    class ElementMxScaleB, class LayoutMxScaleB, class ElementC, class LayoutC, uint32_t TileK = 256,
+    uint32_t ScaleFactorK = 1>
 struct Ascend950MxFp8AllToAllMatmulConfig {
     using ArchTag = Catlass::Arch::Ascend950;
-    using MmadDispatchPolicy = Catlass::Gemm::MmadMx<ArchTag, true, 1>;
+    using MmadDispatchPolicy = Catlass::Gemm::MmadMx<ArchTag, true, ScaleFactorK, 1, false, 3, 3>;
     using L1TileShape = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<TileK>>;
     using L0TileShape = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<(TileK < 128 ? TileK : 128)>>;
     using TileCopy = Catlass::Gemm::Tile::PackedMxTileCopyTla<
@@ -60,7 +61,7 @@ struct Ascend950MxFp8AllToAllMatmulConfig {
 template <class ElementA, class LayoutA, class ElementB, class LayoutB, class ElementC, class LayoutC>
 struct Ascend950Bf16AllToAllMatmulConfig {
     using ArchTag = Catlass::Arch::Ascend950;
-    using MmadDispatchPolicy = Catlass::Gemm::MmadPingpong<ArchTag, true>;
+    using MmadDispatchPolicy = Catlass::Gemm::MmadPingpong<ArchTag, true, false, 1, false, 3, 3>;
     using L1TileShape = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
     using L0TileShape = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<64>>;
     using TileCopy =

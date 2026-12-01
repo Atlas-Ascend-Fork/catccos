@@ -98,9 +98,11 @@ public:
             if (params.rankIdx / params.groupSize == peer / params.groupSize) {
                 aclshmemx_udma_qp_put_nbi<uint32_t>(dst, src, scratch, 1, peer, 0, 0);
                 aclshmemx_udma_qp_quiet(peer, 0);
+#ifndef CATCCOS_UDMA_ONLY
             } else {
                 aclshmemx_roce_qp_put_nbi<uint32_t>(dst, src, scratch, 1, peer, 0, 0);
                 aclshmemx_roce_qp_quiet(peer, 0, scratch, 0);
+#endif
             }
             // A fast rank may already send the next epoch. Never clear slots
             // between calls; GE accepts that progress without missing a signal.

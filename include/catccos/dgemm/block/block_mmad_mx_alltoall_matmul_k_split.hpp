@@ -34,16 +34,42 @@ namespace Catccos::DGemm::Block {
 using Catlass::GemmCoord;
 using Catlass::MatrixCoord;
 
-/// MXFP8 MMAD block for ops-transformer-style K-split AllToAll MatMul.
-///
-/// A and scaleA are stored in symmetric memory as rank-contiguous blocks:
-///
-///     A:      [srcRank][commRows][localK_aligned]
-///     scaleA: [srcRank][commRows][localScaleK_aligned]
-///
-/// The logical GEMM K dimension is rankSize * localK. This block follows the
-/// CATLASS MXFP8 L1/L0 copy path, but maps every logical K stripe back to the
-/// matching physical source-rank block before GM->L1 copy.
+template <class Element>
+CATLASS_DEVICE auto GetSourceTensor(AscendC::GlobalTensor<Element>& contiguous, uint32_t rank, uint64_t rankElements)
+{
+    return contiguous[rank * rankElements];
+}
+
+template <class Sources>
+CATLASS_DEVICE auto GetSourceTensor(Sources& sources, uint32_t rank, uint64_t rankElements)
+{
+    return sources.ForRank(rank, rankElements);
+}
+
+template <class Element>
+CATLASS_DEVICE uint32_t SourceRank(AscendC::GlobalTensor<Element>&, uint32_t index)
+{
+    return index;
+}
+
+template <class Sources>
+CATLASS_DEVICE uint32_t SourceRank(Sources& sources, uint32_t index)
+{
+    return sources.SourceRank(index);
+}
+
+template <class Element>
+CATLASS_DEVICE uint32_t SourceKOffset(AscendC::GlobalTensor<Element>&, uint32_t index, uint32_t)
+{
+    return index;
+}
+
+template <class Sources>
+CATLASS_DEVICE uint32_t SourceKOffset(Sources& sources, uint32_t index, uint32_t localK)
+{
+    return SourceRank(sources, index / localK) * localK + index % localK;
+}
+
 template <
     class DispatchPolicy_, class L1TileShape_, class L0TileShape_, class ElementA_, class ElementB_, class ElementC_,
     class ElementBias_ = void,
@@ -133,7 +159,7 @@ public:
         L1_TILE_M == L0_TILE_M && L1_TILE_N == L0_TILE_N,
         "This MX K-split block requires matching L1/L0 M/N tile shapes.");
     static_assert(L0_TILE_K <= L1_TILE_K, "L0TileShape::K cannot exceed L1TileShape::K.");
-    static_assert(L1_SCALE_FACTOR_K == 1, "K-split symmetric A layout requires one MX scale fetch per L1 K stripe.");
+    static_assert(L1_SCALE_FACTOR_K >= 1, "MX scale grouping must be positive.");
     static_assert(L1_USED_SIZE <= ArchTag::L1_SIZE, "L1TileShape exceeding the L1 space.");
     static_assert(L0A_TILE_SIZE * L0A_STAGES <= ArchTag::L0A_SIZE, "L0TileShape exceeding the L0A space.");
     static_assert(L0B_TILE_SIZE * L0B_STAGES <= ArchTag::L0B_SIZE, "L0TileShape exceeding the L0B space.");
@@ -156,13 +182,20 @@ public:
     static constexpr auto L1BIAS_LAYOUT = tla::MakeLayout(tla::Int<L1_TILE_N>{});
     static constexpr auto L0BIAS_LAYOUT = tla::MakeLayout(tla::Int<L0_TILE_N>{});
 
+    CATLASS_DEVICE void InvalidateCachedA()
+    {
+        if constexpr (ENABLE_L1_RESIDENT) {
+            for (int i = 0; i < L1A_STAGES; ++i) {
+                lastAddrA[i] = nullptr;
+                lastCoordA[i] = MatrixCoord{0U, 0U};
+            }
+        }
+    }
+
     CATLASS_DEVICE
     void RestoreStatus()
     {
-        for (int i = 0; i < L1A_STAGES; ++i) {
-            lastAddrA[i] = nullptr;
-            lastCoordA[i] = MatrixCoord{0U, 0U};
-        }
+        InvalidateCachedA();
         for (int i = 0; i < L1B_STAGES; ++i) {
             lastAddrB[i] = nullptr;
             lastCoordB[i] = MatrixCoord{0U, 0U};
@@ -265,13 +298,14 @@ public:
         }
     }
 
-    template <class TensorB, class TensorC, class TensorMxScaleB, class TensorBias = Catlass::EmptyClass>
+    template <
+        class TensorB, class TensorC, class TensorMxScaleB, class TensorBias = Catlass::EmptyClass, class SourcesA,
+        class SourcesScaleA>
     CATLASS_DEVICE void operator()(
-        AscendC::GlobalTensor<ElementA>& gmAStage, AscendC::GlobalTensor<ElementMxScaleA>& gmMxScaleAStage,
-        TensorB& tensorB, TensorC& tensorC, GemmCoord const& actualShape, uint32_t blockMOffset, uint32_t commRows,
-        uint32_t localK, int64_t alignedLocalK, uint32_t localScaleK, uint32_t alignedLocalScaleK,
-        TensorMxScaleB const& tensorMxScaleB, TensorBias const& tensorBias = {}, bool initAccumulator = true,
-        bool storeResult = true, bool finalMmad = true)
+        SourcesA& gmAStage, SourcesScaleA& gmMxScaleAStage, TensorB& tensorB, TensorC& tensorC,
+        GemmCoord const& actualShape, uint32_t blockMOffset, uint32_t commRows, uint32_t localK, int64_t alignedLocalK,
+        uint32_t localScaleK, uint32_t alignedLocalScaleK, TensorMxScaleB const& tensorMxScaleB,
+        TensorBias const& tensorBias = {}, bool initAccumulator = true, bool storeResult = true, bool finalMmad = true)
     {
         if constexpr (HAS_BIAS) {
             static constexpr uint32_t BIAS_BUF_SIZE = L0_TILE_N * sizeof(ElementAccumulator);
@@ -286,14 +320,11 @@ public:
         uint32_t kL1Actual = Min(kBlockActual, L1_TILE_K);
         uint32_t kL1ScaleActual = Min(kBlockActual, L1_TILE_K * L1_SCALE_FACTOR_K);
 
-        auto tensorTileA =
-            GetGmTileA(gmAStage, blockMOffset, 0, mBlockActual, kL1Actual, commRows, localK, alignedLocalK);
-        auto tensorTileMxScaleA = GetGmTileMxScaleA(
+        using FirstTensorA =
+            decltype(GetGmTileA(gmAStage, blockMOffset, 0, mBlockActual, kL1Actual, commRows, localK, alignedLocalK));
+        using FirstTensorMxScaleA = decltype(GetGmTileMxScaleA(
             gmMxScaleAStage, blockMOffset, 0, mBlockActual, CeilDiv<Catlass::MX_SCALE_GROUP_NUM>(kL1ScaleActual),
-            commRows, localScaleK, alignedLocalScaleK);
-
-        using FirstTensorA = decltype(tensorTileA);
-        using FirstTensorMxScaleA = decltype(tensorTileMxScaleA);
+            commRows, localScaleK, alignedLocalScaleK));
         using CopyGmToL1A = typename TileCopy::template CopyGmToL1A<FirstTensorA>;
         using CopyGmToL1B = typename TileCopy::template CopyGmToL1B<TensorB>;
         using CopyGmToL1MxScaleA = typename TileCopy::template CopyGmToL1MxScaleA<FirstTensorMxScaleA>;
@@ -317,6 +348,27 @@ public:
         auto tensorL0C = tla::MakeTensor(l0CTensorList[l0CListId], layoutInL0C, Catlass::Arch::PositionL0C{});
         auto tensorL0Bias = tla::MakeTensor(l0BiasTensor, L0BIAS_LAYOUT, Catlass::Arch::PositionBias{});
 
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1BListId]);
+        auto tensorL1B = tla::MakeTensor(l1BTensorList[l1BListId], L1B_LAYOUT, Catlass::Arch::PositionL1{});
+        auto tensorTileB = GetTile(
+            tensorB, tla::MakeCoord(SourceKOffset(gmAStage, 0, localK), 0), tla::MakeShape(kL1Actual, nBlockActual));
+        CopyGmTileB(copyGmToL1B, tensorL1B, tensorTileB, l1BListId);
+        InitZeroInL1B(tensorL1B, tla::MakeShape(kL1Actual, nL1Actual));
+
+        auto tensorL1MxScaleB =
+            tla::MakeTensor(l1MxScaleBTensorList[l1MxScaleBListId], L1SCALEB_LAYOUT, Catlass::Arch::PositionL1{});
+        auto tensorTileMxScaleB = GetTile(
+            tensorMxScaleB, tla::MakeCoord(SourceKOffset(gmMxScaleAStage, 0, localScaleK), 0),
+            tla::MakeShape(CeilDiv<Catlass::MX_SCALE_GROUP_NUM>(kL1ScaleActual), nBlockActual));
+        copyGmToL1MxScaleB(tensorL1MxScaleB, tensorTileMxScaleB);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1BListId]);
+
+        auto tensorTileA =
+            GetGmTileA(gmAStage, blockMOffset, 0, mBlockActual, kL1Actual, commRows, localK, alignedLocalK);
+        auto tensorTileMxScaleA = GetGmTileMxScaleA(
+            gmMxScaleAStage, blockMOffset, 0, mBlockActual, CeilDiv<Catlass::MX_SCALE_GROUP_NUM>(kL1ScaleActual),
+            commRows, localScaleK, alignedLocalScaleK);
+
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
         auto tensorL1A = tla::MakeTensor(l1ATensorList[l1AListId], L1A_LAYOUT, Catlass::Arch::PositionL1{});
         CopyGmTileA(copyGmToL1A, tensorL1A, tensorTileA, l1AListId);
@@ -326,20 +378,6 @@ public:
             tla::MakeTensor(l1MxScaleATensorList[l1MxScaleAListId], L1SCALEA_LAYOUT, Catlass::Arch::PositionL1{});
         copyGmToL1MxScaleA(tensorL1MxScaleA, tensorTileMxScaleA);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
-
-        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1BListId]);
-        auto tensorL1B = tla::MakeTensor(l1BTensorList[l1BListId], L1B_LAYOUT, Catlass::Arch::PositionL1{});
-        auto tensorTileB = GetTile(tensorB, tla::MakeCoord(0, 0), tla::MakeShape(kL1Actual, nBlockActual));
-        CopyGmTileB(copyGmToL1B, tensorL1B, tensorTileB, l1BListId);
-        InitZeroInL1B(tensorL1B, tla::MakeShape(kL1Actual, nL1Actual));
-
-        auto tensorL1MxScaleB =
-            tla::MakeTensor(l1MxScaleBTensorList[l1MxScaleBListId], L1SCALEB_LAYOUT, Catlass::Arch::PositionL1{});
-        auto tensorTileMxScaleB = GetTile(
-            tensorMxScaleB, tla::MakeCoord(0, 0),
-            tla::MakeShape(CeilDiv<Catlass::MX_SCALE_GROUP_NUM>(kL1ScaleActual), nBlockActual));
-        copyGmToL1MxScaleB(tensorL1MxScaleB, tensorTileMxScaleB);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1BListId]);
 
         if constexpr (HAS_BIAS && !std::is_same_v<TensorBias, Catlass::EmptyClass>) {
             using CopyGmToL1Bias = typename TileCopy::template CopyGmToL1Bias<TensorBias>;
@@ -373,12 +411,36 @@ public:
                     tla::MakeTensor(l1ATensorList[l1AListIdNext], L1A_LAYOUT, Catlass::Arch::PositionL1{});
                 auto tensorL1BNext =
                     tla::MakeTensor(l1BTensorList[l1BListIdNext], L1B_LAYOUT, Catlass::Arch::PositionL1{});
+                auto tensorTileBNext = GetTile(
+                    tensorB, tla::MakeCoord(SourceKOffset(gmAStage, kL1IdxNext * L1_TILE_K, localK), 0),
+                    tla::MakeShape(kL1ActualNext, nBlockActual));
+
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1BListIdNext]);
+                CopyGmTileB(copyGmToL1B, tensorL1BNext, tensorTileBNext, l1BListIdNext);
+                InitZeroInL1B(tensorL1BNext, tla::MakeShape(kL1ActualNext, nL1Actual));
+
+                if (kL1IdxNext % L1_SCALE_FACTOR_K == 0) {
+                    uint32_t kL1ScaleIdxNext = kL1IdxNext / L1_SCALE_FACTOR_K;
+                    uint32_t kL1MxScaleActualNext = (kL1ScaleIdxNext < kL1ScaleLoop - 1) ?
+                                                        l1ScaleTileK :
+                                                        (kBlockActual - kL1ScaleIdxNext * l1ScaleTileK);
+                    auto tensorL1MxScaleBNext = tla::MakeTensor(
+                        l1MxScaleBTensorList[l1MxScaleBListIdNext], L1SCALEB_LAYOUT, Catlass::Arch::PositionL1{});
+                    auto tensorTileMxScaleBNext = GetTile(
+                        tensorMxScaleB,
+                        tla::MakeCoord(
+                            SourceKOffset(
+                                gmMxScaleAStage, kL1ScaleIdxNext * l1ScaleTileK / Catlass::MX_SCALE_GROUP_NUM,
+                                localScaleK),
+                            0),
+                        tla::MakeShape(CeilDiv<Catlass::MX_SCALE_GROUP_NUM>(kL1MxScaleActualNext), nBlockActual));
+                    copyGmToL1MxScaleB(tensorL1MxScaleBNext, tensorTileMxScaleBNext);
+                }
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1BListIdNext]);
+
                 auto tensorTileANext = GetGmTileA(
                     gmAStage, blockMOffset, kL1IdxNext * L1_TILE_K, mBlockActual, kL1ActualNext, commRows, localK,
                     alignedLocalK);
-                auto tensorTileBNext = GetTile(
-                    tensorB, tla::MakeCoord(kL1IdxNext * L1_TILE_K, 0), tla::MakeShape(kL1ActualNext, nBlockActual));
-
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListIdNext]);
                 CopyGmTileA(copyGmToL1A, tensorL1ANext, tensorTileANext, l1AListIdNext);
                 InitZeroInL1A(tensorL1ANext, tla::MakeShape(mL1Actual, kL1ActualNext));
@@ -397,24 +459,6 @@ public:
                     copyGmToL1MxScaleA(tensorL1MxScaleANext, tensorTileMxScaleANext);
                 }
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListIdNext]);
-
-                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1BListIdNext]);
-                CopyGmTileB(copyGmToL1B, tensorL1BNext, tensorTileBNext, l1BListIdNext);
-                InitZeroInL1B(tensorL1BNext, tla::MakeShape(kL1ActualNext, nL1Actual));
-
-                if (kL1IdxNext % L1_SCALE_FACTOR_K == 0) {
-                    uint32_t kL1ScaleIdxNext = kL1IdxNext / L1_SCALE_FACTOR_K;
-                    uint32_t kL1MxScaleActualNext = (kL1ScaleIdxNext < kL1ScaleLoop - 1) ?
-                                                        l1ScaleTileK :
-                                                        (kBlockActual - kL1ScaleIdxNext * l1ScaleTileK);
-                    auto tensorL1MxScaleBNext = tla::MakeTensor(
-                        l1MxScaleBTensorList[l1MxScaleBListIdNext], L1SCALEB_LAYOUT, Catlass::Arch::PositionL1{});
-                    auto tensorTileMxScaleBNext = GetTile(
-                        tensorMxScaleB, tla::MakeCoord(kL1ScaleIdxNext * l1ScaleTileK / Catlass::MX_SCALE_GROUP_NUM, 0),
-                        tla::MakeShape(CeilDiv<Catlass::MX_SCALE_GROUP_NUM>(kL1MxScaleActualNext), nBlockActual));
-                    copyGmToL1MxScaleB(tensorL1MxScaleBNext, tensorTileMxScaleBNext);
-                }
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1BListIdNext]);
             }
 
             tensorL1A = tla::MakeTensor(l1ATensorList[l1AListId], L1A_LAYOUT, Catlass::Arch::PositionL1{});
@@ -533,31 +577,36 @@ public:
     }
 
 private:
+    template <class SourcesA>
     CATLASS_DEVICE auto GetGmTileA(
-        AscendC::GlobalTensor<ElementA>& gmAStage, uint32_t blockMOffset, uint32_t kIndex, uint32_t mSize,
-        uint32_t kSize, uint32_t commRows, uint32_t localK, int64_t alignedLocalK) const
+        SourcesA& gmAStage, uint32_t blockMOffset, uint32_t kIndex, uint32_t mSize, uint32_t kSize, uint32_t commRows,
+        uint32_t localK, int64_t alignedLocalK) const
     {
-        uint32_t srcRank = kIndex / localK;
-        uint32_t localCol = kIndex - srcRank * localK;
-        int64_t rankOffset = static_cast<int64_t>(srcRank) * commRows * alignedLocalK;
+        const uint32_t sourceIndex = kIndex / localK;
+        uint32_t srcRank = SourceRank(gmAStage, sourceIndex);
+        uint32_t localCol = kIndex - sourceIndex * localK;
         auto layoutRankA = tla::MakeLayout(
             tla::MakeShape(commRows, localK), tla::MakeStride(alignedLocalK, tla::Int<1>{}),
             tla::MakeShape(commRows, localK));
-        auto tensorRankA = tla::MakeTensor(gmAStage[rankOffset], layoutRankA, Catlass::Arch::PositionGM{});
+        const uint64_t rankElements = static_cast<uint64_t>(commRows) * alignedLocalK;
+        auto tensorRankA =
+            tla::MakeTensor(GetSourceTensor(gmAStage, srcRank, rankElements), layoutRankA, Catlass::Arch::PositionGM{});
         return GetTile(tensorRankA, tla::MakeCoord(blockMOffset, localCol), tla::MakeShape(mSize, kSize));
     }
 
+    template <class SourcesScaleA>
     CATLASS_DEVICE auto GetGmTileMxScaleA(
-        AscendC::GlobalTensor<ElementMxScaleA>& gmMxScaleAStage, uint32_t blockMOffset, uint32_t scaleKIndex,
-        uint32_t mSize, uint32_t scaleKSize, uint32_t commRows, uint32_t localScaleK, uint32_t alignedLocalScaleK) const
+        SourcesScaleA& gmMxScaleAStage, uint32_t blockMOffset, uint32_t scaleKIndex, uint32_t mSize,
+        uint32_t scaleKSize, uint32_t commRows, uint32_t localScaleK, uint32_t alignedLocalScaleK) const
     {
-        uint32_t srcRank = scaleKIndex / localScaleK;
-        uint32_t localScaleCol = scaleKIndex - srcRank * localScaleK;
-        int64_t rankOffset = static_cast<int64_t>(srcRank) * commRows * alignedLocalScaleK;
+        const uint32_t sourceIndex = scaleKIndex / localScaleK;
+        uint32_t srcRank = SourceRank(gmMxScaleAStage, sourceIndex);
+        uint32_t localScaleCol = scaleKIndex - sourceIndex * localScaleK;
         auto layoutRankMxScaleA =
             tla::MakeMxScaleLayout<ElementMxScaleA, Catlass::layout::RowMajor, false>(commRows, localScaleK);
-        auto tensorRankMxScaleA =
-            tla::MakeTensor(gmMxScaleAStage[rankOffset], layoutRankMxScaleA, Catlass::Arch::PositionGM{});
+        const uint64_t rankElements = static_cast<uint64_t>(commRows) * alignedLocalScaleK;
+        auto tensorRankMxScaleA = tla::MakeTensor(
+            GetSourceTensor(gmMxScaleAStage, srcRank, rankElements), layoutRankMxScaleA, Catlass::Arch::PositionGM{});
         return GetTile(
             tensorRankMxScaleA, tla::MakeCoord(blockMOffset, localScaleCol), tla::MakeShape(mSize, scaleKSize));
     }
@@ -702,7 +751,6 @@ private:
     CopyL1ToBT copyL1ToBT;
 };
 
-// Retain CATLASS buffers/events; map each K segment to its source-major receive slot.
 template <class BaseMmad>
 class BlockMmadBf16AllToAllMatmulKSplit : public BaseMmad {
 public:
@@ -716,17 +764,17 @@ public:
     using Base::L1A_LAYOUT;
     using Base::L1B_LAYOUT;
     static_assert(Base::ENABLE_UNIT_FLAG && !Base::HAS_BIAS && !Base::ENABLE_L1_RESIDENT);
-    static_assert(Base::L1A_STAGES == 2 && Base::L1B_STAGES == 2);
+    static_assert(Base::L1A_STAGES >= 2 && Base::L1A_STAGES == Base::L1B_STAGES);
     static_assert(std::is_same_v<typename Base::ElementAccumulator, float>);
 
     CATLASS_DEVICE explicit BlockMmadBf16AllToAllMatmulKSplit(Catlass::Arch::Resource<ArchTag>& resource)
         : Base(resource)
     {}
 
-    template <class TensorB, class TensorC>
+    template <class TensorB, class TensorC, class SourcesA>
     CATLASS_DEVICE void operator()(
-        AscendC::GlobalTensor<ElementA>& recvA, TensorB& tensorB, TensorC& tensorC, const Catlass::GemmCoord& shape,
-        uint32_t row, uint32_t recvRows, uint32_t localK)
+        SourcesA& recvA, TensorB& tensorB, TensorC& tensorC, const Catlass::GemmCoord& shape, uint32_t row,
+        uint32_t recvRows, uint32_t localK)
     {
         const uint32_t perSource = (localK + L1_TILE_K - 1) / L1_TILE_K;
         const uint32_t steps = (shape.k() / localK) * perSource;
@@ -735,7 +783,7 @@ public:
         Load(recvA, tensorB, shape, row, recvRows, localK, perSource, 0, this->l1AListId);
         for (uint32_t step = 0; step < steps; ++step) {
             const uint32_t stage = this->l1AListId;
-            const uint32_t next = stage ^ 1U;
+            const uint32_t next = stage + 1 == Base::L1A_STAGES ? 0 : stage + 1;
             if (step + 1 < steps) {
                 Load(recvA, tensorB, shape, row, recvRows, localK, perSource, step + 1, next);
             }
@@ -785,30 +833,31 @@ public:
     }
 
 private:
-    template <class TensorB>
+    template <class TensorB, class SourcesA>
     CATLASS_DEVICE void Load(
-        AscendC::GlobalTensor<ElementA>& recvA, TensorB& tensorB, const Catlass::GemmCoord& shape, uint32_t row,
-        uint32_t recvRows, uint32_t localK, uint32_t perSource, uint32_t step, uint32_t stage)
+        SourcesA& recvA, TensorB& tensorB, const Catlass::GemmCoord& shape, uint32_t row, uint32_t recvRows,
+        uint32_t localK, uint32_t perSource, uint32_t step, uint32_t stage)
     {
-        const uint32_t source = step / perSource;
+        const uint32_t source = SourceRank(recvA, step / perSource);
         const uint32_t offset = (step % perSource) * L1_TILE_K;
         const uint32_t kSize = ::Min(localK - offset, L1_TILE_K);
-        auto layoutA = tla::MakeLayout(tla::MakeShape(recvRows, localK), tla::MakeStride(localK, tla::Int<1>{}));
-        auto sourceA = tla::MakeTensor(
-            recvA[static_cast<uint64_t>(source) * recvRows * localK], layoutA, Catlass::Arch::PositionGM{});
-        auto a = GetTile(sourceA, tla::MakeCoord(row, offset), tla::MakeShape(shape.m(), kSize));
+        // B is local and may be loaded while waiting for the next remote A source.
         auto b = GetTile(tensorB, tla::MakeCoord(source * localK + offset, 0U), tla::MakeShape(kSize, shape.n()));
-        auto l1A = tla::MakeTensor(this->l1ATensorList[stage], L1A_LAYOUT, Catlass::Arch::PositionL1{});
         auto l1B = tla::MakeTensor(this->l1BTensorList[stage], L1B_LAYOUT, Catlass::Arch::PositionL1{});
-        typename TileCopy::template CopyGmToL1A<decltype(a)> copyA;
         typename TileCopy::template CopyGmToL1B<decltype(b)> copyB;
-        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(this->l1AEventList[stage]);
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(this->l1BEventList[stage]);
+        copyB(l1B, b);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(this->l1BEventList[stage]);
+        auto layoutA = tla::MakeLayout(tla::MakeShape(recvRows, localK), tla::MakeStride(localK, tla::Int<1>{}));
+        auto rankA = GetSourceTensor(recvA, source, static_cast<uint64_t>(recvRows) * localK);
+        auto sourceA = tla::MakeTensor(rankA, layoutA, Catlass::Arch::PositionGM{});
+        auto a = GetTile(sourceA, tla::MakeCoord(row, offset), tla::MakeShape(shape.m(), kSize));
+        auto l1A = tla::MakeTensor(this->l1ATensorList[stage], L1A_LAYOUT, Catlass::Arch::PositionL1{});
+        typename TileCopy::template CopyGmToL1A<decltype(a)> copyA;
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(this->l1AEventList[stage]);
         // ND2NZ handles the per-source tail without padding the public GM inputs.
         copyA(l1A, a);
-        copyB(l1B, b);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(this->l1AEventList[stage]);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(this->l1BEventList[stage]);
     }
 };
 

@@ -16,23 +16,21 @@
 #include <type_traits>
 
 #include "catccos/catccos.hpp"
+#include "catccos/comm/kernel/ascend950_hierarchical_barrier.hpp"
 #include "catccos/comm/tile/tile_hierarchical_ready.hpp"
 #include "catccos/detail/remote_copy_type.hpp"
 #include "catlass/arch/resource.hpp"
+#include "catlass/gemm/block/block_swizzle.hpp"
 #include "catlass/gemm_coord.hpp"
 #include "catlass/layout/layout.hpp"
 #include "catlass/matrix_coord.hpp"
 #include "shmem.h"
-#ifdef ENABLE_TIMER
-#include "AscendTimer_device.hpp"
-#endif
 
 namespace Catccos::DGemm::Kernel::AllToAllMatmul {
 
-constexpr uint32_t MAX_RANKS = 32; // Communication scheduler capacity, not the runtime world size.
-constexpr uint32_t MAX_CHUNK_M = 300000;
+constexpr uint32_t MAX_RANKS = 32;
 constexpr uint32_t MAX_LOCAL_DEVICES = 16;
-// Select a precompiled K tile that never crosses a source's local-K segment.
+constexpr uint32_t DEFAULT_RING_SLOTS = 4;
 constexpr uint32_t SelectTileK(uint32_t localK) { return localK % 256 == 0 ? 256 : (localK % 128 == 0 ? 128 : 64); }
 
 constexpr uint32_t Gcd(uint32_t a, uint32_t b)
@@ -46,11 +44,157 @@ constexpr uint32_t Gcd(uint32_t a, uint32_t b)
 }
 using Ready = Comm::Tile::TileHierarchicalReady;
 constexpr uint64_t ALIGNMENT = 512;
+constexpr uint32_t MAX_AIC_COUNT = 128;
+constexpr uint64_t MIB = 1024ULL * 1024;
+constexpr uint64_t HEAP_GRANULARITY = 2 * MIB;
 
-constexpr uint64_t AlignUp(uint64_t value, uint64_t alignment)
+CATLASS_HOST_DEVICE constexpr uint64_t AlignUp(uint64_t value, uint64_t alignment)
 {
     return (value + alignment - 1) / alignment * alignment;
 }
+
+struct TailSchedule {
+    uint32_t rowTile = 0;
+    uint32_t extraRowTiles = 0;
+    uint32_t firstCore = 0;
+    uint32_t activeCores = 0;
+    uint32_t tileRows = 0;
+
+    CATLASS_HOST_DEVICE static TailSchedule Make(
+        uint32_t m, uint32_t n, uint32_t window, uint32_t tileM, uint32_t tileN, uint32_t cores)
+    {
+        const uint32_t fullWindows = (m - 1) / window;
+        const uint32_t rows = m - fullWindows * window;
+        const uint32_t tileRows = (rows - 1) / tileM + 1;
+        const uint32_t tileCols = (n - 1) / tileN + 1;
+        const uint64_t previousTiles = uint64_t(fullWindows) * (window / tileM) * tileCols;
+        const uint32_t firstCore = previousTiles % cores;
+        TailSchedule schedule{tileM, 0, firstCore, cores, tileRows};
+        // Partial N tiles have different costs; retain their original mapping.
+        if (n % tileN != 0) {
+            return schedule;
+        }
+        const uint32_t rowUnits = (rows + 15) / 16;
+        const uint32_t lightCores = cores - firstCore;
+        const uint64_t maxCalls = (firstCore + uint64_t(tileRows) * tileCols + cores - 1) / cores;
+        // Consider the existing block count; extra splits must not lengthen the matmul sequence.
+        const uint32_t maxSplits = ::Max(
+            uint64_t(tileRows),
+            ::Min(uint64_t(rowUnits), ::Min(maxCalls * lightCores, uint64_t(UINT32_MAX)) / tileCols));
+        uint64_t bestWork = UINT64_MAX;
+        // Score every feasible split and the normal tiling by the same cumulative-work rule.
+        // Evaluate normal tiling first so equal scores retain its mapping.
+        for (uint32_t splits = tileRows; splits <= maxSplits + 1; ++splits) {
+            TailSchedule candidate{tileM, 0, firstCore, cores, tileRows};
+            if (splits > tileRows) {
+                const uint32_t parts = splits - 1;
+                // Remapping the existing blocks must also respect the per-core call limit.
+                if (uint64_t(parts) * tileCols > maxCalls * lightCores) {
+                    continue;
+                }
+                candidate = {rowUnits / parts * 16, rowUnits % parts, firstCore, lightCores, parts};
+            }
+            uint64_t peakWork = 0;
+            for (uint32_t core = 0; core < cores; ++core) {
+                // The full tiles common to all cores do not affect the comparison.
+                uint64_t work = core < firstCore ? tileM : 0;
+                const uint32_t offset = (core + cores - firstCore) % cores;
+                for (uint64_t tile = offset;
+                     offset < candidate.activeCores && tile < uint64_t(candidate.tileRows) * tileCols;
+                     tile += candidate.activeCores) {
+                    const uint32_t part = tile % candidate.tileRows;
+                    const uint32_t row = (tile / candidate.tileRows) % 2 == 0 ? part : candidate.tileRows - 1 - part;
+                    const uint32_t begin = row * candidate.rowTile + ::Min(row, candidate.extraRowTiles) * 16;
+                    work +=
+                        AlignUp(::Min(rows - begin, candidate.rowTile + (row < candidate.extraRowTiles ? 16 : 0)), 16);
+                }
+                peakWork = ::Max(peakWork, work);
+            }
+            if (peakWork < bestWork) {
+                bestWork = peakWork;
+                schedule = candidate;
+            }
+        }
+        return schedule;
+    }
+};
+
+class RingControl {
+public:
+    static constexpr uint32_t SLOT_WORDS = Ready::SLOT_WORDS;
+    static constexpr uint64_t Bytes(uint32_t ranks) { return (3 * ranks + 2 + MAX_AIC_COUNT) * Ready::SLOT_BYTES; }
+
+    CATLASS_DEVICE RingControl(GM_ADDR alignedWorkspace, uint32_t ranks)
+        : words(reinterpret_cast<__gm__ uint32_t*>(alignedWorkspace)), ranks(ranks)
+    {}
+
+    CATLASS_DEVICE static uint32_t Load(__gm__ uint32_t* ptr)
+    {
+        FlushLine(ptr);
+        return *reinterpret_cast<__gm__ volatile uint32_t*>(ptr);
+    }
+
+    CATLASS_DEVICE static void Store(__gm__ uint32_t* ptr, uint32_t ticket)
+    {
+        *reinterpret_cast<__gm__ volatile uint32_t*>(ptr) = ticket;
+        FlushLine(ptr);
+    }
+
+    CATLASS_DEVICE uint32_t ReadFrontier() const { return Load(Line(2 * ranks)); }
+
+    CATLASS_DEVICE bool TryPublishFrontier(uint32_t selfRank, uint32_t ticket) const
+    {
+        for (uint32_t source = 0; source < ranks; ++source) {
+            if (source != selfRank && Load(Line(source)) < ticket) {
+                return false;
+            }
+        }
+        Store(Line(2 * ranks), ticket);
+        return true;
+    }
+
+    CATLASS_DEVICE void WaitReady(uint32_t ticket) const
+    {
+        aclshmem_uint32_wait_until(Line(2 * ranks), ACLSHMEM_CMP_GE, ticket);
+    }
+
+    CATLASS_DEVICE __gm__ uint32_t* FreePtr() const { return Line(2 * ranks + 1); }
+    CATLASS_DEVICE uint32_t ReadFree() const { return Load(FreePtr()); }
+    CATLASS_DEVICE void PublishDone(uint32_t aic, uint32_t ticket) const { Store(Line(2 * ranks + 2 + aic), ticket); }
+    CATLASS_DEVICE __gm__ uint32_t* CreditPtr(uint32_t peer) const
+    {
+        return Line(2 * ranks + 2 + MAX_AIC_COUNT + peer);
+    }
+
+    CATLASS_DEVICE void ReleaseConsumed(uint32_t frontier, uint32_t& releasedTicket) const
+    {
+        uint32_t consumed = frontier;
+        const uint32_t coreCount = AscendC::GetBlockNum();
+        for (uint32_t aic = 0; aic < coreCount && consumed > releasedTicket; ++aic) {
+            consumed = ::Min(consumed, Load(Line(2 * ranks + 2 + aic)));
+        }
+        if (consumed > releasedTicket) {
+            Store(FreePtr(), consumed);
+            releasedTicket = consumed;
+        }
+    }
+
+private:
+    CATLASS_DEVICE __gm__ uint32_t* Line(uint32_t index) const { return words + index * SLOT_WORDS; }
+
+    CATLASS_DEVICE static void FlushLine(__gm__ uint32_t* ptr)
+    {
+        AscendC::GlobalTensor<uint32_t> line;
+        line.SetGlobalBuffer(ptr);
+        __asm__ __volatile__("" ::: "memory");
+        AscendC::DataCacheCleanAndInvalid<
+            uint32_t, AscendC::CacheLine::SINGLE_CACHE_LINE, AscendC::DcciDst::CACHELINE_OUT>(line);
+        __asm__ __volatile__("" ::: "memory");
+    }
+
+    __gm__ uint32_t* words;
+    uint32_t ranks;
+};
 
 struct Layout {
     uint32_t rankSize = 0;
@@ -64,85 +208,93 @@ struct Layout {
     uint32_t recvSlotRows = 0;
     uint32_t windowRows = 0;
     uint32_t windowCount = 0;
+    uint32_t slotCount = 0;
 
-    uint64_t sourceA = 0;
-    uint64_t sourceScaleA = 0;
+    uint64_t txA = 0;
+    uint64_t txScaleA = 0;
     uint64_t recvA = 0;
     uint64_t recvScaleA = 0;
     uint64_t ready = 0;
     uint64_t readyBytes = 0;
-    uint64_t readyValues = 0; // Immutable RDMA notification values, shared by all peers.
+    uint64_t readyValues = 0;
     uint64_t symmetricBytes = 0;
+    uint64_t heapBytes = 0;
 
-    constexpr uint64_t ReadyOffset(uint32_t source) const
-    {
-        return ready + static_cast<uint64_t>(source) * Ready::SLOT_BYTES;
-    }
-
-    constexpr uint64_t FrontierOffset() const { return ready + 2ULL * rankSize * Ready::SLOT_BYTES; }
-
-    constexpr uint64_t BBytes() const { return static_cast<uint64_t>(rankSize) * rowBytes * n; }
-    constexpr uint64_t ScaleBBytes() const { return static_cast<uint64_t>(rankSize) * scaleK * n; }
-    constexpr uint64_t CBytes() const { return static_cast<uint64_t>(chunkM) * n * sizeof(uint16_t); }
+    constexpr uint64_t BBytes() const { return uint64_t(rankSize) * rowBytes * n; }
+    constexpr uint64_t ScaleBBytes() const { return uint64_t(rankSize) * scaleK * n; }
+    constexpr uint64_t CBytes() const { return uint64_t(chunkM) * n * sizeof(uint16_t); }
 };
 
-// Byte offsets: compact source slots and aligned receive slots.
+inline void SizeRing(Layout& out, uint32_t slots, uint32_t remotePeers, uint64_t barrierBytes)
+{
+    const uint64_t txRows = uint64_t(slots) * remotePeers * out.recvSlotRows;
+    const uint64_t rxRows = uint64_t(slots) * (out.rankSize - 1) * out.recvSlotRows;
+    out.slotCount = slots;
+    out.txScaleA = txRows * out.rowBytes;
+    out.recvA = out.txScaleA + txRows * out.scaleK;
+    out.recvScaleA = out.recvA + rxRows * out.rowBytes;
+    out.ready = out.recvScaleA + rxRows * out.scaleK;
+    out.readyBytes = RingControl::Bytes(out.rankSize);
+    out.readyValues = AlignUp(out.ready + out.readyBytes, ALIGNMENT);
+    out.symmetricBytes = AlignUp(out.readyValues + uint64_t(slots) * remotePeers * Ready::SLOT_BYTES, ALIGNMENT);
+    const uint64_t heap = AlignUp(out.symmetricBytes + barrierBytes + 16 * MIB, HEAP_GRANULARITY);
+    out.heapBytes = heap < 64 * MIB ? 64 * MIB : heap;
+}
+
 template <bool IsQuantized>
-inline bool MakeLayout(uint32_t m, uint32_t n, uint32_t localK, uint32_t rankSize, uint32_t windowRows, Layout& out)
+inline bool MakeLayout(
+    uint32_t m, uint32_t n, uint32_t localK, uint32_t rankSize, uint32_t windowRows, Layout& out,
+    uint32_t groupSize = MAX_LOCAL_DEVICES, uint32_t requestedSlots = DEFAULT_RING_SLOTS)
 {
     out = {};
     constexpr uint32_t elementBytes = IsQuantized ? sizeof(uint8_t) : sizeof(uint16_t);
-    if (rankSize == 0 || rankSize > MAX_RANKS || m == 0 || m % rankSize != 0 || windowRows == 0 || n == 0 ||
-        n % 16 != 0 || localK == 0 || localK > UINT32_MAX / rankSize ||
-        localK > UINT32_MAX / windowRows / elementBytes) {
+    if (rankSize < 2 || rankSize > MAX_RANKS || groupSize == 0 || groupSize > MAX_LOCAL_DEVICES || m == 0 ||
+        m % rankSize != 0 || n == 0 || n % 16 != 0 || localK == 0 || windowRows == 0 || windowRows % 256 != 0 ||
+        localK > UINT32_MAX / rankSize || localK > UINT32_MAX / windowRows / elementBytes ||
+        (IsQuantized && localK % 64 != 0) || requestedSlots < 2) {
         return false;
     }
-    if constexpr (IsQuantized) {
-        if (localK % 64 != 0) {
-            return false;
-        }
+    const uint32_t localPeers = groupSize < rankSize ? groupSize : rankSize;
+#ifdef CATCCOS_UDMA_ONLY
+    if (localPeers != rankSize) {
+        return false;
     }
-
+#endif
+    if (rankSize % localPeers != 0 || rankSize / localPeers > 2) {
+        return false;
+    }
     const uint64_t chunkM = m / rankSize;
-    constexpr uint32_t tileRows = IsQuantized ? 256 : 128;
-    if (chunkM > MAX_CHUNK_M ||
-        ((chunkM + tileRows - 1) / tileRows) * ((static_cast<uint64_t>(n) + 255) / 256) > UINT32_MAX) {
+    constexpr uint32_t tileRows = 256;
+    if (uint64_t(rankSize) * localK * elementBytes > UINT64_MAX / n ||
+        ((chunkM + tileRows - 1) / tileRows) * ((uint64_t(n) + 255) / 256) > UINT32_MAX) {
         return false;
     }
-
-    const uint32_t rowBytes = localK * elementBytes;
-    const uint32_t scaleK = IsQuantized ? localK / 32 : 0;
-    // MXFP8's scale stride also divides its A row stride, so it sets the slot alignment.
-    const uint32_t alignmentStride = IsQuantized ? scaleK : rowBytes;
-    const uint64_t recvSlotRows = AlignUp(chunkM, ALIGNMENT / Gcd(ALIGNMENT, alignmentStride));
-    const uint64_t windows = (chunkM + windowRows - 1) / windowRows;
     out.rankSize = rankSize;
     out.fullK = rankSize * localK;
     out.localK = localK;
-    out.rowBytes = rowBytes;
-    out.scaleK = scaleK;
+    out.rowBytes = localK * elementBytes;
+    out.scaleK = IsQuantized ? localK / 32 : 0;
     out.n = n;
     out.m = m;
     out.chunkM = static_cast<uint32_t>(chunkM);
-    out.recvSlotRows = static_cast<uint32_t>(recvSlotRows);
     out.windowRows = windowRows;
-    out.windowCount = static_cast<uint32_t>(windows);
+    out.windowCount = static_cast<uint32_t>((chunkM + windowRows - 1) / windowRows);
+    const uint32_t stride = IsQuantized ? out.scaleK : out.rowBytes;
+    const uint64_t rows = AlignUp(windowRows, ALIGNMENT / Gcd(ALIGNMENT, stride));
+    if (rows > UINT32_MAX) {
+        return false;
+    }
+    out.recvSlotRows = static_cast<uint32_t>(rows);
 
-    uint64_t sourceEnd = static_cast<uint64_t>(m) * rowBytes;
-    if constexpr (IsQuantized) {
-        out.sourceScaleA = AlignUp(sourceEnd, ALIGNMENT);
-        sourceEnd = out.sourceScaleA + static_cast<uint64_t>(m) * scaleK;
+    const uint32_t remotePeers = rankSize - localPeers;
+    const uint64_t barrierBytes = Comm::Kernel::HierarchicalBarrier::GetWorkspaceSize({0, rankSize, localPeers, 0});
+    const uint64_t bytesPerSlot = uint64_t(remotePeers + rankSize - 1) * rows * (out.rowBytes + out.scaleK) +
+                                  uint64_t(remotePeers) * Ready::SLOT_BYTES;
+    const uint64_t overhead = RingControl::Bytes(rankSize) + 2 * ALIGNMENT + barrierBytes + 16 * MIB + HEAP_GRANULARITY;
+    if (requestedSlots > (UINT64_MAX - overhead) / bytesPerSlot) {
+        return false;
     }
-    out.recvA = AlignUp(sourceEnd, ALIGNMENT);
-    uint64_t recvEnd = out.recvA + static_cast<uint64_t>(rankSize) * recvSlotRows * rowBytes;
-    if constexpr (IsQuantized) {
-        out.recvScaleA = AlignUp(recvEnd, ALIGNMENT);
-        recvEnd = out.recvScaleA + static_cast<uint64_t>(rankSize) * recvSlotRows * scaleK;
-    }
-    out.ready = AlignUp(recvEnd, ALIGNMENT);
-    out.readyBytes = Ready::GetWorkspaceSize(rankSize);
-    out.readyValues = AlignUp(out.ready + out.readyBytes, ALIGNMENT);
-    out.symmetricBytes = AlignUp(out.readyValues + windows * sizeof(uint32_t), ALIGNMENT);
+    SizeRing(out, requestedSlots, remotePeers, barrierBytes);
     return true;
 }
 
@@ -151,14 +303,16 @@ inline bool MakeLayout(uint32_t m, uint32_t n, uint32_t localK, uint32_t rankSiz
 namespace Catccos::DGemm::Kernel {
 
 struct Bf16AllToAllMatmulArguments {
-    Catlass::GemmCoord problemShape; // M = rankSize * rows per destination, K = localK.
+    Catlass::GemmCoord problemShape; // (M, N, localK)。
     uint32_t rankIdx;
     uint32_t rankSize;
     uint32_t windowRows;
-    GM_ADDR ptrA; // Read-only SHMEM source.
+    GM_ADDR ptrA;
     GM_ADDR ptrB;
     GM_ADDR ptrC;
     GM_ADDR ptrSymmetric;
+    uint32_t baseTicket = 0;
+    uint32_t requestedSlots = AllToAllMatmul::DEFAULT_RING_SLOTS;
 };
 
 struct MxFp8AllToAllMatmulArguments {
@@ -168,10 +322,12 @@ struct MxFp8AllToAllMatmulArguments {
     uint32_t windowRows;
     GM_ADDR ptrA;
     GM_ADDR ptrB;
-    GM_ADDR ptrScaleA; // Read-only SHMEM source scales.
+    GM_ADDR ptrScaleA;
     GM_ADDR ptrScaleB;
     GM_ADDR ptrC;
     GM_ADDR ptrSymmetric;
+    uint32_t baseTicket = 0;
+    uint32_t requestedSlots = AllToAllMatmul::DEFAULT_RING_SLOTS;
 };
 
 template <class BlockMmad, bool IsQuantized>
@@ -194,7 +350,6 @@ struct AllToAllMatmulScaleParams<BlockMmad, true> {
     decltype(tla::MakeMxScaleLayout<ElementB, LayoutTagB, true>(0U, 0U)) layoutB;
 };
 
-// AICs wait for local receive windows and own disjoint C tiles.
 template <class BlockMmad_, class BlockComm_, class BlockCommScheduler_, bool IsQuantized>
 class Ascend950AllToAllMatmul {
 public:
@@ -216,11 +371,14 @@ public:
     static constexpr uint32_t TILE_M = tla::get<0>(L1TileShape{});
     static constexpr uint32_t TILE_N = tla::get<1>(L1TileShape{});
 
-    enum class Mode : uint32_t { Fused, Communication, Matmul };
-
 private:
     using Layout = AllToAllMatmul::Layout;
     using ScaleParams = AllToAllMatmulScaleParams<BlockMmad, IsQuantized>;
+
+    CATLASS_HOST_DEVICE static GM_ADDR SymmetricAt(const Arguments& args, uint64_t offset)
+    {
+        return args.ptrSymmetric + offset;
+    }
 
     CATLASS_HOST_DEVICE static ScaleParams MakeScaleParams(const Arguments& args, const Layout& layout)
     {
@@ -228,7 +386,7 @@ private:
             using ScaleA = typename ScaleParams::ElementA;
             using ScaleB = typename ScaleParams::ElementB;
             return {
-                args.ptrScaleA, reinterpret_cast<__gm__ ScaleA*>(args.ptrSymmetric + layout.recvScaleA),
+                args.ptrScaleA, reinterpret_cast<__gm__ ScaleA*>(SymmetricAt(args, layout.recvScaleA)),
                 reinterpret_cast<__gm__ ScaleB*>(args.ptrScaleB),
                 tla::MakeMxScaleLayout<ScaleB, LayoutTagB, true>(layout.fullK / 32, layout.n)};
         } else {
@@ -249,16 +407,20 @@ private:
 public:
     struct Params {
         uint32_t chunkM;
-        uint32_t recvSlotRows; // Physical rows per source slot, >= chunkM.
+        uint32_t recvSlotRows;
         uint32_t fullK;
         uint32_t localK;
         uint32_t n;
         uint32_t rankIdx;
         uint32_t rankSize;
         uint32_t windowRows;
-        Mode mode = Mode::Fused; // Benchmarks may also launch standalone stages.
+        uint32_t slotCount;
+        uint32_t windowCount;
+        uint32_t baseTicket = 0;
 
         __gm__ ElementComm* ptrSourceA;
+        __gm__ ElementComm* ptrTxA;
+        __gm__ ElementComm* ptrTxScaleA;
         __gm__ ElementA* ptrRecvA;
         __gm__ ElementB* ptrB;
         __gm__ ElementC* ptrC;
@@ -269,6 +431,7 @@ public:
         ScaleParams scales;
 
         CATLASS_HOST_DEVICE Params() = default;
+
         CATLASS_HOST_DEVICE Params(const Arguments& args, const Layout& layout)
             : chunkM(layout.chunkM),
               recvSlotRows(layout.recvSlotRows),
@@ -278,12 +441,17 @@ public:
               rankIdx(args.rankIdx),
               rankSize(args.rankSize),
               windowRows(layout.windowRows),
+              slotCount(layout.slotCount),
+              windowCount(layout.windowCount),
+              baseTicket(args.baseTicket),
               ptrSourceA(reinterpret_cast<__gm__ ElementComm*>(args.ptrA)),
-              ptrRecvA(reinterpret_cast<__gm__ ElementA*>(args.ptrSymmetric + layout.recvA)),
+              ptrTxA(reinterpret_cast<__gm__ ElementComm*>(SymmetricAt(args, layout.txA))),
+              ptrTxScaleA(reinterpret_cast<__gm__ ElementComm*>(SymmetricAt(args, layout.txScaleA))),
+              ptrRecvA(reinterpret_cast<__gm__ ElementA*>(SymmetricAt(args, layout.recvA))),
               ptrB(reinterpret_cast<__gm__ ElementB*>(args.ptrB)),
               ptrC(reinterpret_cast<__gm__ ElementC*>(args.ptrC)),
-              ptrReady(args.ptrSymmetric + layout.ready),
-              ptrReadyValues(reinterpret_cast<__gm__ uint32_t*>(args.ptrSymmetric + layout.readyValues)),
+              ptrReady(SymmetricAt(args, layout.ready)),
+              ptrReadyValues(reinterpret_cast<__gm__ uint32_t*>(SymmetricAt(args, layout.readyValues))),
               layoutB(tla::MakeLayoutFromTag(LayoutTagB{fullK, n})),
               layoutC(tla::MakeLayoutFromTag(Catlass::layout::RowMajor{chunkM, n, n})),
               scales(MakeScaleParams(args, layout))
@@ -291,13 +459,32 @@ public:
     };
 
     static size_t GetWorkspaceSize(const Arguments&) { return 0; }
+
     static Params ToUnderlyingArguments(const Arguments& args, uint8_t* = nullptr)
     {
         Layout layout;
+        const bool validWorkspace = args.ptrSymmetric != nullptr &&
+                                    reinterpret_cast<uintptr_t>(args.ptrSymmetric) % AllToAllMatmul::ALIGNMENT == 0;
+        if (args.rankSize < 2) {
+            throw std::invalid_argument("AllToAll MatMul requires at least 2 ranks");
+        }
+        if (args.rankIdx >= args.rankSize || !validWorkspace) {
+            throw std::invalid_argument("invalid rank index or missing/unaligned symmetric ring workspace");
+        }
         if (!AllToAllMatmul::MakeLayout<IsQuantized>(
                 args.problemShape.m(), args.problemShape.n(), args.problemShape.k(), args.rankSize, args.windowRows,
-                layout)) {
-            throw std::invalid_argument("invalid AllToAll MatMul layout: check M, N, localK, rankSize and windowRows");
+                layout, BlockCommScheduler::GROUP_SIZE, args.requestedSlots)) {
+            throw std::invalid_argument("invalid AllToAll MatMul layout or slot count");
+        }
+        if constexpr (IsQuantized) {
+            if constexpr (BlockMmad::L1_SCALE_FACTOR_K > 1) {
+                if (layout.localK % (BlockMmad::L1_TILE_K * BlockMmad::L1_SCALE_FACTOR_K) != 0) {
+                    throw std::invalid_argument("MX scale grouping must stay within each source K segment");
+                }
+            }
+        }
+        if (uint64_t(args.baseTicket) + layout.windowCount > UINT32_MAX) {
+            throw std::invalid_argument("reset the window control area on all ranks before ticket overflow");
         }
         return Params(args, layout);
     }
@@ -305,195 +492,291 @@ public:
     template <int32_t CORE_TYPE = g_coreType>
     CATLASS_DEVICE void operator()(Params& params);
 
-    // AICs wait for the required windows, then compute their C tiles.
+    template <class Element>
+    struct WindowSources {
+        __gm__ Element* local;
+        __gm__ Element* received;
+        uint32_t selfRank;
+        const Ready& ready;
+        uint32_t ticket;
+        mutable uint64_t seenSources = 0;
+
+        CATLASS_DEVICE WindowSources(
+            __gm__ Element* input, __gm__ Element* recv, uint32_t rank, uint64_t localRow, uint64_t recvRow,
+            uint32_t rowElements, const Ready& ready, uint32_t ticket)
+            : local(input + localRow * rowElements),
+              received(recv + recvRow * rowElements),
+              selfRank(rank),
+              ready(ready),
+              ticket(ticket)
+        {}
+
+        CATLASS_DEVICE uint32_t SourceRank(uint32_t index) const
+        {
+            if (index == 0) {
+                return selfRank;
+            }
+            return index <= selfRank ? index - 1 : index;
+        }
+
+        CATLASS_DEVICE auto ForRank(uint32_t rank, uint64_t rankElements) const
+        {
+            AscendC::GlobalTensor<Element> tensor;
+            if (rank == selfRank) {
+                tensor.SetGlobalBuffer(local);
+            } else {
+                const uint64_t mask = uint64_t(1) << rank;
+                if ((seenSources & mask) == 0) {
+                    ready.WaitSource(rank, ticket);
+                    seenSources |= mask;
+                }
+                const uint32_t remoteIndex = rank < selfRank ? rank : rank - 1;
+                tensor.SetGlobalBuffer(received + remoteIndex * rankElements);
+            }
+            return tensor;
+        }
+    };
+
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIC>(Params& params)
     {
-        if (params.mode == Mode::Communication) {
-            return;
-        }
-#ifdef ENABLE_TIMER
-        const int64_t kernelBegin = AscendC::GetSystemCycle();
-        AscendTimerDevice timer;
-        const bool trace = GetTimerBuffer() != nullptr;
-        if (trace) {
-            timer.Init(GetTimerBuffer(), kernelBegin);
-        }
-#endif
         Catlass::Arch::Resource<ArchTag> resource;
         BlockMmad blockMmad(resource);
+        AllToAllMatmul::RingControl ctrl(params.ptrReady, params.rankSize);
         Ready ready(params.ptrReady, params.rankIdx, params.rankSize);
-        AscendC::GlobalTensor<ElementA> recvA;
         AscendC::GlobalTensor<ElementB> gmB;
         AscendC::GlobalTensor<ElementC> gmC;
-        typename ScaleParams::TensorA recvScaleA;
         typename ScaleParams::TensorB gmScaleB;
-        recvA.SetGlobalBuffer(params.ptrRecvA);
         gmB.SetGlobalBuffer(params.ptrB);
         gmC.SetGlobalBuffer(params.ptrC);
-        if constexpr (IsQuantized) {
-            recvScaleA.SetGlobalBuffer(params.scales.ptrRecvA);
-        }
 
         auto tensorB = tla::MakeTensor(gmB, params.layoutB, Catlass::Arch::PositionGM{});
         auto tensorC = tla::MakeTensor(gmC, params.layoutC, Catlass::Arch::PositionGM{});
         auto tensorScaleB = MakeScaleBTensor(gmScaleB, params.scales);
+        const uint32_t core = AscendC::GetBlockIdx();
+        const uint32_t cores = AscendC::GetBlockNum();
         const uint32_t tileCols = (params.n - 1) / TILE_N + 1;
-        const uint32_t tileCount = ((params.chunkM - 1) / TILE_M + 1) * tileCols;
-        for (uint32_t tileId = AscendC::GetBlockIdx(); tileId < tileCount; tileId += AscendC::GetBlockNum()) {
-            const uint32_t row = tileId / tileCols * TILE_M;
-            const uint32_t col = tileId % tileCols * TILE_N;
-            const uint32_t rows = ::Min(params.chunkM - row, TILE_M);
-            const uint32_t cols = ::Min(params.n - col, TILE_N);
-#ifdef ENABLE_TIMER
-            if (trace) {
-                timer.Tik(AscendTimer::AIC_WAIT);
-            }
-#endif
-            if (params.mode == Mode::Fused) {
-                // A tile can cross windows; wait until its last row is ready.
-                ready.WaitReady((row + rows - 1) / params.windowRows + 1);
-            }
-#ifdef ENABLE_TIMER
-            if (trace) {
-                timer.Tok<Overwrite>(AscendTimer::AIC_WAIT);
-                timer.Tik(AscendTimer::AIC);
-            }
-#endif
-            auto bTile = GetTile(tensorB, tla::MakeCoord(0U, col), tla::MakeShape(params.fullK, cols));
-            auto cTile = GetTile(tensorC, tla::MakeCoord(row, col), tla::MakeShape(rows, cols));
-            const Catlass::GemmCoord shape{rows, cols, params.fullK};
+        const auto tailSchedule =
+            AllToAllMatmul::TailSchedule::Make(params.chunkM, params.n, params.windowRows, TILE_M, TILE_N, cores);
+        for (uint32_t w = 0; w < params.windowCount; ++w) {
+            const uint32_t ticket = params.baseTicket + w + 1;
+            const uint32_t slot = (ticket - 1) % params.slotCount;
+            const uint32_t firstRow = w * params.windowRows;
+            const uint32_t windowRows = ::Min(params.chunkM - firstRow, params.windowRows);
+            const uint64_t localRow = static_cast<uint64_t>(params.rankIdx) * params.chunkM + firstRow;
+            const uint64_t recvRow = static_cast<uint64_t>(slot) * (params.rankSize - 1) * params.recvSlotRows;
+            WindowSources<ElementA> aWindow(
+                reinterpret_cast<__gm__ ElementA*>(params.ptrSourceA), params.ptrRecvA, params.rankIdx, localRow,
+                recvRow, params.localK, ready, ticket);
             if constexpr (IsQuantized) {
-                auto scaleBTile =
-                    GetTile(tensorScaleB, tla::MakeCoord(0U, col), tla::MakeShape(params.fullK / 32, cols));
-                blockMmad(
-                    recvA, recvScaleA, bTile, cTile, shape, row, params.recvSlotRows, params.localK, params.localK,
-                    params.localK / 32, params.localK / 32, scaleBTile, Catlass::EmptyClass{}, true, true, true);
-            } else {
-                blockMmad(recvA, bTile, cTile, shape, row, params.recvSlotRows, params.localK);
+                blockMmad.InvalidateCachedA();
             }
-#ifdef ENABLE_TIMER
-            if (trace) {
-                timer.Tok<Overwrite>(AscendTimer::AIC);
+
+            const uint64_t beginTile = static_cast<uint64_t>(firstRow / TILE_M) * tileCols;
+            const bool lastWindow = w + 1 == params.windowCount;
+            const uint32_t tileRows = lastWindow ? tailSchedule.tileRows : (windowRows - 1) / TILE_M + 1;
+            const uint64_t endTile = beginTile + static_cast<uint64_t>(tileRows) * tileCols;
+            const uint32_t firstCore = lastWindow ? tailSchedule.firstCore : beginTile % cores;
+            const uint32_t tileStep = lastWindow ? tailSchedule.activeCores : cores;
+            const uint32_t rowTile = lastWindow ? tailSchedule.rowTile : TILE_M;
+            const uint32_t extraRowTiles = lastWindow ? tailSchedule.extraRowTiles : 0;
+            const uint32_t offset = (core + cores - firstCore) % cores;
+            const uint64_t firstTile = offset < tileStep ? beginTile + offset : endTile;
+            if (firstTile >= endTile) {
+                ctrl.PublishDone(core, ticket);
+                continue;
             }
-#endif
+            Catlass::Gemm::Block::GemmIdentityBlockSwizzle<1, 1> scheduler(
+                {windowRows, params.n, params.fullK}, {TILE_M, TILE_N}, {tileRows, tileCols});
+            for (uint64_t tileId = firstTile; tileId < endTile; tileId += tileStep) {
+                const auto coord = scheduler.GetBlockCoord(static_cast<uint32_t>(tileId - beginTile));
+                const uint32_t row = coord.m() * rowTile + ::Min(coord.m(), extraRowTiles) * 16;
+                const uint32_t col = coord.n() * TILE_N;
+                const uint32_t rows = ::Min(windowRows - row, rowTile + (coord.m() < extraRowTiles ? 16 : 0));
+                const uint32_t cols = ::Min(params.n - col, TILE_N);
+                auto bTile = GetTile(tensorB, tla::MakeCoord(0U, col), tla::MakeShape(params.fullK, cols));
+                auto cTile = GetTile(tensorC, tla::MakeCoord(firstRow + row, col), tla::MakeShape(rows, cols));
+                const Catlass::GemmCoord shape{rows, cols, params.fullK};
+                if constexpr (IsQuantized) {
+                    using ScaleA = typename ScaleParams::ElementA;
+                    const uint32_t scaleK = params.localK / 32;
+                    WindowSources<ScaleA> scaleWindow(
+                        reinterpret_cast<__gm__ ScaleA*>(params.scales.ptrSourceA), params.scales.ptrRecvA,
+                        params.rankIdx, localRow, recvRow, scaleK, ready, ticket);
+                    auto scaleBTile =
+                        GetTile(tensorScaleB, tla::MakeCoord(0U, col), tla::MakeShape(params.fullK / 32, cols));
+                    blockMmad(
+                        aWindow, scaleWindow, bTile, cTile, shape, row, params.recvSlotRows, params.localK,
+                        params.localK, scaleK, scaleK, scaleBTile);
+                } else {
+                    blockMmad(aWindow, bTile, cTile, shape, row, params.recvSlotRows, params.localK);
+                }
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+            ctrl.PublishDone(core, ticket);
         }
-#ifdef ENABLE_TIMER
-        if (trace) {
-            // Tok already drains this core's pipelines.
-            timer.Tok();
-            return;
-        }
-#endif
         AscendC::PipeBarrier<PIPE_ALL>();
     }
 
-    // AIVs send one peer each; the extra AIV advances the local ready frontier.
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIV>(Params& params)
     {
-        if (params.mode == Mode::Matmul) {
-            return;
-        }
-#ifdef ENABLE_TIMER
-        const int64_t kernelBegin = AscendC::GetSystemCycle();
-#endif
         const uint32_t core = AscendC::GetBlockIdx();
-        if (params.rankSize == 0 || params.rankSize > BlockCommScheduler::CORE_COUNT ||
-            params.rankIdx >= params.rankSize || params.recvSlotRows < params.chunkM || params.windowRows == 0 ||
-            params.rankSize % BlockCommScheduler::GROUP_SIZE != 0 || core > params.rankSize ||
-            params.ptrReady == nullptr) {
+        if (core == params.rankIdx || core > params.rankSize) {
             return;
         }
-#ifdef ENABLE_TIMER
-        AscendTimerDevice timer;
-        const bool trace = GetTimerBuffer() != nullptr;
-        if (trace) {
-            timer.Init(GetTimerBuffer(), kernelBegin);
-        }
-#endif
-        Ready ready(params.ptrReady, params.rankIdx, params.rankSize);
-        const uint32_t aRowBytes = params.localK * static_cast<uint32_t>(sizeof(ElementA));
-        const uint32_t windows = (params.chunkM - 1) / params.windowRows + 1;
+        RingControl ctrl(params.ptrReady, params.rankSize);
+        const uint32_t previous = params.baseTicket;
+        const uint32_t last = previous + params.windowCount;
         if (core == params.rankSize) {
-            for (uint32_t window = 0; window < windows; ++window) {
-#ifdef ENABLE_TIMER
-                if (trace) {
-                    timer.Tik(AscendTimer::AIV_WAIT);
-                }
-#endif
-                ready.WaitAll(window + 1);
-#ifdef ENABLE_TIMER
-                if (trace) {
-                    timer.Tok<Overwrite>(AscendTimer::AIV_WAIT);
-                }
-#endif
+            uint32_t frontier = ctrl.ReadFrontier();
+            uint32_t releasedTicket = ctrl.ReadFree();
+            for (uint32_t i = 0; i < params.windowCount; ++i) {
+                const uint32_t ticket = previous + i + 1;
+                do {
+                    if (frontier < ticket && ctrl.TryPublishFrontier(params.rankIdx, ticket)) {
+                        frontier = ticket;
+                    }
+                    if (releasedTicket < frontier) {
+                        ctrl.ReleaseConsumed(frontier, releasedTicket);
+                    }
+                } while (frontier < ticket);
+            }
+            while (releasedTicket < last) {
+                ctrl.ReleaseConsumed(frontier, releasedTicket);
             }
         } else {
-            Catlass::Arch::Resource<typename BlockComm::ArchTag> resource;
-            auto scratch = resource.ubBuf.template GetBufferByByte<uint32_t>(0);
-            for (uint32_t window = 0; window < windows; ++window) {
-#ifdef ENABLE_TIMER
-                if (trace) {
-                    timer.Tik(AscendTimer::AIV);
-                }
-#endif
-                const uint32_t begin = window * params.windowRows;
-                const uint32_t rows = ::Min(params.chunkM - begin, params.windowRows);
-                const uint64_t recvRow = static_cast<uint64_t>(params.rankIdx) * params.recvSlotRows + begin;
-                const BlockCommScheduler aScheduler({rows, aRowBytes, params.rankSize}, params.rankIdx, core);
-                const uint64_t sourceRow = static_cast<uint64_t>(aScheduler.GetPeer()) * params.chunkM + begin;
-                // Copy A first; MXFP8 also copies this window's scales before notifying ready.
-                CopyWindow(
-                    resource, aScheduler, rows, aRowBytes, params.ptrSourceA + sourceRow * aRowBytes,
-                    reinterpret_cast<__gm__ ElementComm*>(params.ptrRecvA) + recvRow * aRowBytes);
-                if constexpr (IsQuantized) {
-                    const uint32_t scaleRowBytes = params.localK / 32;
-                    const BlockCommScheduler scaleScheduler(
-                        {rows, scaleRowBytes, params.rankSize}, params.rankIdx, core);
-                    CopyWindow(
-                        resource, scaleScheduler, rows, scaleRowBytes,
-                        reinterpret_cast<__gm__ ElementComm*>(params.scales.ptrSourceA) + sourceRow * scaleRowBytes,
-                        reinterpret_cast<__gm__ ElementComm*>(params.scales.ptrRecvA) + recvRow * scaleRowBytes);
-                }
-                // A, scales and the immutable ready value are submitted in order on RDMA QP0.
-                ready.Notify(
-                    aScheduler.GetPeer(), aScheduler.GetTransport(), window + 1, 1,
-                    reinterpret_cast<__ubuf__ uint32_t*>(scratch.GetPhyAddr()), 0, params.ptrReadyValues + window);
-#ifdef ENABLE_TIMER
-                if (trace) {
-                    timer.Tok<Overwrite>(AscendTimer::AIV);
-                }
-#endif
-                if (window + 1 == windows && aScheduler.GetTransport() == detail::CopyTransport::Rdma) {
-#ifdef ENABLE_TIMER
-                    if (trace) {
-                        timer.Tik(AscendTimer::AIV_WAIT);
-                    }
-#endif
-                    typename BlockComm::Params blockParams{};
-                    BlockComm commBlock(resource, blockParams);
-                    commBlock.QuietRdma(aScheduler.GetPeer());
-#ifdef ENABLE_TIMER
-                    if (trace) {
-                        timer.Tok<Overwrite>(AscendTimer::AIV_WAIT);
-                    }
-#endif
-                }
+            CommResource resource;
+            Ready ready(params.ptrReady, params.rankIdx, params.rankSize);
+            const BlockCommScheduler route({params.windowRows, params.localK, params.rankSize}, params.rankIdx, core);
+            const auto transport = route.GetTransport();
+            SenderProgress progress{previous, 0};
+            for (uint32_t i = 0; i < params.windowCount; ++i) {
+                SendWindow(params, resource, ctrl, ready, core, transport, i, last, progress);
             }
-        }
-#ifdef ENABLE_TIMER
-        if (trace) {
-            timer.Tok();
-        }
+#ifndef CATCCOS_UDMA_ONLY
+            if (transport == detail::CopyTransport::Rdma && progress.quietThrough < last) {
+                aclshmemx_roce_qp_quiet(core, 0, Scratch(resource), 0);
+            }
 #endif
+        }
     }
 
 private:
-    CATLASS_DEVICE static void CopyWindow(
-        Catlass::Arch::Resource<typename BlockComm::ArchTag>& resource, const BlockCommScheduler& scheduler,
-        uint32_t rows, uint32_t columns, __gm__ ElementComm* src, __gm__ ElementComm* dst)
+    using RingControl = AllToAllMatmul::RingControl;
+    using CommResource = Catlass::Arch::Resource<typename BlockComm::ArchTag>;
+
+    struct SenderProgress {
+        uint32_t quietThrough;
+        uint32_t remoteFree;
+    };
+
+    struct WindowData {
+        __gm__ ElementComm* a;
+        __gm__ ElementComm* scale;
+
+        CATLASS_DEVICE WindowData AtRow(uint64_t row, uint32_t localK) const
+        {
+            WindowData view{a + row * localK * sizeof(ElementA), nullptr};
+            if constexpr (IsQuantized) {
+                view.scale = scale + row * (localK / 32);
+            }
+            return view;
+        }
+    };
+
+    CATLASS_DEVICE static __ubuf__ uint32_t* Scratch(CommResource& resource)
     {
+        return reinterpret_cast<__ubuf__ uint32_t*>(resource.ubBuf.template GetBufferByByte<uint32_t>(0).GetPhyAddr());
+    }
+
+    CATLASS_DEVICE static void WaitForCredit(
+        RingControl& ctrl, uint32_t peer, detail::CopyTransport transport, __ubuf__ uint32_t* scratch,
+        uint32_t required, uint32_t postedThrough, SenderProgress& progress)
+    {
+        auto local = ctrl.CreditPtr(peer);
+        while (progress.remoteFree < required) {
+            if (transport == detail::CopyTransport::Udma) {
+                aclshmemx_udma_qp_get_nbi<uint32_t>(local, ctrl.FreePtr(), scratch, 1, peer, 0, 0);
+                aclshmemx_udma_qp_quiet(peer, 0);
+            }
+#ifndef CATCCOS_UDMA_ONLY
+            else {
+                aclshmemx_roce_qp_get_nbi<uint32_t>(local, ctrl.FreePtr(), scratch, 1, peer, 0, 0);
+                aclshmemx_roce_qp_quiet(peer, 0, scratch, 0);
+                progress.quietThrough = postedThrough;
+            }
+#endif
+            progress.remoteFree = RingControl::Load(local);
+        }
+    }
+
+    CATLASS_DEVICE static void SendWindow(
+        const Params& params, CommResource& resource, RingControl& ctrl, Ready& ready, uint32_t peer,
+        detail::CopyTransport transport, uint32_t window, uint32_t last, SenderProgress& progress)
+    {
+        const uint32_t begin = window * params.windowRows;
+        const uint32_t rows = ::Min(params.chunkM - begin, params.windowRows);
+        const uint32_t ticket = params.baseTicket + window + 1;
+        const uint32_t slot = (ticket - 1) % params.slotCount;
+        const uint32_t rxPeer = params.rankIdx < peer ? params.rankIdx : params.rankIdx - 1;
+        const uint64_t rxRow = (static_cast<uint64_t>(slot) * (params.rankSize - 1) + rxPeer) * params.recvSlotRows;
+        WindowData input{params.ptrSourceA, nullptr};
+        WindowData rx{reinterpret_cast<__gm__ ElementComm*>(params.ptrRecvA), nullptr};
+        if constexpr (IsQuantized) {
+            input.scale = reinterpret_cast<__gm__ ElementComm*>(params.scales.ptrSourceA);
+            rx.scale = reinterpret_cast<__gm__ ElementComm*>(params.scales.ptrRecvA);
+        }
+        auto source = input.AtRow(static_cast<uint64_t>(peer) * params.chunkM + begin, params.localK);
+        __gm__ uint32_t* readyValue = nullptr;
+#ifndef CATCCOS_UDMA_ONLY
+        if (transport == detail::CopyTransport::Rdma) {
+            constexpr uint32_t group = BlockCommScheduler::GROUP_SIZE;
+            const uint32_t txPeer = peer < (params.rankIdx / group) * group ? peer : peer - group;
+            const uint64_t txRow =
+                (static_cast<uint64_t>(slot) * (params.rankSize - group) + txPeer) * params.recvSlotRows;
+            const WindowData txBase{params.ptrTxA, params.ptrTxScaleA};
+            const auto tx = txBase.AtRow(txRow, params.localK);
+            CopyPayload(params, resource, params.rankIdx, rows, source, tx);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+            source = tx;
+            readyValue = params.ptrReadyValues +
+                         (static_cast<uint64_t>(txPeer) * params.slotCount + slot) * RingControl::SLOT_WORDS;
+            RingControl::Store(readyValue, ticket);
+        }
+#endif
+
+        auto scratch = Scratch(resource);
+        if (ticket > params.slotCount) {
+            WaitForCredit(ctrl, peer, transport, scratch, ticket - params.slotCount, ticket - 1, progress);
+        }
+#ifndef CATCCOS_UDMA_ONLY
+        if (transport == detail::CopyTransport::Rdma && ticket < last && ticket >= params.slotCount &&
+            ticket - params.slotCount + 1 > progress.quietThrough) {
+            aclshmemx_roce_qp_quiet(peer, 0, scratch, 0);
+            progress.quietThrough = ticket - 1;
+        }
+#endif
+        CopyPayload(params, resource, peer, rows, source, rx.AtRow(rxRow, params.localK));
+        ready.Notify(peer, transport, ticket, 1, scratch, 0, readyValue);
+    }
+
+    CATLASS_DEVICE static void CopyPayload(
+        const Params& params, CommResource& resource, uint32_t peer, uint32_t rows, WindowData src, WindowData dst)
+    {
+        CopyWindow(params, resource, peer, rows, params.localK * sizeof(ElementA), src.a, dst.a);
+        if constexpr (IsQuantized) {
+            CopyWindow(params, resource, peer, rows, params.localK / 32, src.scale, dst.scale);
+        }
+    }
+
+    CATLASS_DEVICE static void CopyWindow(
+        const Params& params, CommResource& resource, uint32_t peer, uint32_t rows, uint32_t columns,
+        __gm__ ElementComm* src, __gm__ ElementComm* dst)
+    {
+        const BlockCommScheduler scheduler({rows, columns, params.rankSize}, params.rankIdx, peer);
         typename BlockComm::Params blockParams{};
         if constexpr (BlockComm::IsDynamic) {
             blockParams.blockShape = scheduler.GetActualBlockShape({0U, 0U});
@@ -503,7 +786,6 @@ private:
         source.SetGlobalBuffer(src);
         destination.SetGlobalBuffer(dst);
         const Catlass::layout::RowMajor layout{rows, columns};
-        // MTE traverses COMM_BLOCK_M rows; network peers send the current window.
         for (uint32_t index = 0; index < scheduler.GetCoreLoop(); ++index) {
             const auto coord = scheduler.GetBlockCoord(index);
             const Catlass::MatrixCoord blockCoord{coord.row(), coord.column()};
