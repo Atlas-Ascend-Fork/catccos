@@ -172,7 +172,7 @@ def cube_work(lhs: tla.Tensor, rhs: tla.Tensor, result: tla.Tensor):
     l1b = tla.allocate(256, tla.Float16, tla.AddressSpace.l1, 512)
     l0a = tla.allocate(256, tla.Float16, tla.AddressSpace.l0a, 512)
     l0b = tla.allocate(256, tla.Float16, tla.AddressSpace.l0b, 512)
-    l0c = tla.allocate(256, tla.Float32, tla.AddressSpace.l0c, 512)
+    l0c = tla.allocate(256, tla.Float32, tla.AddressSpace.l0c, 1024)
     with tla.cube():
         out = tla.tile_view(result, tla.make_shape(16, 16), tla.make_coord(tla.arch.block_idx(), 0))
         a = tla.make_tensor_like(l1a, lhs, tla.arch.zN)

@@ -37,7 +37,7 @@ def mutate_constant_operand(text, operation_name, index, value):
     from catlass._mlir import ir
     from catlass.execution_lowering import _load_execution_dialects
 
-    with ir.Context() as context:
+    with ir.Context() as context, ir.Location.unknown():
         context.allow_unregistered_dialects = True
         _load_execution_dialects(context)
         module = ir.Module.parse(text)

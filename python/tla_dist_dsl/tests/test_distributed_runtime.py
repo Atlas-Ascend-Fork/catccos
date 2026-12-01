@@ -12,6 +12,7 @@ import importlib
 import importlib.util
 import sys
 from pathlib import Path
+from enum import Enum
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -49,16 +50,23 @@ class FakeShmem(ModuleType):
         self.init_status = 0
         self.mte_status = 0
         self.rdma_status = 0
+
+        class MemType(Enum):
+            DEVICE_SIDE = 0
+            HOST_SIDE = 1
+
         self.core = SimpleNamespace(
             current_instance=lambda: 0,
-            MemType=SimpleNamespace(DEVICE_SIDE=0),
+            MemType=MemType,
             calloc=self.calloc,
             free=self.free_arena,
         )
 
     def calloc(self, count, size, mem_type):
         self.events.append(("arena_calloc", count, size, mem_type))
-        return SimpleNamespace(addr=65552, length=count * size, release_called=False)
+        return SimpleNamespace(
+            addr=65552, length=count * size, release_called=False, owned=True, instance_id=0, mem_type=mem_type
+        )
 
     def free_arena(self, owner):
         assert not owner.release_called
@@ -144,12 +152,12 @@ def test_uid_initialization_selects_transport(monkeypatch, transport, engine, qp
             ("init", 1, 3, 8192, uid),
             ("mte_config", 192 * 1024, 16 * 1024, 0),
             ("rdma_config", 192 * 1024, 16 * 1024, 0),
-            ("arena_calloc", 1, 255, 0),
+            ("arena_calloc", 1, 255, fake.core.MemType.DEVICE_SIDE),
         ]
     else:
         setup, qp_config, init, mte, rdma, arena = fake.events
         assert rdma == ("rdma_config", 192 * 1024, 16 * 1024, 0)
-        assert arena == ("arena_calloc", 1, 255, 0)
+        assert arena == ("arena_calloc", 1, 255, fake.core.MemType.DEVICE_SIDE)
         assert mte == ("mte_config", 192 * 1024, 16 * 1024, 0)
         assert qp_config == ("set_qp_num", engine, qp_num)
         assert setup[:4] == ("set_attr", 1, 3, 8192)
@@ -284,3 +292,84 @@ def test_duplicate_runtime_rejected_before_native_reinitialization(monkeypatch):
         second.initialize()
     assert fake.events == snapshot and first._initialized
     first.finalize()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "short-owner",
+        "borrowed-owner",
+        "wrong-instance",
+        "range",
+        "zero-address",
+        "world",
+        "generation",
+        "negative-generation",
+        "bool-generation",
+        "mem-type",
+        "released",
+        "owner-overflow",
+        "owner-negative",
+        "context",
+        "withdrawn",
+        "stale-descriptor",
+        "other-runtime",
+    ],
+)
+def test_launch_lookup_rechecks_arena_ownership_bounds_and_generation(monkeypatch, change):
+    from dataclasses import replace
+
+    distributed = _load_distributed()
+    fake = FakeShmem()
+    monkeypatch.setitem(sys.modules, "shmem", fake)
+    runtime = distributed.ShmemRuntime(b"uid", 0, 2, 4096).initialize()
+    state = distributed._test_state
+    original = runtime._sync_arena
+    with monkeypatch.context() as patch:
+        broken = original
+        if change == "short-owner":
+            patch.setattr(original.owner, "length", 8)
+        elif change == "borrowed-owner":
+            patch.setattr(original.owner, "owned", False)
+        elif change == "wrong-instance":
+            patch.setattr(original.owner, "instance_id", 1)
+        elif change == "mem-type":
+            patch.setattr(original.owner, "mem_type", fake.core.MemType.HOST_SIDE)
+        elif change == "released":
+            patch.setattr(original.owner, "release_called", True)
+        elif change == "owner-overflow":
+            patch.setattr(original.owner, "length", 2**64 - 1)
+        elif change == "owner-negative":
+            patch.setattr(original.owner, "addr", -64)
+        elif change == "negative-generation":
+            broken = replace(original, generation=-1)
+        elif change == "bool-generation":
+            broken = replace(original, generation=True)
+        elif change == "context":
+            broken = replace(original, context=456)
+        elif change == "other-runtime":
+            import weakref
+
+            other = distributed.ShmemRuntime(b"uid", 0, 2, 4096)
+            broken = replace(original, runtime=weakref.ref(other))
+        elif change == "stale-descriptor":
+            broken = replace(original, generation=original.generation + 1)
+        elif change == "withdrawn":
+            pass
+        elif change == "range":
+            broken = replace(original, address=original.address + 64)
+        elif change == "zero-address":
+            broken = replace(original, address=0)
+        elif change == "world":
+            patch.setattr(runtime, "world_size", 3)
+        else:
+            broken = replace(original, generation=0)
+        patch.setattr(runtime, "_sync_arena", broken)
+        if change == "withdrawn":
+            patch.delitem(state._ARENAS, original.key)
+        else:
+            patch.setitem(state._ARENAS, original.key, original if change == "stale-descriptor" else broken)
+        with pytest.raises(RuntimeError, match="active CATCCOS"):
+            state.lookup()
+    assert state.lookup() is original
+    runtime.finalize()

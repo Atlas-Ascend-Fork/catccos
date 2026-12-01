@@ -121,20 +121,47 @@ def withdraw(arena):
 
 
 def lookup():
+    import shmem
+
     identity = current_identity()
     with _LOCK:
         arena = _ARENAS.get(identity)
     runtime = None if arena is None else arena.runtime()
-    if (
-        arena is None
-        or runtime is None
-        or not runtime._initialized
-        or runtime._sync_arena is not arena
-        or arena.owner.release_called
-        or arena.state_abi != STATE_ABI
-        or arena.address % 64
-        or arena_layout(arena.world_size) != (arena.rounds, arena.usable_bytes)
-    ):
+    valid = False
+    if arena is not None and runtime is not None:
+        try:
+            raw, length = arena.owner.addr, arena.owner.length
+            valid = (
+                runtime._initialized
+                and runtime._sync_arena is arena
+                and arena.key == identity
+                and arena.owner.release_called is False
+                and arena.owner.owned is True
+                and arena.owner.instance_id == arena.instance
+                and isinstance(arena.owner.mem_type, shmem.core.MemType)
+                and arena.owner.mem_type == shmem.core.MemType.DEVICE_SIDE
+                and type(arena.state_abi) is int
+                and arena.state_abi == STATE_ABI
+                and type(arena.generation) is int
+                and arena.generation > 0
+                and type(arena.address) is int
+                and arena.address > 0
+                and arena.address % 64 == 0
+                and type(raw) is int
+                and 0 < raw <= 2**64 - 1
+                and type(length) is int
+                and 0 < length <= 2**64 - 1
+                and raw + length <= 2**64 - 1
+                and length >= arena.usable_bytes
+                and arena.address == (raw + 63) & ~63
+                and arena.address + arena.usable_bytes <= raw + length
+                and int(runtime.device_id) == arena.device
+                and int(runtime.world_size) == arena.world_size
+                and arena_layout(arena.world_size) == (arena.rounds, arena.usable_bytes)
+            )
+        except (AttributeError, TypeError, ValueError):
+            valid = False
+    if not valid:
         raise RuntimeError(
             "UDMA collective requires an active CATCCOS SHMEM synchronization arena in the current context/instance"
         )
