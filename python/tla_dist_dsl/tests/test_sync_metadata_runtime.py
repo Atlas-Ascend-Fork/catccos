@@ -72,8 +72,9 @@ def runtime(monkeypatch):
     tree.body = [node for node in tree.body if not (isinstance(node, ast.ImportFrom) and node.level)]
     scope = {
         "SINGLE_MIX_AIV": "mix_aiv_1_0",
+        "AIV_MTE": "aiv_mte_sync",
         "PAIRED_MTE": {"mix_mte_1_1": 1, "mix_mte_1_2": 2},
-        "SYNC_MODES": {"mix_aiv_1_0", "mix_mte_1_1", "mix_mte_1_2"},
+        "SYNC_MODES": {"aiv_mte_sync", "mix_aiv_1_0", "mix_mte_1_1", "mix_mte_1_2"},
     }
     exec(compile(tree, str(source), "exec"), scope)
     calls = []
@@ -136,3 +137,18 @@ def test_invalid_auto_launch_rejected_before_acl(runtime, blocks):
     with pytest.raises(ValueError, match="positive integer"):
         scope["launch_sync_kernel"](function_handle=7, device_id=3, block_num=blocks, payload=b"", stream=0)
     assert not calls
+
+
+def test_mte_pure_aiv_limit_without_changing_vector_load_or_config(runtime):
+    scope, execution, calls = runtime
+    scope["install"]()
+    execution.load_binary(kernel_mode="aiv_mte_sync", entrypoint="logical", kernel_binary_path=Path("k.o"))
+    assert calls[-1][1]["kernel_mode"] == "aiv"
+    args = dict(function_handle=7, device_id=3, block_num=4, stream=0, payload=b"abcdefgh", dyn_ubuf_bytes=64)
+    execution.launch_kernel(**args)
+    launched = next(item[1] for item in calls if item[0] == "acl_launch")
+    assert launched[3] == [{"id": 2, "value": 64}]
+    with pytest.raises(ValueError, match="resident vector limit"):
+        execution.launch_kernel(**{**args, "block_num": 5})
+    execution.launch_kernel(function_handle=8, device_id=3, block_num=10000)
+    assert calls[-1][0] == "normal_launch"

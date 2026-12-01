@@ -35,6 +35,7 @@ from catlass.compiler_bridge import (
     KernelAbiScalarDescriptor,
     TlaLoweringResult,
 )
+from catlass.compiler_metadata import KernelRuntimeMetadata as KernelRuntimeMetadata
 from catlass.execution import TlaKernelCompileError, TlaRuntimeUnavailableError
 
 

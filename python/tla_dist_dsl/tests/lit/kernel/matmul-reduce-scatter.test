@@ -1,5 +1,5 @@
 // RUN: %python %S/Inputs/generate_example_ir.py fusion_ops/matmul_reduce_scatter.py > %t.mlir
-// RUN: %tla_dist_compile %t.mlir -o - | %filecheck %s --implicit-check-not=tla_dist.
+// RUN: %tla_dist_compile %t.mlir -o - | %filecheck %s --implicit-check-not=tla_dist.remote_copy --implicit-check-not=tla_dist.quiet --implicit-check-not=tla_dist.sync_all
 
 // CHECK-DAG: func.func private @shmem_remote_get_gm_row_major_to_gm_row_major_float
 // CHECK-DAG: func.func private @tla_dist_sync_all_mte()

@@ -1,0 +1,126 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This file is a part of the CANN Open Software.
+# Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
+"""Compile the real standalone acceptance fixtures, with real SDK linking."""
+
+import pytest
+import catccos  # noqa: F401
+
+pytest.importorskip("catlass._mlir.ir")
+from catlass import tla
+from catccos import tla_dist
+from catccos.tla_dist.compiler import _execution
+from catccos.tla_dist.params import SyncTransport
+from end_to_end import test_sync as common
+from end_to_end import test_sync_udma as network
+from end_to_end import test_remote_copy_udma as udma
+
+
+def tensor(dtype=tla.Float32, shape=(1, 256)):
+    return tla.make_fake_tensor(
+        dtype,
+        shape,
+        (shape[-1], 1),
+        addrspace=tla.AddressSpace.gm,
+        origin_shape=shape,
+        coord=(0, 0),
+        layout_tag=tla.arch.RowMajor,
+    )
+
+
+def samples(name):
+    flag = tensor(tla.Int32)
+    cube = (tensor(tla.Float16, (16, 16)), tensor(tla.Float16, (16, 16)), tensor(tla.Float32, (32, 16)))
+    if name.startswith("wait-"):
+        mixed = name.endswith("mixed")
+        case = common.WaitCase("UInt64" if mixed else name.removeprefix("wait-"), mixed=mixed)
+        args = (
+            tensor(common.DTYPES[case.dtype]),
+            flag,
+            tensor(tla.UInt8),
+            flag,
+            tensor(tla.Int8),
+            tensor(),
+            *cube,
+            tla.Int32(0),
+            tla.Int32(1),
+            tla.Int32(1),
+            tla.Int32(0),
+            tla.Int64(1),
+            tla.Int32(-1),
+            case,
+        )
+        return common.typed_wait, args
+    if name.startswith("publication-"):
+        return common.publication, (
+            tensor(),
+            tensor(),
+            flag,
+            flag,
+            tensor(),
+            *cube,
+            tla.Int32(1),
+            tla.Int32(0),
+            8,
+            False,
+            name.split("-")[1],
+        )
+    if name.startswith("network-"):
+        engine = name.split("-")[1]
+        transport = SyncTransport.MTE if name.endswith("mixed") else SyncTransport.AUTO
+        mixed = name.endswith("mixed")
+        return network.network, (
+            *(tensor() for _ in range(8)),
+            *cube,
+            tla.Int32(1),
+            network.NetworkCase("barrier", mixed, "put", transport, engine),
+        )
+    if name.startswith("bf16-"):
+        return udma.bf16_quiet_observe, (
+            *(tensor(tla.BFloat16) for _ in range(3)),
+            tla.Int32(1),
+            udma.RemoteCase(5, 13, name.split("-")[1], "s", dtype="BFloat16"),
+        )
+    if name in ("add-static", "add-dynamic"):
+        return common.dynamic_ub_guard if name.endswith("dynamic") else common.ub_guard, (flag, flag, tla.Int32(1))
+    if name.startswith("cache-"):
+        return common.cache_probe, (flag, int(name.split("-")[1]))
+    if name == "set-multislot":
+        return common.signal_case, (flag, *cube, tla.Int32(1), tla.Int32(3), False, True, True)
+    raise ValueError(name)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "wait-Int8",
+        "wait-UInt64",
+        "wait-Float32",
+        "wait-mixed",
+        "publication-mte",
+        "publication-udma",
+        "network-mte",
+        "network-udma",
+        "network-udma-mixed",
+        "bf16-get",
+        "bf16-put",
+        "add-static",
+        "add-dynamic",
+        "cache-0",
+        "cache-1",
+        "cache-2",
+        "set-multislot",
+    ],
+)
+def test_actual_fixture_kernel_links(tmp_path, name):
+    if _execution._find_hivmc_a5() is None:
+        pytest.skip("configure CANN to link the real E2E fixture")
+    kernel, args = samples(name)
+    artifact = tla_dist.compile(kernel, type_args=args, cache_dir=tmp_path)
+    assert artifact.kernel_binary_path.is_file()
+    assert artifact.artifacts.LLVM

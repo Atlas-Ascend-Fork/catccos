@@ -72,6 +72,7 @@ class BitcodeSelectionTests(unittest.TestCase):
             "PAIRED_MTE": {"mix_mte_1_1": 1, "mix_mte_1_2": 2},
             "SYNC_MODES": {"mix_aiv_1_0", "mix_mte_1_1", "mix_mte_1_2"},
             "RESOURCE_ABI": 1,
+            "METADATA_ABI": 2,
             "parse_runtime_metadata": lambda data: SimpleNamespace(**data),
             "__file__": str(self.package / "compiler.py"),
             "Path": Path,
@@ -202,10 +203,6 @@ class BitcodeSelectionTests(unittest.TestCase):
                 explicit,
             )
 
-
-if __name__ == "__main__":
-    unittest.main()
-
     def test_single_side_only_uses_mix_aiv_template(self):
         path = self.write(self.package / "bc/meta_op.mix_aiv.c310.bc")
         assert self.resolve("mix_aiv_1_0") == path
@@ -237,3 +234,25 @@ if __name__ == "__main__":
         middle = key()
         icache.write_bytes(b"changed icache")
         assert len({before, middle, key()}) == 3
+
+    def test_slot_only_mixed_kernel_fingerprints_both_core_templates(self):
+        bc = self.package / "bc"
+        self.write(bc / "meta_op.aiv.c310.bc")
+        cube = Path(self.write(bc / "meta_op.aic.c310.bc"))
+        mixed = Path(self.write(bc / "meta_op.mix_aiv.c310.bc"))
+        with self.scope["_catccos_execution_hooks"]():
+
+            def key():
+                return self.execution._cache_key(
+                    compile_option=Runtime("aiv", "aiv.c310"), tlair_mlir='"tla.cube" "tla.vector" "tla_dist.signal"'
+                )
+
+            initial = key()
+            cube.write_bytes(b"changed cube")
+            second = key()
+            mixed.write_bytes(b"changed mixed aiv")
+            assert len({initial, second, key()}) == 3
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -31,7 +31,20 @@ surface consists of:
   `wqe_pipe`, and `qp_idx` to upstream compute parameters. `qp_idx` defaults
   to 0 and selects the RDMA/UDMA queue. It accepts a constant or runtime DSL
   integer; MTE ignores it.
-- `barrier_all()`: synchronize participating ranks and AIVs.
+- `sync_all(transport=SyncTransport.AUTO)`: WORLD arrival of all actual AIVs;
+  it does not complete outstanding NBI requests.
+- `barrier_all(transport=SyncTransport.AUTO)`: complete each AIV's local work
+  and SHMEM's default device communication domain, then synchronize WORLD.
+  Nondefault QP work still requires the matching explicit `quiet`.
+- `signal(flag, value, *, peer, op=SignalOp.SET)`: publish an Int32 value to the
+  peer's symmetric GM slot using MTE SET or ADD. It does not complete earlier
+  payload transfers. Independent SET writers need separate cache lines; SET
+  does not promise atomic publication by multiple writers to one slot.
+- `wait_until(counter, value, *, cmp=CompareOp.EQ)`: wait on the local GM slot,
+  returning `None`. The supported types are Float32 and Int/UInt8/16/32/64.
+  Dynamic thresholds must match the counter dtype; integer literals are range
+  checked. Float32 excludes NaN and finite values that overflow Float32.
+  The wait refreshes its counter only, without acquiring other payload lines.
 - `quiet(params, *, peer, ub_tensor=None, event_id=None)`: wait for earlier
   RDMA/UDMA GET/PUT requests to the peer on `params.transport` and
   `params.qp_idx`. `params` must be a `CopyParams` object; only these two
@@ -46,6 +59,50 @@ surface consists of:
   The translated address must be 4-byte aligned after any pointer arithmetic.
   Call `shmem_ptr` in the scalar body of `tla.vector()` with a directly
   accessible peer mapping and arrange synchronization for subsequent accesses.
+
+The synchronization enums are ordinary `Enum` classes in `tla_dist.params`:
+`SyncTransport.AUTO/MTE/RDMA/UDMA/SDMA`, `SignalOp.SET/ADD`, and
+`CompareOp.EQ/NE/GT/GE/LT/LE`. These APIs require exact members; strings,
+integers and `CopyTransport` members are rejected. Existing `CopyParams`
+string compatibility remains available. Only AUTO and MTE collectives are
+implemented: RDMA is deferred, and UDMA/SDMA lack a public collective protocol.
+Unsupported members raise a compile-time diagnostic; they never select AUTO.
+
+AUTO calls standard `aclshmem_sync_all` / `aclshmem_barrier_all`. It requires
+one real AIV side of a `MIX_AIV_1_0` kernel, with no AIC entry. The compiler
+preserves its structured mode, logical entrypoint, single mixed-AIV normal or
+icache template, cache restoration and explicit metadata-based binary loading.
+MTE selects public `aclshmemx_sync_vec_all`; its barrier performs local
+PIPE_ALL/cache completion, vector sync, flat-AIV0 public quiet, then vector
+sync again. MTE also works in the AIV side of a real MIX kernel, without
+waiting for AIC. All WORLD PEs and actual AIVs must enter in the same order;
+dynamic branches/while and nonconstant loop bounds around collectives are
+rejected. Every collective launch checks physical residency; AUTO and real
+MIX use batch scheduling and the actual core ratio. Pure MTE retains VECTOR
+loading and ordinary scheduling. Ordinary kernels are not changed by this bridge.
+
+The current sync topology requires every WORLD peer to be MTE reachable;
+signal requires its target to be MTE reachable. Extra RoCE/SDMA bits are allowed
+for sync/signal, whose direct paths use MTE, but are rejected for barrier
+because public quiet would also poll those completion paths. MTE+UDMA is
+supported, with one serial owner of default QP/CQ completion; nondefault QPs
+need explicit matching quiet. This bounded read-only topology adapter checks
+the pinned SHMEM state version and build-time header hashes. It never changes
+shared topology. RDMA/cross-server synchronization validation is deferred.
+
+Signal/wait accept only a linear symmetric GM descriptor with logical shape
+`(1,)` or `(1,1)`; base, storage offset and tile coordinates are retained.
+Signal ADD uses a fixed SHMEM resource ABI. `ShmemRuntime.initialize()` calls
+the public MTE setter with UB offset 192 KiB, size 16 KiB, event 0, and finalizes
+on failure. External Host initialization must configure the same values.
+Only kernels containing ADD reserve the S→MTE3 event 0 direction and limit
+user UB to 188 KiB; explicit conflicts and static/dynamic overflows are
+rejected. SET, wait and collectives do not acquire that ADD-specific UB cap.
+
+`barrier_all()` keeps its old call syntax with corrected completion semantics.
+Code needing the previous arrival-only behavior should call
+`sync_all(SyncTransport.MTE)`. New local/team synchronization, fence and
+argument-free quiet APIs are not included; explicit peer/QP quiet is unchanged.
 
 RDMA and UDMA support BF16 and FP32 GM→GM GET/PUT on AIV and mixed-AIV kernels with explicit
 synchronization. RDMA availability and backend settings are read from the selected

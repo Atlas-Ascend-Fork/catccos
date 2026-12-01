@@ -9,6 +9,7 @@
 """Compile the actual E2E kernels without initializing SHMEM or an NPU."""
 
 import json
+import re
 import runpy
 import subprocess
 from pathlib import Path
@@ -43,8 +44,8 @@ def require_rdma():
 def kernel_args(module, test):
     def tensor(stride):
         value = tla_dist.make_fake_tensor(
-            tla_dist.Float32,
-            (test.total_rows, stride),
+            getattr(tla_dist, getattr(test.case, "dtype", "Float32")),
+            (8 if getattr(test.case, "dtype", "") == "BFloat16" else test.total_rows, stride),
             (stride, 1),
             addrspace=tla_dist.AddressSpace.gm,
             layout_tag=tla_dist.arch.RowMajor,
@@ -52,7 +53,7 @@ def kernel_args(module, test):
         return value.mark_layout_dynamic() if test.dynamic else value
 
     args = [tensor(test.dst_stride), tensor(test.src_stride)]
-    if test.kernel in (module["quiet_observe"], module["get_then_put"]):
+    if test.kernel in (module["quiet_observe"], module["get_then_put"], module.get("bf16_quiet_observe")):
         args.append(tensor(test.dst_stride))
     args.append(tla_dist.Int32(1))
     if test.kernel is module["empty_copy"]:
@@ -80,11 +81,19 @@ def test_e2e_kernel_compiles(tmp_path, transport, test, request):
     source.write_text(test.kernel.dump_mlir(type_args=kernel_args(module, test)))
     result = subprocess.run([str(compiler), str(source), "-o", "-"], check=False, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    assert "tla_dist." not in result.stdout
+    # Metadata attributes retain the dialect prefix after every actual op is lowered.
+    ods = (Path(__file__).resolve().parents[1] / "csrc/mlir/include/Dialect/TlaDist/IR/TlaDistOps.td").read_text()
+    operations = re.findall(r'(?:TlaDist_Op|TlaDist_CollectiveOp)<"([^"<>]+)"', ods)
+    assert operations
+    assert not re.search(r"\btla_dist\.(?:" + "|".join(map(re.escape, operations)) + r")\b", result.stdout)
+    assert "!tla_dist." not in result.stdout
     quiet_count = 2 if test.kernel is module["get_then_put"] else 3 if test.kernel is module["repeated_quiet"] else 1
     assert result.stdout.count(f"call @shmem_{transport}_quiet(") == quiet_count
     prefix = f"udma_{test.case.wqe_pipe}" if transport == "udma" else "rdma"
-    assert f"call @shmem_{prefix}_get(" in result.stdout or f"call @shmem_{prefix}_put(" in result.stdout
+    suffix = "_bfloat16_t" if getattr(test.case, "dtype", "") == "BFloat16" else ""
+    assert (
+        f"call @shmem_{prefix}_get{suffix}(" in result.stdout or f"call @shmem_{prefix}_put{suffix}(" in result.stdout
+    )
 
 
 @pytest.mark.parametrize("test", list(MODULES["rdma"]["iter_cases"]()), ids=lambda test: test.name)

@@ -11,9 +11,11 @@
 from dataclasses import dataclass, replace
 from catlass.compiler_metadata import KernelRuntimeMetadata
 
+METADATA_ABI = 2
 SINGLE_MIX_AIV = "mix_aiv_1_0"
+AIV_MTE = "aiv_mte_sync"
 PAIRED_MTE = {"mix_mte_1_1": 1, "mix_mte_1_2": 2}
-SYNC_MODES = {SINGLE_MIX_AIV, *PAIRED_MTE}
+SYNC_MODES = {SINGLE_MIX_AIV, AIV_MTE, *PAIRED_MTE}
 
 
 @dataclass(frozen=True)
@@ -28,7 +30,7 @@ class SyncKernelRuntimeMetadata(KernelRuntimeMetadata):
                 raise ValueError("MTE mixed launch ratio does not match its structured mode")
             KernelRuntimeMetadata.validate(replace(self, kernel_mode="mix"))
             return
-        if self.kernel_mode != SINGLE_MIX_AIV:
+        if self.kernel_mode not in (SINGLE_MIX_AIV, AIV_MTE):
             raise ValueError("expected the explicit MIX_AIV_1_0 metadata mode")
         # Validate every upstream field, including exact schema and AIV ratio,
         # while keeping is_mixed=False: no AIC function is launched.

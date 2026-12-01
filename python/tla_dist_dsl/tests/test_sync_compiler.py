@@ -73,7 +73,7 @@ def test_collective_kernel_links(tmp_path, transport, barrier):
     assert artifact.kernel_binary_path.is_file()
     assert ("tla_dist_barrier_all_" if barrier else "tla_dist_sync_all_") + transport.value in text
     metadata = json.loads((artifact.kernel_binary_path.parent / "manifest.json").read_text())["runtime_metadata"]
-    assert metadata["kernel_mode"] == ("mix_aiv_1_0" if transport is SyncTransport.AUTO else "aiv")
+    assert metadata["kernel_mode"] == ("mix_aiv_1_0" if transport is SyncTransport.AUTO else "aiv_mte_sync")
     assert metadata["aiv_subblock_count"] == 1
     if transport is SyncTransport.AUTO:
         assert "hivm.core_ratio<0, 1>" in text and "_mix_aiv" in text and "_mix_aic" not in text
@@ -148,3 +148,54 @@ def test_unsigned_literal_native_parse(tmp_path, dtype, value):
 
     result = lower(tmp_path, kernel.dump_mlir(type_args=(slot(dtype),)))
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("op", list(SignalOp))
+def test_only_add_restricts_user_ub(tmp_path, op):
+    @tla.kernel
+    def kernel(counter: tla.Tensor):
+        ptr = tla.allocate((188 * 1024 + 32) // 4, tla.Int32, tla.AddressSpace.ub, 32)
+        data = tla.make_tensor(
+            ptr,
+            tla.make_layout(
+                tla.make_shape(1, (188 * 1024 + 32) // 4),
+                tla.make_stride((188 * 1024 + 32) // 4, 1),
+                layoutTag=tla.arch.RowMajor,
+            ),
+        )
+        with tla.vector():
+            data[0, 0] = 1
+            tla_dist.signal(counter, 1, peer=0, op=op)
+
+    result = lower(tmp_path, kernel.dump_mlir(type_args=(slot(),)))
+    if op is SignalOp.ADD:
+        assert result.returncode != 0 and "188 KiB" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert "tla_dist.signal_resource_abi" not in result.stdout
+
+
+def test_other_event_zero_direction_remains_legal(tmp_path):
+    @tla.kernel
+    def kernel(counter: tla.Tensor):
+        event = tla.flag("user", tla.pipes.MTE2, tla.pipes.MTE3, id=0)
+        with tla.vector():
+            tla.set_flag(event)
+            tla.wait_flag(event)
+            tla_dist.signal(counter, 1, peer=0, op=SignalOp.ADD)
+
+    result = lower(tmp_path, kernel.dump_mlir(type_args=(slot(),)))
+    assert result.returncode == 0, result.stderr
+
+
+def test_handwritten_signal_negative_peer_rejected(tmp_path):
+    text = signal_kernel.dump_mlir(type_args=(slot(), SignalOp.SET))
+    # Replace the peer producer itself, not a coincidentally matching threshold.
+    import re
+
+    match = re.search(r'(%[A-Za-z0-9_]+) = "arith.constant"\(\) <\{value = 0 : i32\}>', text)
+    assert match is not None, text
+    text = text[: match.start()] + text[match.start() :].replace("value = 0 : i32", "value = -1 : i32", 1)
+    assert "value = -1 : i32" in text
+    result = lower(tmp_path, text)
+    assert result.returncode != 0 and "nonnegative" in result.stderr

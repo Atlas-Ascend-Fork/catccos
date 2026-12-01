@@ -12,11 +12,11 @@ from __future__ import annotations
 import ctypes
 import threading
 from typing import Any
-from ._sync_metadata import PAIRED_MTE, SYNC_MODES
+from ._sync_metadata import AIV_MTE, PAIRED_MTE, SYNC_MODES
 
 _LOCK = threading.RLock()
 _INSTALLED = False
-_HANDLES: dict[tuple[int, int], int] = {}
+_HANDLES: dict[tuple[int, int], tuple[int, bool]] = {}
 
 
 def resident_block_limit(device: int, *, ratio: int = 0) -> int:
@@ -60,7 +60,8 @@ def launch_sync_kernel(**kwargs: Any) -> None:
     if print_config is not None and print_config.print_argument_layout:
         raise TlaUnsupportedAbiError("AUTO does not support device print contexts")
     config = _launch_config(kwargs.get("dyn_ubuf_bytes", 0))
-    config.append({"id": 1, "value": 1})  # CANN 9.2 SCHEM_MODE, batch.
+    if kwargs.get("sync_batch", True):
+        config.append({"id": 1, "value": 1})  # CANN 9.2 SCHEM_MODE, batch.
     payload = kwargs["payload"] or bytes(ctypes.sizeof(ctypes.c_uint64))
     host = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload)
     check_acl_errors(
@@ -90,24 +91,33 @@ def install() -> None:
         original_launch = execution.launch_kernel
 
         def load_binary(**kwargs):
-            selected = kwargs.get("kernel_mode") in SYNC_MODES
+            mode = kwargs.get("kernel_mode")
+            selected = mode in SYNC_MODES
+            batch = mode != AIV_MTE
             ratio = PAIRED_MTE.get(kwargs.get("kernel_mode"), 0)
             if selected:
-                kwargs = {**kwargs, "kernel_mode": "mix"}  # Explicit [] magic options; logical name unchanged.
+                kwargs = {
+                    **kwargs,
+                    "kernel_mode": "mix" if batch else "aiv",
+                }  # Explicit [] magic options; logical name unchanged.
             result = original_load(**kwargs)
             key = (int(current_device()), int(result[1]))
             with _LOCK:
                 _HANDLES.pop(key, None)
                 if selected:
-                    _HANDLES[key] = ratio
+                    _HANDLES[key] = (ratio, batch)
             return result
 
         def launch_kernel(**kwargs):
             key = (int(kwargs.get("device_id", -1)), int(kwargs["function_handle"]))
             with _LOCK:
                 selected = key in _HANDLES
-                ratio = _HANDLES.get(key, 0)
-            return launch_sync_kernel(**kwargs, sync_ratio=ratio) if selected else original_launch(**kwargs)
+                ratio, batch = _HANDLES.get(key, (0, False))
+            return (
+                launch_sync_kernel(**kwargs, sync_ratio=ratio, sync_batch=batch)
+                if selected
+                else original_launch(**kwargs)
+            )
 
         execution.load_binary = load_binary
         execution.launch_kernel = launch_kernel

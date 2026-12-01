@@ -164,3 +164,35 @@ UDMA WQE pipes; other cases use the default QP 0.
 Submission and quiet share `CopyParams` in the multi-QP kernels.
 
 Frontend tests check that MTE ignores both nonzero constant and runtime QP values.
+
+
+## Synchronization suites
+
+`test_sync.py` covers AUTO/MTE arrival and completion, AUTO normal/prefetch/query
+cache probes, typed 9×6 waits with immediate raw snapshots, nonzero descriptor
+offsets, SET/ADD writers, two-slot publication and ADD UB boundaries.
+`test_sync_udma.py` adds true UDMA QP0 GET/PUT completion through AUTO/MTE
+barriers, explicit QP1 interlock, each-AIV MTE observation and UDMA payload /
+MTE signal publication. Neither suite exposes UDMA collectives or default quiet.
+Use each script's `--list` and glob `--case` to select its current manifest.
+The existing UDMA suite also includes BF16 GET/PUT raw-bit cases with padded
+5×13 tiles, storage offsets, kernel-side observations and full allocation guards.
+
+```bash
+torchrun --standalone --nproc-per-node=2 tests/end_to_end/test_sync.py
+torchrun --standalone --nproc-per-node=2 tests/end_to_end/test_sync_udma.py
+```
+
+Set `VQR_SYNC_EVIDENCE_DIR` to a unique job directory to retain each rank's
+actual compiler cache, ELF, lowered MLIR, manifest and compiled/launched JSONL.
+Run `test_sync.py --case 'cache/*'` in a fresh process with the **same** evidence
+directory after the first process to verify disk-cache load; the suite also
+launches the in-process memory hit. Keep real compiler execve evidence when
+checking fresh versus disk compilation. Compilation/CPU tests are not device PASS.
+
+`sync_negative.py --case wait-never` and `--case missing-rank` are isolated
+expected-nonreturn tests requiring an external process timeout. Initialization
+and compilation finish before each rank prints `EXPECTED_HANG`. An outer
+124 alone proves nothing; a valid observation needs the expected armed ranks,
+a bounded observation interval and no `NEGATIVE_COMPLETED` marker. These jobs
+are excluded from the successful manifest and must be serialized separately.

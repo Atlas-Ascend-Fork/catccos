@@ -39,6 +39,7 @@ class RemoteCase:
     mode: str
     wqe_pipe: str = "mte3"
     mixed_kernel: bool = False
+    dtype: str = "Float32"
 
 
 @dataclass(frozen=True)
@@ -299,6 +300,72 @@ def repeated_quiet(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.
         tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
 
 
+@tla.kernel
+def bf16_quiet_observe(
+    dst: tla.Tensor, src: tla.Tensor, observed: tla.Tensor, peer: tla.Int32, case: tla.Constexpr[RemoteCase]
+):
+    layout = tla.make_layout(tla.make_shape(5, 13), tla.make_stride(32, 1), layoutTag=tla.arch.RowMajor)
+    source = tla.make_tensor(src.ptr + 32, layout)
+    target = tla.make_tensor(dst.ptr + 32, layout)
+    out = tla.make_tensor(observed.ptr + 32, layout)
+    scratch = tla.make_tensor(
+        tla.allocate(5 * 16, tla.BFloat16, tla.AddressSpace.ub, 32),
+        tla.make_layout(
+            tla.make_shape(5, 16),
+            tla.make_stride(16, 1),
+            origin_shape=tla.make_shape(5, 13),
+            layoutTag=tla.arch.RowMajor,
+        ),
+    )
+    loaded = tla.flag("bf16_read", tla.pipes.MTE2, tla.pipes.MTE3, id=2)
+    stored = tla.flag("bf16_stored", tla.pipes.MTE3, tla.pipes.MTE2, id=2)
+    params = tla_dist.params.CopyParams(mode=case.mode, transport="udma", wqe_pipe="s")
+    with tla.vector():
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
+        if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
+            tla_dist.remote_copy(target, source, params, peer=peer)
+            tla_dist.quiet(params, peer=peer)
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
+        if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
+            tla.copy(scratch, target)
+            tla.set_flag(loaded)
+            tla.wait_flag(loaded)
+            tla.copy(out, scratch)
+            tla.set_flag(stored)
+            tla.wait_flag(stored)
+
+
+def _run_typed_bits(runtime, allocate, test):
+    from test_sync import _padded_view
+
+    torch = runtime.torch
+    patterns = [0, 0x8000, 1, 0x3F80, 0x7F80, 0xFF80, 0x7FC1, 0x7FA5, 0xFFFF]
+
+    def values(rank):
+        raw = [patterns[(index + rank) % len(patterns)] for index in range(65)]
+        return torch.tensor([value if value < 32768 else value - 65536 for value in raw], dtype=torch.int16).reshape(
+            5, 13
+        )
+
+    roots = [allocate((8, 32), torch.bfloat16) for _ in range(3)]
+    dst, src, seen = roots
+    sentinel = 0x4321
+    expected_source = torch.full((8, 32), sentinel, dtype=torch.int16)
+    expected_source[1:6, 8:21] = values(runtime.rank)
+    source_bits = expected_source.to(src.device)
+    src.copy_(source_bits.view(torch.bfloat16))
+    dst.copy_(torch.full((8, 32), sentinel, dtype=torch.int16).view(torch.bfloat16))
+    seen.copy_(torch.full((8, 32), sentinel, dtype=torch.int16).view(torch.bfloat16))
+    args = tuple(_padded_view(t) for t in (dst, src, seen)) + (tla.Int32(1 - runtime.rank), test.case)
+    artifact = runtime.compile(bf16_quiet_observe, *args, arch_scope="aiv.c310")
+    runtime.launch(artifact, *args[:-1])
+    expected = torch.full((8, 32), sentinel, dtype=torch.int16)
+    expected[1:6, 8:21] = values(1 - runtime.rank)
+    runtime.assert_equal(src.view(torch.int16), expected_source)
+    runtime.assert_equal(dst.view(torch.int16), expected)
+    runtime.assert_equal(seen.view(torch.int16), expected)
+
+
 def _tensor(runtime, tensor, dynamic):
     result = runtime.dsl.from_dlpack(tensor, layout_tag=runtime.dsl.arch.RowMajor)
     return result.mark_layout_dynamic() if dynamic else result
@@ -310,6 +377,8 @@ def _source(runtime, rank, rows, columns):
 
 
 def _run(runtime, allocate, test):
+    if test.case.dtype == "BFloat16":
+        return _run_typed_bits(runtime, allocate, test)
     case = test.case
     rows, columns = case.rows, case.columns
     total_rows = test.total_rows
@@ -386,6 +455,9 @@ class Runtime:
             raise RuntimeError("\n".join(failures))
 
     def compile(self, kernel, *args, arch_scope="aic.c310"):
+        if os.environ.get("VQR_SYNC_EVIDENCE_DIR"):
+            self.cache_dir = Path(os.environ["VQR_SYNC_EVIDENCE_DIR"]).resolve() / f"rank{self.rank}" / "cache"
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
         artifact, error = None, None
         try:
             artifact = self.dsl.compile(kernel, *args, arch_scope=arch_scope, cache_dir=self.cache_dir)
@@ -422,8 +494,8 @@ class Runtime:
     def allocations(self):
         tensors = []
 
-        def allocate(shape):
-            tensor = self.shmem.symmetric_tensor(shape, self.torch.float32)
+        def allocate(shape, dtype=None):
+            tensor = self.shmem.symmetric_tensor(shape, self.torch.float32 if dtype is None else dtype)
             tensors.append(tensor)
             return tensor
 
@@ -512,6 +584,15 @@ class RunCase:
 
 
 def iter_cases():
+    for mode in ("get", "put"):
+        yield RunCase(
+            f"bf16/raw-bits/{mode}",
+            bf16_quiet_observe,
+            RemoteCase(5, 13, mode, "s", dtype="BFloat16"),
+            32,
+            32,
+            offset=True,
+        )
     for pipe, mode in product(("mte3", "s"), ("get", "put")):
         yield RunCase(f"multi-qp/{pipe}/{mode}", multi_qp, RemoteCase(8, 16, mode, pipe, mixed_kernel=True), 16, 16)
     # Four submission paths share one contiguous layout and pure AIV kernel.

@@ -383,6 +383,7 @@ def _collective(name: str, transport: SyncTransport, loc: Any) -> None:
     _core._require_frontend_state(name)
     _require_simd(name)
     attr = _enum_attr("transport", transport, SyncTransport, _TRANSPORT)
+    transport = _core._resolve_bound_value(transport)
     if transport == SyncTransport.RDMA:
         raise TlaLoweringError(f"{name}: rdma collectives are deferred in this build")
     if transport in (SyncTransport.UDMA, SyncTransport.SDMA):

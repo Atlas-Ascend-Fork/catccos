@@ -15,6 +15,7 @@
 #include "catccos/comm/tile/tile_remote_copy.hpp"
 #include "catccos/detail/remote_copy_type.hpp"
 #include "shmem.h"
+#include "sync_policy.h"
 
 // The mixed helper template selects MIX header implementations without running
 // ccec's mixed-kernel transformation on these plain C ABI exports.
@@ -310,9 +311,9 @@ CATLASS_DEVICE bool tlaDistPeerAllowed(__gm__ aclshmem_device_host_state_t* stat
     if (peer < 0 || peer >= state->npes)
         return false;
     auto topo = state->topo_list[peer];
-    return (topo & ACLSHMEM_TRANSPORT_MTE) &&
-           (!barrier || !(topo & (ACLSHMEM_TRANSPORT_ROCE | ACLSHMEM_TRANSPORT_SDMA))) &&
-           state->p2p_device_heap_base[peer] != nullptr;
+    return tla_dist_sync::peerRouteAllowed(
+        topo & ACLSHMEM_TRANSPORT_MTE, state->p2p_device_heap_base[peer] != nullptr, topo & ACLSHMEM_TRANSPORT_ROCE,
+        topo & ACLSHMEM_TRANSPORT_SDMA, barrier);
 }
 CATLASS_DEVICE void tlaDistCheckWorld(bool barrier = false)
 {
@@ -364,8 +365,8 @@ CATLASS_DEVICE void tlaDistCompleteLocal()
         trap();
         return;
     }
-    if (op == 1 && (state->mte_config.aclshmem_ub != 192 * 1024 || state->mte_config.ub_size != 16 * 1024 ||
-                    state->mte_config.sync_id != 0)) {
+    if (op == 1 && !tla_dist_sync::addResourcesAllowed(
+                       state->mte_config.aclshmem_ub, state->mte_config.ub_size, state->mte_config.sync_id)) {
         trap();
         return;
     }

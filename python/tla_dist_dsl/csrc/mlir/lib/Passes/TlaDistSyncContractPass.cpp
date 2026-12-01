@@ -45,8 +45,11 @@ public:
             if (!core || core.getFuncCoreType() == hivm::TFuncCoreType::AIC ||
                 (transport == SyncTransport::AUTO && core.getFuncCoreType() != hivm::TFuncCoreType::AIV))
                 return fail("AUTO requires a single AIV entry; AIC participation is unsupported");
-            if (transport == SyncTransport::MTE && core.getFuncCoreType() == hivm::TFuncCoreType::MIX)
-                getOperation()->setAttr("tla_dist.mte_mixed_sync", UnitAttr::get(&getContext()));
+            if (transport == SyncTransport::MTE) {
+                getOperation()->setAttr("tla_dist.mte_world_sync", UnitAttr::get(&getContext()));
+                if (core.getFuncCoreType() == hivm::TFuncCoreType::MIX)
+                    getOperation()->setAttr("tla_dist.mte_mixed_sync", UnitAttr::get(&getContext()));
+            }
             for (Operation* parent = op->getParentOp(); parent != function.getOperation();
                  parent = parent->getParentOp()) {
                 if (isa<scf::IfOp, scf::WhileOp>(parent))

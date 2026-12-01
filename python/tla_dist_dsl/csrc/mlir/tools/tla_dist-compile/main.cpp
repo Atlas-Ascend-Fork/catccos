@@ -117,14 +117,18 @@ static FailureOr<llvm::json::Object> collectRuntimeMetadata(ModuleOp module)
         icachePrefetchCores.push_back("aic");
     if (module.lookupSymbol<func::FuncOp>("_mlir_ciface_tla_icache_prefetch_aiv"))
         icachePrefetchCores.push_back("aiv");
+    std::string launchMode = mode;
+    if (singleMix)
+        launchMode = "mix_aiv_1_0";
+    else if (mixed)
+        launchMode =
+            module->hasAttr("tla_dist.mte_mixed_sync") ? (subblocks == 1 ? "mix_mte_1_1" : "mix_mte_1_2") : "mix";
+    else if (module->hasAttr("tla_dist.mte_world_sync"))
+        launchMode = "aiv_mte_sync";
     return llvm::json::Object{
         {"schema_version", 2},
         {"entrypoint", entrypoint},
-        {"kernel_mode", singleMix ? "mix_aiv_1_0" :
-                                    (mixed ? (module->hasAttr("tla_dist.mte_mixed_sync") ?
-                                                  (subblocks == 1 ? "mix_mte_1_1" : "mix_mte_1_2") :
-                                                  "mix") :
-                                             mode)},
+        {"kernel_mode", launchMode},
         {"icache_prefetch_cores", std::move(icachePrefetchCores)},
         {"target_arch", "c310"},
         {"aiv_subblock_count", subblocks},

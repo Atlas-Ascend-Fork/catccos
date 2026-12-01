@@ -6,7 +6,7 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
-// RUN: %tla_dist_compile %s -o - | %filecheck %s --implicit-check-not=tla_dist.
+// RUN: %tla_dist_compile %s -o - | %filecheck %s --implicit-check-not=tla_dist.remote_copy --implicit-check-not=tla_dist.quiet --implicit-check-not=tla_dist.sync_all
 
 !tile0 = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, gm, 4>>
 !tile1 = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, ub, 256>>
@@ -47,7 +47,7 @@ module {
 // CHECK-SAME: : ({{.*}}>, {{((i64, ){36})}}i32, i32) -> ()
 // CHECK: hivm.hir.set_ctrl false at ctrl[6]
 // CHECK: call @tla_dist_sync_all_mte()
-// CHECK-NOT: tla_dist.
+// CHECK-NOT: tla_dist.sync_all
 
 // CHECK-LABEL: func.func @remote_store(
 // CHECK: %[[REMOTE:[a-zA-Z0-9_]+]] = call @shmem_ptr_addr({{.*}}) : (i64, i32) -> i64

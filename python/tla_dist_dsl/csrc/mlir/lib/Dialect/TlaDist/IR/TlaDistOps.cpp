@@ -61,7 +61,13 @@ mlir::LogicalResult verifySlot(mlir::Operation* op, mlir::Value slot, mlir::Valu
 }
 } // namespace
 
-mlir::LogicalResult tla_dist::SignalOp::verify() { return verifySlot(*this, getFlag(), getValue(), true); }
+mlir::LogicalResult tla_dist::SignalOp::verify()
+{
+    mlir::APInt peer;
+    if (mlir::matchPattern(getPeer(), mlir::m_ConstantInt(&peer)) && peer.isNegative())
+        return emitOpError("peer constant must be nonnegative");
+    return verifySlot(*this, getFlag(), getValue(), true);
+}
 mlir::LogicalResult tla_dist::WaitUntilOp::verify() { return verifySlot(*this, getCounter(), getValue(), false); }
 
 namespace {
@@ -72,7 +78,8 @@ mlir::LogicalResult verifyCollective(mlir::Operation* op, tla_dist::SyncTranspor
     if (transport == tla_dist::SyncTransport::RDMA)
         return op->emitOpError("rdma collectives are deferred in this build");
     if (transport != tla_dist::SyncTransport::AUTO && transport != tla_dist::SyncTransport::MTE)
-        return op->emitOpError("selected transport has no public collective protocol");
+        return op->emitOpError() << (transport == tla_dist::SyncTransport::UDMA ? "udma" : "sdma")
+                                 << " has no public collective protocol";
     return mlir::success();
 }
 } // namespace
