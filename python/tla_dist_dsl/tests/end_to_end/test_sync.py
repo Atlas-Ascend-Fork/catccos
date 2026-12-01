@@ -498,37 +498,51 @@ def _artifact_record(artifact):
 
 
 def _compile(runtime, kernel, args, *, mixed=False):
+    from catccos.tla_dist.compiler import _execution
+
+    try:
+        from .sync_evidence import compilation_trace
+    except ImportError:
+        from sync_evidence import compilation_trace
     artifact, error = None, None
+    trace = {}
     try:
         if os.environ.get("VQR_SYNC_EVIDENCE_DIR"):
-            runtime.cache_dir = (
-                Path(os.environ["VQR_SYNC_EVIDENCE_DIR"]).expanduser().resolve() / f"rank{runtime.rank}" / "cache"
-            )
+            runtime.cache_dir = Path(os.environ["VQR_SYNC_EVIDENCE_DIR"]).resolve() / f"rank{runtime.rank}" / "cache"
             runtime.cache_dir.mkdir(parents=True, exist_ok=True)
-        artifact = tla_dist.compile(
-            kernel,
-            *args,
-            arch_scope="aic.c310" if mixed else "aiv.c310",
-            cache_dir=runtime.cache_dir,
-        )
+        with compilation_trace(_execution) as trace:
+            artifact = tla_dist.compile(
+                kernel, *args, arch_scope="aic.c310" if mixed else "aiv.c310", cache_dir=runtime.cache_dir
+            )
     except Exception as exc:
         error = f"compile: {type(exc).__name__}: {exc}"
+    _evidence(runtime, "cache-trace", trace)
     runtime.check_errors(error)
-    _evidence(runtime, "compiled", _artifact_record(artifact))
+    runtime._last_compile_phase = trace["phase"]
+    record = _artifact_record(artifact)
+    record["cache_phase"] = trace["phase"]
+    _evidence(runtime, "compiled", record)
     return artifact
 
 
 def _launch(runtime, artifact, args, blocks, *, local_only=False, ub=None):
+    import acl
+
+    try:
+        from .sync_evidence import native_load_trace
+    except ImportError:
+        from sync_evidence import native_load_trace
     runtime.torch.npu.synchronize()
     runtime.shmem.barrier_all()
     error = None
     try:
         if not local_only or runtime.rank == 0:
-            if ub is None:
-                artifact(*args, block_num=blocks)
-            else:
-                artifact(*args, block_num=blocks, ub=ub)
-            runtime.torch.npu.synchronize()
+            with native_load_trace(acl, lambda kind, record: _evidence(runtime, kind, record)):
+                if ub is None:
+                    artifact(*args, block_num=blocks)
+                else:
+                    artifact(*args, block_num=blocks, ub=ub)
+                runtime.torch.npu.synchronize()
     except Exception as exc:
         error = f"launch: {type(exc).__name__}: {exc}"
     runtime.check_errors(error)
@@ -882,10 +896,20 @@ def _run(runtime, item):
         seen = torch.zeros((1, 16), dtype=torch.int32, device=f"npu:{os.environ['LOCAL_RANK']}")
         args = (_view(seen), item[1])
         first = _compile(runtime, cache_probe, args)
+        expected_phase = os.environ.get("VQR_SYNC_CACHE_EXPECT")
+        first_phase = runtime._last_compile_phase
+        runtime.check_errors(
+            None
+            if first_phase in ("fresh", "disk") and (expected_phase is None or first_phase == expected_phase)
+            else f"cache phase {first_phase}, expected {expected_phase}"
+        )
         _launch(runtime, first, args[:-1], 1)
         runtime.check_errors(None if seen.cpu()[0, 0].item() == 1 else "AUTO cache probe marker")
         seen.zero_()
         memory = _compile(runtime, cache_probe, args)
+        runtime.check_errors(
+            None if runtime._last_compile_phase == "memory" else "second compilation did not hit memory cache"
+        )
         runtime.check_errors(
             None if memory.kernel_mode == first.kernel_mode == "mix_aiv_1_0" else "AUTO cache mode lost"
         )

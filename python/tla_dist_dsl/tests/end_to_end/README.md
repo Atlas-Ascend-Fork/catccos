@@ -186,7 +186,12 @@ torchrun --standalone --nproc-per-node=2 tests/end_to_end/test_sync_udma.py
 Set `VQR_SYNC_EVIDENCE_DIR` to a unique job directory to retain each rank's
 actual compiler cache, ELF, lowered MLIR, manifest and compiled/launched JSONL.
 Run `test_sync.py --case 'cache/*'` in a fresh process with the **same** evidence
-directory after the first process to verify disk-cache load; the suite also
+directory after the first process to verify disk-cache load. Set
+`VQR_SYNC_CACHE_EXPECT=fresh` on the initial process and `disk` on the second
+process to enforce the observed cache path. `cache-trace.jsonl` records actual
+memory lookups, manifest reads and HIVMC commands; `native-load.jsonl` and
+`native-function.jsonl` record the original ACL calls and their returned handles.
+Every temporary tracing wrapper is restored in `finally`. The suite also
 launches the in-process memory hit. Keep real compiler execve evidence when
 checking fresh versus disk compilation. Compilation/CPU tests are not device PASS.
 
