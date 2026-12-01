@@ -78,9 +78,11 @@ def test_collective_kernel_links(tmp_path, transport, barrier):
     if transport is SyncTransport.AUTO:
         assert "hivm.core_ratio<0, 1>" in text and "_mix_aiv" in text and "_mix_aic" not in text
     # Fresh/disk/in-memory restoration retains the actual logical mode and ABI.
+    mtime = artifact.kernel_binary_path.stat().st_mtime_ns
     _execution._MEMORY_COMPILE_CACHE.clear()
     disk = compile_kernel(tmp_path, collective_kernel, (transport, barrier))
     memory = compile_kernel(tmp_path, collective_kernel, (transport, barrier))
+    assert disk.kernel_binary_path.stat().st_mtime_ns == mtime
     assert disk.kernel_mode == memory.kernel_mode == artifact.kernel_mode
     assert disk.jit_module.entrypoint == memory.jit_module.entrypoint == artifact.jit_module.entrypoint
 
@@ -199,3 +201,37 @@ def test_handwritten_signal_negative_peer_rejected(tmp_path):
     assert "value = -1 : i32" in text
     result = lower(tmp_path, text)
     assert result.returncode != 0 and "nonnegative" in result.stderr
+
+
+@pytest.mark.parametrize("divergent", [False, True])
+def test_collective_loop_bounds_require_local_uniformity(tmp_path, divergent):
+    @tla.kernel
+    def kernel(bound: tla.Int32):
+        with tla.vector():
+            if tla.const_expr(divergent):
+                count = tla.arch.block_idx() + 1
+            else:
+                count = bound + tla.arch.block_num()
+            for index in tla.range(count):
+                tla_dist.sync_all(SyncTransport.MTE)
+
+    result = lower(tmp_path, kernel.dump_mlir(type_args=(tla.Int32(2),)))
+    if divergent:
+        assert result.returncode != 0 and "uniform across local AIVs" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+
+
+def test_handwritten_nan_is_rejected(tmp_path):
+    import re
+
+    @tla.kernel
+    def kernel(counter: tla.Tensor):
+        with tla.vector():
+            tla_dist.wait_until(counter, 1.0)
+
+    text = kernel.dump_mlir(type_args=(slot(tla.Float32),))
+    text, changed = re.subn(r"value = [^}\n]+ : f32", "value = 0x7FC00000 : f32", text, count=1)
+    assert changed == 1, text
+    result = lower(tmp_path, text)
+    assert result.returncode != 0 and "NaN" in result.stderr

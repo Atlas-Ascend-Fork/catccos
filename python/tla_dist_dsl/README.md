@@ -76,8 +76,8 @@ MTE selects public `aclshmemx_sync_vec_all`; its barrier performs local
 PIPE_ALL/cache completion, vector sync, flat-AIV0 public quiet, then vector
 sync again. MTE also works in the AIV side of a real MIX kernel, without
 waiting for AIC. All WORLD PEs and actual AIVs must enter in the same order;
-dynamic branches/while and nonconstant loop bounds around collectives are
-rejected. Every collective launch checks physical residency; AUTO and real
+dynamic branches/while and loop bounds not provably uniform across local
+AIVs are rejected. WORLD peers must use the same loop trip count. Every collective launch checks physical residency; AUTO and real
 MIX use batch scheduling and the actual core ratio. Pure MTE retains VECTOR
 loading and ordinary scheduling. Ordinary kernels are not changed by this bridge.
 

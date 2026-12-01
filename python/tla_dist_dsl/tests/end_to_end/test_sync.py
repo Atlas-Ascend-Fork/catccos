@@ -805,7 +805,7 @@ def manifest():
     for transport in (SyncTransport.AUTO, SyncTransport.MTE):
         for barrier in (False, True):
             operation = "barrier" if barrier else "sync"
-            for blocks in (1, 2, 0) if transport is SyncTransport.AUTO else (2,):
+            for blocks in (1, 2, 0):
                 yield (
                     f"collective/{transport.value}/{operation}/blocks-{blocks or 'resident'}",
                     ("arrival", transport, barrier, False, blocks),
@@ -814,6 +814,11 @@ def manifest():
         yield (
             f"collective/mte/mixed-{'barrier' if barrier else 'sync'}",
             ("arrival", SyncTransport.MTE, barrier, True, 2),
+        )
+    for barrier in (False, True):
+        yield (
+            f"collective/mte/mixed-{'barrier' if barrier else 'sync'}-resident",
+            ("arrival", SyncTransport.MTE, barrier, True, 0),
         )
     for dtype, dtype_class in DTYPES.items():
         for cmp in CompareOp:
@@ -901,7 +906,7 @@ def _run(runtime, item):
         if blocks == 0:
             from catccos.tla_dist._sync_runtime import resident_block_limit
 
-            blocks = resident_block_limit(int(os.environ["LOCAL_RANK"]))
+            blocks = resident_block_limit(int(os.environ["LOCAL_RANK"]), ratio=2 if mixed else 0)
         writers = blocks * (2 if mixed else 1)
         flag = runtime.shmem.symmetric_tensor((1, (writers + 2) * 16), torch.int32)
         try:

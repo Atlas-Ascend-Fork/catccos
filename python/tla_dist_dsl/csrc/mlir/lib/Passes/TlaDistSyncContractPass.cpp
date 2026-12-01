@@ -14,11 +14,73 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Matchers.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/StringSwitch.h"
+#include "llvm/ADT/STLExtras.h"
 #include <algorithm>
 using namespace mlir;
 namespace tla_dist {
 namespace {
 constexpr int64_t userUbLimit = 188 * 1024;
+// Prove uniformity among the AIVs of this launch, never from arbitrary GM loads.
+// WORLD PEs using the same loop trip count remains the collective caller contract.
+bool locallyUniform(Value value, func::FuncOp function, llvm::SmallPtrSetImpl<Operation*>& visiting, unsigned& budget)
+{
+    if (budget == 0)
+        return false;
+    --budget;
+    if (auto arg = dyn_cast<BlockArgument>(value)) {
+        if (arg.getOwner() == &function.getBody().front())
+            return true;
+        auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
+        if (!loop || arg.getArgNumber() != 0)
+            return false;
+        return locallyUniform(loop.getLowerBound(), function, visiting, budget) &&
+               locallyUniform(loop.getUpperBound(), function, visiting, budget) &&
+               locallyUniform(loop.getStep(), function, visiting, budget);
+    }
+    auto* op = value.getDefiningOp();
+    if (!op || !visiting.insert(op).second)
+        return false;
+    StringRef name = op->getName().getStringRef();
+    bool arithmetic = llvm::StringSwitch<bool>(name)
+                          .Case("arith.constant", true)
+                          .Case("arith.addi", true)
+                          .Case("arith.subi", true)
+                          .Case("arith.muli", true)
+                          .Case("arith.divsi", true)
+                          .Case("arith.divui", true)
+                          .Case("arith.remsi", true)
+                          .Case("arith.remui", true)
+                          .Case("arith.minsi", true)
+                          .Case("arith.minui", true)
+                          .Case("arith.maxsi", true)
+                          .Case("arith.maxui", true)
+                          .Case("arith.cmpi", true)
+                          .Case("arith.select", true)
+                          .Case("arith.index_cast", true)
+                          .Case("arith.index_castui", true)
+                          .Case("arith.extsi", true)
+                          .Case("arith.extui", true)
+                          .Case("arith.trunci", true)
+                          .Case("arith.andi", true)
+                          .Case("arith.ori", true)
+                          .Case("arith.xori", true)
+                          .Case("arith.shli", true)
+                          .Case("arith.shrsi", true)
+                          .Case("arith.shrui", true)
+                          .Case("arith.ceildivsi", true)
+                          .Case("arith.ceildivui", true)
+                          .Case("arith.floordivsi", true)
+                          .Default(false);
+    bool allowed = arithmetic || name == "builtin.unrealized_conversion_cast" || name == "memref.dim" ||
+                   name == "memref.extract_strided_metadata" || name == "tla.arch.block_num";
+    bool result = allowed && op->getNumRegions() == 0 && llvm::all_of(op->getOperands(), [&](Value operand) {
+                      return locallyUniform(operand, function, visiting, budget);
+                  });
+    visiting.erase(op);
+    return result;
+}
 class ValidateSyncContractPass final : public PassWrapper<ValidateSyncContractPass, OperationPass<ModuleOp>> {
 public:
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ValidateSyncContractPass)
@@ -55,11 +117,12 @@ public:
                 if (isa<scf::IfOp, scf::WhileOp>(parent))
                     return fail("collective cannot be nested in a dynamic if/while");
                 if (auto loop = dyn_cast<scf::ForOp>(parent)) {
-                    APInt v;
-                    if (!matchPattern(loop.getLowerBound(), m_ConstantInt(&v)) ||
-                        !matchPattern(loop.getUpperBound(), m_ConstantInt(&v)) ||
-                        !matchPattern(loop.getStep(), m_ConstantInt(&v)))
-                        return fail("collective for bounds and step must be compile-time constants");
+                    llvm::SmallPtrSet<Operation*, 16> visiting;
+                    unsigned budget = 1024;
+                    if (!locallyUniform(loop.getLowerBound(), function, visiting, budget) ||
+                        !locallyUniform(loop.getUpperBound(), function, visiting, budget) ||
+                        !locallyUniform(loop.getStep(), function, visiting, budget))
+                        return fail("collective loop bounds and step must be uniform across local AIVs");
                 }
             }
             if (cast<SyncTransportAttr>(op->getAttr("transport")).getValue() == SyncTransport::AUTO)

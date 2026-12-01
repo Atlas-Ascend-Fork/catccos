@@ -152,3 +152,14 @@ def test_mte_pure_aiv_limit_without_changing_vector_load_or_config(runtime):
         execution.launch_kernel(**{**args, "block_num": 5})
     execution.launch_kernel(function_handle=8, device_id=3, block_num=10000)
     assert calls[-1][0] == "normal_launch"
+
+
+@pytest.mark.parametrize("mode,ratio", [("aiv_mte_sync", 1), ("mix_mte_1_1", 1), ("mix_mte_1_2", 2)])
+def test_mte_launch_metadata_retains_actual_ratio(metadata, mode, ratio):
+    _, own = metadata
+    value = own.SyncKernelRuntimeMetadata("logical", kernel_mode=mode, aiv_subblock_count=ratio)
+    restored = own.parse_runtime_metadata(value.to_dict())
+    assert restored == value
+    assert restored.is_mixed == (mode != "aiv_mte_sync")
+    with pytest.raises(ValueError):
+        own.parse_runtime_metadata({**value.to_dict(), "aiv_subblock_count": 2 if ratio == 1 else 1})

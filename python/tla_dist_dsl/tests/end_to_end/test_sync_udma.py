@@ -156,6 +156,13 @@ def network(
             # could hide failure to complete another AIV's local pipeline.
             observe_tile(snap, local, work, work_loaded, work_completed)
         if flat == 0:
+            # Reuse the local source immediately after the completion point.
+            # A prematurely returned GET/PUT can now observe corrupted payload.
+            for row in tla.range(5):
+                for column in tla.range(13):
+                    common.backend_write(common._address(src.ptr + row * 32 + column), tla.Int64(0xC5000000), 8, 0)
+                    if tla.const_expr(case.action == "interlock"):
+                        common.backend_write(common._address(src1.ptr + row * 32 + column), tla.Int64(0xC5000000), 8, 0)
             if tla.const_expr(case.action in ("barrier", "interlock")):
                 observe_tile(out, target, scratch, loaded, completed)
             if tla.const_expr(case.action == "interlock"):
@@ -221,7 +228,11 @@ def run_case(runtime, action, *, transport=SyncTransport.AUTO, engine="udma"):
                 launches += 1
                 runtime.assert_equal(destination, expected)
                 runtime.assert_equal(observed, expected)
-                runtime.assert_equal(source, cpu_source)
+                expected_reused = cpu_source.clone()
+                expected_reused[1:6, 8:21] = -2048.0
+                if action == "interlock":
+                    expected_reused[8:13, 8:21] = -2048.0
+                runtime.assert_equal(source, expected_reused)
                 expected_control = torch.full((1, 16), sentinel, dtype=torch.float32)
                 expected_control[0, 0] = 0
                 runtime.assert_equal(control, expected_control)

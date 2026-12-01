@@ -8,6 +8,7 @@
 
 """Compile the real standalone acceptance fixtures, with real SDK linking."""
 
+from pathlib import Path
 import pytest
 import catccos  # noqa: F401
 
@@ -124,3 +125,16 @@ def test_actual_fixture_kernel_links(tmp_path, name):
     artifact = tla_dist.compile(kernel, type_args=args, cache_dir=tmp_path)
     assert artifact.kernel_binary_path.is_file()
     assert artifact.artifacts.LLVM
+
+    if name.startswith("cache-"):
+        import json
+
+        manifest = json.loads((artifact.kernel_binary_path.parent / "manifest.json").read_text())
+        expected = "meta_op.mix_aiv.icache.c310.bc" if name == "cache-1" else "meta_op.mix_aiv.c310.bc"
+        assert [Path(path).name for path in manifest["helper_bitcode_files"]] == [expected]
+        mtime = artifact.kernel_binary_path.stat().st_mtime_ns
+        _execution._MEMORY_COMPILE_CACHE.clear()
+        for _ in range(2):
+            hit = tla_dist.compile(kernel, type_args=args, cache_dir=tmp_path)
+            assert hit.kernel_mode == "mix_aiv_1_0" and not hit.jit_module.print_config.mixed_core
+            assert hit.kernel_binary_path.stat().st_mtime_ns == mtime
