@@ -887,7 +887,8 @@ def arrival(
             tla_dist.barrier_all(transport)
         else:
             tla_dist.sync_all(transport)
-        backend_observe(_address(flags.ptr + flat * 16), _address(observed.ptr + flat * 16), 2)
+        # Each AIV flushes a whole cacheline; its byte snapshot must own that line.
+        backend_observe(_address(flags.ptr + flat * 16), _address(observed.ptr + flat * 64), 2)
         if tla.const_expr(mixed):
             if flat == 0:
                 backend_write(_address(done.ptr), tla.Int64(1), 2, 0)
@@ -1032,7 +1033,7 @@ def _run(runtime, item):
         try:
             flag.fill_(-17)
             flag[:, 16 : (writers + 1) * 16 : 16] = 0
-            observed = torch.full((1, writers * 16), 0x5A, dtype=torch.uint8, device=flag.device)
+            observed = torch.full((1, writers * 64), 0x5A, dtype=torch.uint8, device=flag.device)
             done = torch.zeros((1, 16), dtype=torch.int32, device=flag.device)
             lhs, rhs, result = _cube_inputs(runtime, blocks)
             args = tuple(_view(t) for t in (flag[:, 16:], observed, done, lhs, rhs, result)) + (
@@ -1051,13 +1052,19 @@ def _run(runtime, item):
                     except TlaUnsupportedAbiError:
                         refused = True
                     runtime.check_errors(None if refused else f"AUTO accepted invalid block count {invalid}")
-            wanted = bytearray([0x5A] * writers * 16)
+            wanted = bytearray([0x5A] * writers * 64)
             for writer in range(writers):
-                wanted[writer * 16 : writer * 16 + 8] = struct.pack("<Q", 1)
+                wanted[writer * 64 : writer * 64 + 8] = struct.pack("<Q", 1)
+            actual = bytes(observed.cpu().reshape(-1).tolist())
+            wrong_slots = [
+                (writer, actual[writer * 64 : (writer + 1) * 64].hex())
+                for writer in range(writers)
+                if actual[writer * 64 : (writer + 1) * 64] != wanted[writer * 64 : (writer + 1) * 64]
+            ]
             runtime.check_errors(
                 None
-                if bytes(observed.cpu().reshape(-1).tolist()) == bytes(wanted)
-                else "arrival returned before peer publication"
+                if actual == bytes(wanted)
+                else f"arrival snapshots differ: expected u64=1 and padding=0x5A; first slots={wrong_slots[:4]}"
             )
             expected = torch.full((1, (writers + 2) * 16), -17, dtype=torch.int32)
             expected[:, 16 : (writers + 1) * 16 : 16] = 1
