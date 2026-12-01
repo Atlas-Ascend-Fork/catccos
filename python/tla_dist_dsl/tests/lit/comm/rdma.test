@@ -25,6 +25,12 @@
 // CHECK: call @shmem_rdma_quiet(%[[RDMA_PEER]], %[[RDMA_QP]], {{.*}}, %[[RDMA_EVENT]])
 // CHECK-SAME: : (i32, i32, memref<?xi8, strided<[?], offset: ?>, #hivm.address_space<ub>>, i32) -> ()
 
+// Check BF16 GET/PUT entry points with the same copy fixture.
+// RUN: sed 's/ptr<f32/ptr<bf16/g' %t/copy.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=BF16
+// BF16-LABEL: func.func @rdma(
+// BF16: call @shmem_rdma_get_bfloat16_t(
+// BF16: call @shmem_rdma_put_bfloat16_t(
+
 // Operand and synchronization diagnostics.
 // RUN: sed 's/size_bytes = 512/size_bytes = 64/g' %t/copy.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=CAPACITY
 // RUN: sed 's/ub, 32/ub, 16/g' %t/copy.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=ALIGNMENT

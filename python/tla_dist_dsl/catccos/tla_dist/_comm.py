@@ -194,8 +194,8 @@ def _build_remote_copy(
             raise TlaLoweringError(f"{operation_name} requires {name} column stride of 1")
     if str(src_desc.element_type) not in ("bf16", "f32", "i32", "u32", "ui32"):
         raise TlaLoweringError(f"{operation_name} supports only bf16, f32, i32 and ui32 tensors")
-    if transport in (CopyTransport.RDMA, CopyTransport.UDMA) and str(src_desc.element_type) != "f32":
-        raise TlaLoweringError(f"{operation_name}: RDMA/UDMA support only f32 tensors")
+    if transport in (CopyTransport.RDMA, CopyTransport.UDMA) and str(src_desc.element_type) not in ("bf16", "f32"):
+        raise TlaLoweringError(f"{operation_name}: RDMA/UDMA support only bf16 and f32 tensors")
     if params.compact and route != ("ub", "gm"):
         raise TlaLoweringError(f"{operation_name}: compact requires UB -> GM")
     if params.atomic_mode == AtomicMode.ADD and str(src_desc.element_type) != "f32":
@@ -272,7 +272,7 @@ def remote_copy(
     dynamic shapes and dynamic row strides are supported. A dynamic column
     stride that cannot be proven to be 1 is rejected during device lowering.
     RDMA/UDMA split contiguous segments into NBI requests: at most
-    UINT32_MAX // sizeof(float) elements for RDMA and 256 MiB / sizeof(float)
+    UINT32_MAX // element_size elements for RDMA and 256 MiB // element_size
     for UDMA. Contiguous tiles are merged before splitting; padded tiles
     are split within each row. The caller waits for all requests with quiet.
 

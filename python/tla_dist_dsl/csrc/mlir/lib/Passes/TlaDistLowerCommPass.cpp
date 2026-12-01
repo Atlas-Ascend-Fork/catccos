@@ -276,8 +276,9 @@ public:
         if (!srcDesc.elementType.isBF16() && !srcDesc.elementType.isF32() &&
             (!integerType || integerType.getWidth() != 32))
             return operation->emitOpError("supports only bf16, f32, i32 and ui32 tensors"), failure();
-        if ((transport == "rdma" || transport == "udma") && !srcDesc.elementType.isF32())
-            return operation->emitOpError("RDMA/UDMA support only f32 tensors"), failure();
+        if ((transport == "rdma" || transport == "udma") && !srcDesc.elementType.isF32() &&
+            !srcDesc.elementType.isBF16())
+            return operation->emitOpError("RDMA/UDMA support only bf16 and f32 tensors"), failure();
         bool compact = operation->hasAttr("compact");
         if (compact && (!ubToGm || transport != "mte"))
             return operation->emitOpError("compact requires MTE UB -> GM"), failure();
@@ -325,6 +326,8 @@ public:
         if (transport != "mte") {
             calleeName =
                 "shmem_" + transport.str() + "_" + (transport == "udma" ? wqePipe.str() + "_" : "") + mode.str();
+            if (srcDesc.elementType.isBF16())
+                calleeName += "_" + dtype;
         }
 
         auto buildRuntimeMemref = [&](const ::tla::TensorDescriptor& descriptor) -> FailureOr<Value> {

@@ -135,10 +135,10 @@ torchrun --standalone --nproc-per-node=2 \
 Rank 0 prints RUN/PASS/FAIL and final counts.
 The first failed case stops the run with a nonzero status; resources are cleaned up.
 
-Large contiguous segments are split into NBI requests: RDMA uses at most
-`UINT32_MAX / sizeof(float)` elements per request (4 GiB minus 4 B), and UDMA
-uses at most 256 MiB. Contiguous tiles are merged before splitting; padded
-tiles are split within each row. The caller still issues quiet for completion.
+Large contiguous segments are split into NBI requests: RDMA fits at most
+`UINT32_MAX / sizeof(T)` whole elements in one request, where `T` is FP32 or
+BF16. UDMA uses at most 256 MiB per request. Contiguous tiles are merged before
+splitting and padded tiles are split within each row. The caller still issues quiet for completion.
 SDMA device lowering is unimplemented.
 
 Integer `event_id` validation:

@@ -28,6 +28,15 @@
 // CHECK-SAME: %[[UDMA_S_PEER]], %[[UDMA_S_QP]])
 // CHECK: call @shmem_udma_quiet(%[[UDMA_S_PEER]], %[[UDMA_S_QP]])
 
+// Check BF16 GET/PUT entry points with the same copy fixture.
+// RUN: sed 's/ptr<f32/ptr<bf16/g' %t/copy.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=BF16
+// BF16-LABEL: func.func @udma_mte3(
+// BF16: call @shmem_udma_mte3_get_bfloat16_t(
+// BF16: call @shmem_udma_mte3_put_bfloat16_t(
+// BF16-LABEL: func.func @udma_s(
+// BF16: call @shmem_udma_s_get_bfloat16_t(
+// BF16: call @shmem_udma_s_put_bfloat16_t(
+
 // Operand and synchronization diagnostics.
 // RUN: sed 's/size_bytes = 512/size_bytes = 64/g' %t/copy.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=CAPACITY
 // RUN: sed 's/ub, 32/ub, 16/g' %t/copy.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=ALIGNMENT

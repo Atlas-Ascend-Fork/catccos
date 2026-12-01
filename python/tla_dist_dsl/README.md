@@ -47,12 +47,12 @@ surface consists of:
   Call `shmem_ptr` in the scalar body of `tla.vector()` with a directly
   accessible peer mapping and arrange synchronization for subsequent accesses.
 
-RDMA and UDMA support FP32 GM→GM GET/PUT on AIV and mixed-AIV kernels with explicit
+RDMA and UDMA support BF16 and FP32 GM→GM GET/PUT on AIV and mixed-AIV kernels with explicit
 synchronization. RDMA availability and backend settings are read from the selected
 SHMEM build configuration. SDMA device compilation reports `device lowering is not implemented`.
 
 RDMA/UDMA split large contiguous segments into NBI requests. RDMA requests
-contain at most `UINT32_MAX / sizeof(float)` elements (4 GiB minus 4 B),
+contain at most `UINT32_MAX / sizeof(T)` whole elements,
 matching the XSCALE/HNS_1825 WQE byte-length field; UDMA requests contain at
 most 256 MiB. Contiguous tiles are merged before splitting; padded tiles
 are split within each row without copying padding. The helper adds no quiet;
@@ -203,6 +203,32 @@ must keep `0 <= qp_idx < qp_num`. Each `(peer, qp_idx)` is submitted and waited
 on sequentially by one AIV. UDMA QP APIs require `ACLSHMEM_RELAY_SUPPORT=OFF`;
 the build checks the available SHMEM configuration for this requirement.
 Older installed wheels must be replaced when updating the submodule.
+
+For two nodes using UDMA within each node and RoCE between nodes, configure
+the SHMEM Python binding directly. On each rank, select the local device first
+and pass the same rank-0 TCP endpoint, symmetric heap size and QP count.
+
+```python
+import shmem
+
+attr = shmem.InitAttr()
+attr.my_rank, attr.n_ranks = rank, rank_size
+attr.local_mem_size, attr.ip_port = heap_bytes, ip_port
+attr.option_attr.sockFd = -1
+engines = shmem.OpEngineType
+for engine in (engines.UDMA, engines.ROCE):
+    status = shmem.aclshmemx_set_qp_num(engine, qp_num)
+    if status != 0:
+        raise RuntimeError(f"Setting QP count for {engine} failed: {status}")
+attr.option_attr.data_op_engine_type = engines(int(engines.UDMA) | int(engines.ROCE))
+attr.runtime_config.udma_shared_jetty = shmem.ConfigState.DISABLED
+status = shmem.aclshmemx_init_attr(shmem.InitMode.DEFAULT, attr)
+if status != 0:
+    raise RuntimeError(f"SHMEM initialization failed: {status}")
+```
+
+The application owns the SHMEM allocations and calls `shmem.aclshmem_finalize()`
+after all ranks finish communication and release their symmetric buffers.
 
 The build packages normal and icache templates for AIC, AIV, and mixed AIV.
 `TlaDistCompile` reports which cores issue `tla.arch.icache_prefetch`

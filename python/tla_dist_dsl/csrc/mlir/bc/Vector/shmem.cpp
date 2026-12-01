@@ -23,10 +23,10 @@
 #error "MIX SHMEM bitcode requires __CCE_AICORE_ENABLE_MIX__ for hardware synchronization"
 #endif
 
-template <bool Get, bool Roce, pipe_t Pipe>
+template <typename T, bool Get, bool Roce, pipe_t Pipe>
 CATLASS_DEVICE void submitTile(
-    memref_t<__gm__ float, 2>* src, memref_t<__gm__ float, 2>* dst, const TensorDesc& srcDesc,
-    const TensorDesc& dstDesc, __ubuf__ float* scratch, int32_t peer, int32_t qp_idx, int32_t event)
+    memref_t<__gm__ T, 2>* src, memref_t<__gm__ T, 2>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc,
+    __ubuf__ uint8_t* scratch, int32_t peer, int32_t qp_idx, int32_t event)
 {
     uint64_t rows = srcDesc.originShape0 < dstDesc.originShape0 ? srcDesc.originShape0 : dstDesc.originShape0;
     uint64_t columns = srcDesc.originShape1 < dstDesc.originShape1 ? srcDesc.originShape1 : dstDesc.originShape1;
@@ -43,21 +43,24 @@ CATLASS_DEVICE void submitTile(
     // XSCALE/HNS_1825 WQEs encode a 32-bit byte length; UDMA limits a request
     // to 256 MiB. SHMEM's typed API takes elements, including for each chunk.
     constexpr uint64_t maxBytes = Roce ? UINT32_MAX : 256ULL * 1024 * 1024;
-    constexpr uint64_t maxElements = maxBytes / sizeof(float);
+    constexpr uint64_t maxElements = maxBytes / sizeof(T);
     for (uint64_t row = 0; row < rows; ++row) {
         auto from = source + row * srcDesc.stride0;
         auto to = target + row * dstDesc.stride0;
         for (uint64_t offset = 0; offset < columns;) {
             uint64_t remaining = columns - offset;
             uint32_t count = static_cast<uint32_t>(remaining < maxElements ? remaining : maxElements);
+            auto srcBytes = reinterpret_cast<__gm__ uint8_t*>(from + offset);
+            auto dstBytes = reinterpret_cast<__gm__ uint8_t*>(to + offset);
+            uint32_t bytes = count * sizeof(T);
             if constexpr (Roce && Get)
-                aclshmemx_roce_qp_get_nbi<float>(to + offset, from + offset, scratch, count, peer, qp_idx, event);
+                aclshmemx_roce_qp_get_nbi<uint8_t>(dstBytes, srcBytes, scratch, bytes, peer, qp_idx, event);
             else if constexpr (Roce)
-                aclshmemx_roce_qp_put_nbi<float>(to + offset, from + offset, scratch, count, peer, qp_idx, event);
+                aclshmemx_roce_qp_put_nbi<uint8_t>(dstBytes, srcBytes, scratch, bytes, peer, qp_idx, event);
             else if constexpr (Get)
-                aclshmemx_udma_qp_get_nbi<float, Pipe>(to + offset, from + offset, scratch, count, peer, qp_idx, event);
+                aclshmemx_udma_qp_get_nbi<uint8_t, Pipe>(dstBytes, srcBytes, scratch, bytes, peer, qp_idx, event);
             else
-                aclshmemx_udma_qp_put_nbi<float, Pipe>(to + offset, from + offset, scratch, count, peer, qp_idx, event);
+                aclshmemx_udma_qp_put_nbi<uint8_t, Pipe>(dstBytes, srcBytes, scratch, bytes, peer, qp_idx, event);
             offset += count;
         }
     }
@@ -182,58 +185,48 @@ REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, uint32_t)
 
 #undef REGISTER_SHMEM_REMOTE_COPY
 
+#define REGISTER_NETWORK_COPY(Name, Type, Get, Roce, Pipe)                                                          \
+    [aicore] __attribute__((always_inline)) void _mlir_ciface_##Name(                                               \
+        memref_t<__gm__ Type, 2>* src, memref_t<__gm__ Type, 2>* dst, memref_t<__ubuf__ uint8_t, 1>* ub,            \
+        DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), int32_t peer, int32_t qpIdx, int32_t event)                     \
+    {                                                                                                               \
+        submitTile<Type, Get, Roce, Pipe>(                                                                          \
+            src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), reinterpret_cast<__ubuf__ uint8_t*>(localAddr(ub)), \
+            peer, qpIdx, event);                                                                                    \
+    }
+
+#define REGISTER_SCALAR_UDMA_COPY(Name, Type, Get)                                                                \
+    [aicore] __attribute__((always_inline)) void _mlir_ciface_##Name(                                             \
+        memref_t<__gm__ Type, 2>* src, memref_t<__gm__ Type, 2>* dst, DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), \
+        int32_t peer, int32_t qpIdx)                                                                              \
+    {                                                                                                             \
+        submitTile<Type, Get, false, PIPE_S>(                                                                     \
+            src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), nullptr, peer, qpIdx, 0);                         \
+    }
+
+#define REGISTER_UDMA_COPIES(Type, Suffix)                                            \
+    REGISTER_NETWORK_COPY(shmem_udma_mte3_get##Suffix, Type, true, false, PIPE_MTE3)  \
+    REGISTER_NETWORK_COPY(shmem_udma_mte3_put##Suffix, Type, false, false, PIPE_MTE3) \
+    REGISTER_SCALAR_UDMA_COPY(shmem_udma_s_get##Suffix, Type, true)                   \
+    REGISTER_SCALAR_UDMA_COPY(shmem_udma_s_put##Suffix, Type, false)
+
+REGISTER_UDMA_COPIES(float, )
+REGISTER_UDMA_COPIES(bfloat16_t, _bfloat16_t)
+
 #if TLA_DIST_ENABLE_RDMA
-[aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_rdma_get(
-    memref_t<__gm__ float, 2>* src, memref_t<__gm__ float, 2>* dst, memref_t<__ubuf__ uint8_t, 1>* ub,
-    DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), int32_t peer, int32_t qp_idx, int32_t event)
-{
-    submitTile<true, true, PIPE_MTE3>(
-        src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), reinterpret_cast<__ubuf__ float*>(localAddr(ub)), peer,
-        qp_idx, event);
-}
+#define REGISTER_RDMA_COPIES(Type, Suffix)                                     \
+    REGISTER_NETWORK_COPY(shmem_rdma_get##Suffix, Type, true, true, PIPE_MTE3) \
+    REGISTER_NETWORK_COPY(shmem_rdma_put##Suffix, Type, false, true, PIPE_MTE3)
 
-[aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_rdma_put(
-    memref_t<__gm__ float, 2>* src, memref_t<__gm__ float, 2>* dst, memref_t<__ubuf__ uint8_t, 1>* ub,
-    DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), int32_t peer, int32_t qp_idx, int32_t event)
-{
-    submitTile<false, true, PIPE_MTE3>(
-        src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), reinterpret_cast<__ubuf__ float*>(localAddr(ub)), peer,
-        qp_idx, event);
-}
+REGISTER_RDMA_COPIES(float, )
+REGISTER_RDMA_COPIES(bfloat16_t, _bfloat16_t)
 
+#undef REGISTER_RDMA_COPIES
 #endif
 
-[aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_udma_mte3_get(
-    memref_t<__gm__ float, 2>* src, memref_t<__gm__ float, 2>* dst, memref_t<__ubuf__ uint8_t, 1>* ub,
-    DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), int32_t peer, int32_t qp_idx, int32_t event)
-{
-    submitTile<true, false, PIPE_MTE3>(
-        src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), reinterpret_cast<__ubuf__ float*>(localAddr(ub)), peer,
-        qp_idx, event);
-}
-
-[aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_udma_mte3_put(
-    memref_t<__gm__ float, 2>* src, memref_t<__gm__ float, 2>* dst, memref_t<__ubuf__ uint8_t, 1>* ub,
-    DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), int32_t peer, int32_t qp_idx, int32_t event)
-{
-    submitTile<false, false, PIPE_MTE3>(
-        src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), reinterpret_cast<__ubuf__ float*>(localAddr(ub)), peer,
-        qp_idx, event);
-}
-
-[aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_udma_s_get(
-    memref_t<__gm__ float, 2>* src, memref_t<__gm__ float, 2>* dst, DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst),
-    int32_t peer, int32_t qp_idx)
-{
-    submitTile<true, false, PIPE_S>(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), nullptr, peer, qp_idx, 0);
-}
-
-[aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_udma_s_put(
-    memref_t<__gm__ float, 2>* src, memref_t<__gm__ float, 2>* dst, DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst),
-    int32_t peer, int32_t qp_idx)
-{
-    submitTile<false, false, PIPE_S>(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), nullptr, peer, qp_idx, 0);
-}
+#undef REGISTER_UDMA_COPIES
+#undef REGISTER_SCALAR_UDMA_COPY
+#undef REGISTER_NETWORK_COPY
 
 #if TLA_DIST_ENABLE_RDMA
 [aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_rdma_quiet(

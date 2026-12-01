@@ -354,6 +354,32 @@ def test_typed_remote_copy_routes(dtype, route):
     assert '"tla_dist.remote_copy"' in text
 
 
+@pytest.mark.parametrize("mode", ["get", "put"])
+@pytest.mark.parametrize("transport,pipe", [("mte", None), ("udma", "mte3"), ("udma", "s"), ("rdma", None)])
+def test_non_atomic_bf16_gm_to_gm(mode, transport, pipe):
+    tensor = _tensor(tla.BFloat16)
+    copy = _copy_line(
+        _ir(
+            params=tla_dist.params.CopyParams(mode=mode, transport=transport, wqe_pipe=pipe),
+            dst=tensor,
+            src=tensor,
+            scratch=pipe != "s",
+            scratch_dtype=tla.BFloat16 if transport == "mte" else tla.Float32,
+            event_id=None if pipe == "s" else 2,
+        )
+    )
+    assert copy.count("!tla.ptr<bf16, gm") == 2
+    assert f'mode = "{mode}"' in copy
+    assert f'transport = "{transport}"' in copy
+    assert "atomic_add" not in copy
+    if pipe is not None:
+        assert f'wqe_pipe = "{pipe}"' in copy
+    if pipe == "s":
+        assert ", ub," not in copy and "event_id" not in copy
+    else:
+        assert ("!tla.ptr<bf16, ub" if transport == "mte" else "!tla.ptr<f32, ub") in copy
+
+
 @pytest.mark.parametrize("dtype", [tla.BFloat16, tla.Float32, tla.Int32, tla.UInt32])
 def test_compact_put(dtype):
     text = _ir(
