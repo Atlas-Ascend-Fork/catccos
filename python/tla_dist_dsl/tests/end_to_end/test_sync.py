@@ -164,10 +164,10 @@ def backend_delay(delay: tla.Int32) -> None: ...
 
 @tla.jit
 def cube_work(lhs: tla.Tensor, rhs: tla.Tensor, result: tla.Tensor):
-    l1_ready = tla.flag("sync_cube_l1", tla.arch.MTE2, tla.arch.MTE1, id=2)
-    l0_ready = tla.flag("sync_cube_l0", tla.arch.MTE1, tla.arch.CUBE, id=2)
-    product_ready = tla.flag("sync_cube_product", tla.arch.CUBE, tla.arch.FIX, id=2)
-    stored = tla.flag("sync_cube_stored", tla.arch.FIX, tla.arch.MTE2, id=2)
+    l1_ready = tla.flag("sync_cube_l1", tla.pipes.MTE2, tla.pipes.MTE1, id=2)
+    l0_ready = tla.flag("sync_cube_l0", tla.pipes.MTE1, tla.pipes.CUBE, id=2)
+    product_ready = tla.flag("sync_cube_product", tla.pipes.CUBE, tla.pipes.FIX, id=2)
+    stored = tla.flag("sync_cube_stored", tla.pipes.FIX, tla.pipes.MTE2, id=2)
     l1a = tla.allocate(256, tla.Float16, tla.AddressSpace.l1, 512)
     l1b = tla.allocate(256, tla.Float16, tla.AddressSpace.l1, 512)
     l0a = tla.allocate(256, tla.Float16, tla.AddressSpace.l0a, 512)
@@ -343,8 +343,8 @@ def publication(
             layoutTag=tla.arch.RowMajor,
         ),
     )
-    complete = tla.flag("publication_complete", tla.arch.MTE3, tla.arch.MTE2, id=2)
-    loaded = tla.flag("publication_loaded", tla.arch.MTE2, tla.arch.MTE3, id=2)
+    complete = tla.flag("publication_complete", tla.pipes.MTE3, tla.pipes.MTE2, id=2)
+    loaded = tla.flag("publication_loaded", tla.pipes.MTE2, tla.pipes.MTE3, id=2)
     layout = tla.make_layout(tla.make_shape(5, 13), tla.make_stride(32, 1), layoutTag=tla.arch.RowMajor)
     if tla.const_expr(mixed):
         cube_work(lhs, rhs, cube_result)
@@ -434,6 +434,82 @@ def dynamic_ub_guard(flag: tla.Tensor, observed: tla.Tensor, peer: tla.Int32):
         tla_dist.sync_all(SyncTransport.MTE)
 
 
+@tla.kernel
+def resource_guard(
+    flag: tla.Tensor,
+    observed: tla.Tensor,
+    peer: tla.Int32,
+    kind: tla.Constexpr[str],
+    dynamic: tla.Constexpr[bool],
+    byte_count: tla.Constexpr[int],
+):
+    if tla.const_expr(dynamic):
+        ptr = tla.arch.get_dyn_ub(tla.Int32, byte_alignment=32)
+    else:
+        ptr = tla.allocate(byte_count // 4, tla.Int32, tla.AddressSpace.ub, 32)
+    storage = tla.make_tensor(
+        ptr,
+        tla.make_layout(
+            tla.make_shape(1, byte_count // 4), tla.make_stride(byte_count // 4, 1), layoutTag=tla.arch.RowMajor
+        ),
+    )
+    slot = tla.tile_view(flag, tla.make_shape(1, 1), tla.make_coord(0, 0))
+    with tla.vector():
+        storage[0, 0] = tla.Int32(17)
+        storage[0, byte_count // 4 - 1] = tla.Int32(29)
+        if tla.const_expr(kind == "auto"):
+            tla_dist.barrier_all(SyncTransport.AUTO)
+        elif tla.const_expr(kind == "rdma"):
+            tla_dist.barrier_all(SyncTransport.RDMA)
+        elif tla.const_expr(kind == "udma"):
+            tla_dist.barrier_all(SyncTransport.UDMA)
+        elif tla.const_expr(kind == "mte"):
+            tla_dist.barrier_all(SyncTransport.MTE)
+        elif tla.const_expr(kind == "wait"):
+            tla_dist.wait_until(slot, 1)
+        else:
+            tla_dist.signal(slot, 1, peer=peer, op=SignalOp.ADD if kind == "add" else SignalOp.SET)
+        observed[0, 0] = tla.Int32(storage[0, 0])
+        observed[0, 1] = tla.Int32(storage[0, byte_count // 4 - 1])
+
+
+def _resource(runtime, kind):
+    torch = runtime.torch
+    restricted = kind in ("auto", "rdma", "set", "add")
+    byte_count = 188 * 1024 if restricted else 188 * 1024 + 32
+    flag = runtime.shmem.symmetric_tensor((1, 16), torch.int32)
+    try:
+        observed = torch.zeros((1, 4), dtype=torch.int32, device=flag.device)
+        user = (_view(flag), _view(observed), tla.Int32((runtime.rank + 1) % runtime.world_size))
+        for dynamic in (False, True):
+            flag.fill_(1 if kind == "wait" else 0)
+            observed.zero_()
+            artifact = _compile(runtime, resource_guard, (*user, kind, dynamic, byte_count))
+            if dynamic:
+                runtime.check_errors(
+                    None
+                    if (artifact.max_ub_bytes == 188 * 1024 if restricted else artifact.max_ub_bytes > 188 * 1024)
+                    else "resource cap does not match the selected operations"
+                )
+            _launch(runtime, artifact, user, 1, ub=byte_count if dynamic else None)
+            seen = observed.cpu()[0].tolist()
+            runtime.check_errors(None if seen == [17, 29, 0, 0] else f"resource boundary/guards changed: {seen}")
+            if kind in ("set", "add"):
+                runtime.check_errors(None if flag.cpu()[0, 0].item() == 1 else "resource signal did not complete")
+            if dynamic:
+                from catlass.execution import TlaExecutionError
+
+                rejected = False
+                try:
+                    artifact(*user, block_num=1, ub=artifact.max_ub_bytes + 32)
+                except TlaExecutionError as error:
+                    rejected = "limit" in str(error) or "exceed" in str(error)
+                runtime.check_errors(None if rejected else "dynamic UB over-budget launch was not rejected")
+    finally:
+        runtime.shmem.free(flag)
+    return 2
+
+
 def _view(tensor, *, column=False):
     return tla_dist.from_dlpack(tensor, layout_tag=tla.arch.ColumnMajor if column else tla.arch.RowMajor)
 
@@ -494,6 +570,7 @@ def _artifact_record(artifact):
         "logical_entrypoint": artifact.entrypoint,
         "kernel_mode": artifact.kernel_mode,
         "is_mixed": artifact.jit_module.print_config.mixed_core,
+        "runtime_metadata": json.loads((path.parent / "manifest.json").read_text())["runtime_metadata"],
     }
 
 
@@ -556,6 +633,21 @@ def _launch(runtime, artifact, args, blocks, *, local_only=False, ub=None):
                 "launch_returned_and_synchronized": True,
             }
         )
+        if getattr(artifact.execution_args, "sync_state_abi", 0):
+            from catccos.tla_dist._sync_state import lookup
+
+            arena = lookup()
+            record["sync_state"] = {
+                "address": arena.address,
+                "raw_address": int(arena.owner.addr),
+                "usable_bytes": arena.usable_bytes,
+                "rounds": arena.rounds,
+                "world_size": arena.world_size,
+                "context": arena.context,
+                "instance": arena.instance,
+                "generation": arena.generation,
+                "state_abi": arena.state_abi,
+            }
         _evidence(runtime, "launched", record)
 
 
@@ -700,7 +792,7 @@ def _wait(runtime, case):
 
 def _publication(runtime, *, transport):
     torch = runtime.torch
-    rounds = 8
+    rounds = 100
     payload = runtime.shmem.symmetric_tensor((14, 32), torch.float32)
     flag = runtime.shmem.symmetric_tensor((1, 64), torch.int32)
     ack = runtime.shmem.symmetric_tensor((1, 64), torch.int32)
@@ -886,6 +978,8 @@ def manifest():
     yield "signal/set-multiwriter", ("signal", False, 4, True)
     yield "publication/mte-two-slot", ("publication",)
     yield "resource/add-ub-guards", ("ub-guard",)
+    for kind in ("set", "auto", "mte", "wait"):
+        yield f"resource/{kind}-ub-guards", ("resource", kind)
     for transport in (SyncTransport.AUTO, SyncTransport.MTE):
         yield f"completion/mte/{transport.value}", ("completion", transport)
 
@@ -916,6 +1010,8 @@ def _run(runtime, item):
         _launch(runtime, memory, args[:-1], 1)
         runtime.check_errors(None if seen.cpu()[0, 0].item() == 1 else "AUTO memory cache probe marker")
         return 2
+    if item[0] == "resource":
+        return _resource(runtime, item[1])
     if item[0] == "wait":
         return _wait(runtime, item[1])
     if item[0] == "publication":
@@ -1062,6 +1158,14 @@ def _run(runtime, item):
     raise ValueError(f"unknown case {item}")
 
 
+def _record(line):
+    try:
+        from .sync_evidence import write_record
+    except ImportError:
+        from sync_evidence import write_record
+    write_record(line)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true")
@@ -1081,14 +1185,15 @@ def main():
     with initialized_runtime() as runtime:
         for name, item in cases:
             if runtime.rank == 0:
-                print(f"RUN {name}", flush=True)
+                _record(f"RUN {name}")
             launches = _run(runtime, item)
-            print(f"DEVICE_PASS {name} rank={runtime.rank} launches={launches}", flush=True)
+            _evidence(runtime, "cases", {"id": name, "rank": runtime.rank, "launches": launches, "device_pass": True})
+            _record(f"DEVICE_PASS {name} rank={runtime.rank} launches={launches}")
             runtime.dist.barrier()
             if runtime.rank == 0:
-                print(f"PASS {name}", flush=True)
+                _record(f"PASS {name}")
         if runtime.rank == 0:
-            print(f"{len(cases)} passed", flush=True)
+            _record(f"{len(cases)} passed")
     return 0
 
 

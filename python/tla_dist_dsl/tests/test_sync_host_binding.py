@@ -18,7 +18,7 @@ from catlass.tla.runtime import RuntimeTensorError  # noqa: E402 - requires the 
 from end_to_end import test_sync as acceptance  # noqa: E402 - requires the pinned native runtime
 
 
-@pytest.mark.parametrize("rows", [14, 58])
+@pytest.mark.parametrize("rows", [14, 58, 702])
 def test_padded_binding_uses_the_original_torch_storage(rows):
     root = torch.arange(rows * 32, dtype=torch.float32).reshape(rows, 32)
     bound = acceptance._padded_view(root)
@@ -69,3 +69,17 @@ def test_other_remaining_host_bindings_are_actual_compact_dlpack(shape, dtype, o
     assert exported["data_ptr"] == root.data_ptr() + offset * root.element_size()
     assert exported["data_ptr"] == view.data_ptr()
     assert bound._dlpack_source is view
+
+
+@pytest.mark.parametrize("world,writers", [(1, 2), (2, 4), (3, 2)])
+def test_udma_protocol_snapshot_binding_retains_offset_and_storage(world, writers):
+    length = 3 * world * writers * 64
+    root = torch.zeros((1, length + 128), dtype=torch.uint8)
+    window = root[:, 64:-64]
+    bound = acceptance._view(window).mark_layout_dynamic()
+    assert window.is_contiguous() and window.storage_offset() == 64
+    assert bound._dlpack_source is window
+    exported = type(bound)._parse_capsule(window.__dlpack__())
+    assert exported["data_ptr"] == root.data_ptr() + 64
+    assert tuple(exported["shape"]) == (1, length)
+    assert window.untyped_storage().data_ptr() == root.untyped_storage().data_ptr()

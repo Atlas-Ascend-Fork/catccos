@@ -168,36 +168,58 @@ Frontend tests check that MTE ignores both nonzero constant and runtime QP value
 
 ## Synchronization suites
 
-`test_sync.py` covers AUTO/MTE arrival and completion, AUTO normal/prefetch/query
-cache probes, typed 9×6 waits with immediate raw snapshots, nonzero descriptor
-offsets, SET/ADD writers, two-slot publication and ADD UB boundaries.
-`test_sync_udma.py` adds true UDMA QP0 GET/PUT completion through AUTO/MTE
-barriers, explicit QP1 interlock, each-AIV MTE observation and UDMA payload /
-MTE signal publication. Neither suite exposes UDMA collectives or default quiet.
-Use each script's `--list` and glob `--case` to select its current manifest.
-The existing UDMA suite also includes BF16 GET/PUT raw-bit cases with padded
-5×13 tiles, storage offsets, kernel-side observations and full allocation guards.
+`test_sync.py` covers AUTO/MTE arrival and selected-domain completion, AUTO
+normal/prefetch/query cache probes, typed 9×6 waits with immediate raw snapshots,
+nonzero descriptor offsets, SET/ADD writers and 100-round two-slot publication.
+Its resource cases check SET/ADD/AUTO limits and MTE/wait budget preservation.
+`test_sync_udma.py` checks actual UDMA control traffic: public uint64 atomic SET
+and GE wait in the independent-arena dissemination protocol. QP0 GET/PUT uses
+AUTO or explicit UDMA barriers, with source reuse, QP1 interlock, each-AIV MTE
+observation and guards. Publication remains a separate completed-UDMA-payload /
+MTE-signal protocol; it does not claim UDMA signal support.
+
+Use `--list` and glob `--case` for the actual manifest. Protocol cases support
+`--world-size 1`, `2` or `3`; torchrun must use that rank count. Normal/icache,
+single AIV carrier and real C1V1/C1V2 MIX share one kernel body and verify real
+MMAD results. Every actual AIV publishes delayed per-rank data, snapshots each
+peer immediately after UDMA arrival, and joins another collective before data
+reuse. A persistent epoch, round slots and padding are checked only after the
+harness explicitly completes the device work. Tests seed high uint64 epochs
+and reach MAX legally; the MAX case is last because another advance must fail.
 
 ```bash
 torchrun --standalone --nproc-per-node=2 tests/end_to_end/test_sync.py
-torchrun --standalone --nproc-per-node=2 tests/end_to_end/test_sync_udma.py
+torchrun --standalone --nproc-per-node=2 tests/end_to_end/test_sync_udma.py --world-size 2
+torchrun --standalone --nproc-per-node=3 tests/end_to_end/test_sync_udma.py --world-size 3
 ```
 
 Set `VQR_SYNC_EVIDENCE_DIR` to a unique job directory to retain each rank's
 actual compiler cache, ELF, lowered MLIR, manifest and compiled/launched JSONL.
-Run `test_sync.py --case 'cache/*'` in a fresh process with the **same** evidence
-directory after the first process to verify disk-cache load. Set
-`VQR_SYNC_CACHE_EXPECT=fresh` on the initial process and `disk` on the second
-process to enforce the observed cache path. `cache-trace.jsonl` records actual
-memory lookups, manifest reads and HIVMC commands; `native-load.jsonl` and
-`native-function.jsonl` record the original ACL calls and their returned handles.
-Every temporary tracing wrapper is restored in `finally`. The suite also
-launches the in-process memory hit. Keep real compiler execve evidence when
-checking fresh versus disk compilation. Compilation/CPU tests are not device PASS.
+RUN/DEVICE_PASS/PASS records are each written as one short write, and
+`cases.jsonl` independently records each rank's successful case/launch count.
+`cache-trace.jsonl` records actual memory lookups, manifest reads and HIVMC
+commands; native load/function JSONL records the original ACL calls. Tracing
+wrappers are restored in `finally`. Keep original compiler execve evidence.
 
-`sync_negative.py --case wait-never` and `--case missing-rank` are isolated
-expected-nonreturn tests requiring an external process timeout. Initialization
-and compilation finish before each rank prints `EXPECTED_HANG`. An outer
-124 alone proves nothing; a valid observation needs the expected armed ranks,
-a bounded observation interval and no `NEGATIVE_COMPLETED` marker. These jobs
-are excluded from the successful manifest and must be serialized separately.
+Run the cache subset again in a new process with the same evidence directory
+for cross-process disk-cache restoration. `VQR_SYNC_CACHE_EXPECT=fresh` or
+`disk` checks the first actual path. UDMA protocol cache cases also exercise
+in-process memory/disk hits, another binary and the original binary again.
+A controlled internal-ABI experiment keeps arena A alive while registering a
+fresh generation B, launches the same artifact and checks that A is unchanged.
+This is test instrumentation, not a public arena replacement API. It verifies
+that cached binders resolve the current address and preserve the interleaved
+user i32/i64/i32 witness after the actual C++ tail insertion.
+`--iterations` is only a development probe override; frozen acceptance uses
+the default100 iterations. Compilation/CPU checks do not establish device PASS.
+The existing UDMA copy suite separately retains BF16 GET/PUT raw-bit cases.
+
+`sync_negative.py --case wait-never`, `missing-rank` and `udma-missing-rank`
+are isolated expected-nonreturn cases with an external timeout. Initialization
+and compilation finish before EXPECTED_HANG;124 alone proves nothing. Require
+the armed ranks, bounded observation and no NEGATIVE_COMPLETED marker.
+`--case epoch-overflow` uses UDMA initialization and a controlled MAX seed,
+prints EXPECTED_REJECTION, then attempts one advance. Device rejection is
+preserved as a nonzero/error result with NEGATIVE_REJECTED where observable;
+inspect the real trap/error and arena evidence rather than accepting any124.
+All negative jobs are excluded from the positive manifest and run separately.

@@ -31,6 +31,44 @@ def lower(tmp_path, text):
     return subprocess.run([str(compiler), str(source), "-o", "-"], capture_output=True, text=True, check=False)
 
 
+def mutate_constant_operand(text, operation_name, index, value):
+    """Change the actual operand producer, independent of custom/generic syntax."""
+    import math
+    from catlass._mlir import ir
+    from catlass.execution_lowering import _load_execution_dialects
+
+    with ir.Context() as context:
+        context.allow_unregistered_dialects = True
+        _load_execution_dialects(context)
+        module = ir.Module.parse(text)
+        found = []
+
+        def visit(operation):
+            operation = getattr(operation, "operation", operation)
+            if operation.name == operation_name:
+                found.append(operation)
+            for region in operation.regions:
+                for block in region.blocks:
+                    for child in block.operations:
+                        visit(child)
+
+        visit(module.operation)
+        assert len(found) == 1
+        producer = found[0].operands[index].owner
+        producer = getattr(producer, "operation", producer)
+        assert producer.name == "arith.constant"
+        dtype = producer.results[0].type
+        if isinstance(value, float):
+            assert ir.FloatAttr(producer.attributes["value"]).value == 1.0
+            producer.attributes["value"] = ir.FloatAttr.get(dtype, value)
+            assert math.isnan(ir.FloatAttr(producer.attributes["value"]).value)
+        else:
+            assert ir.IntegerAttr(producer.attributes["value"]).value == 0
+            producer.attributes["value"] = ir.IntegerAttr.get(dtype, value)
+            assert ir.IntegerAttr(producer.attributes["value"]).value == value
+        return module.operation.get_asm(print_generic_op_form=True)
+
+
 @tla.kernel
 def wait_kernel(counter: tla.Tensor, value):
     with tla.vector():
@@ -201,13 +239,7 @@ def test_other_event_zero_direction_remains_legal(tmp_path):
 
 def test_handwritten_signal_negative_peer_rejected(tmp_path):
     text = signal_kernel.dump_mlir(type_args=(slot(), SignalOp.SET))
-    # Replace the peer producer itself, not a coincidentally matching threshold.
-    import re
-
-    match = re.search(r'(%[A-Za-z0-9_]+) = "arith.constant"\(\) <\{value = 0 : i32\}>', text)
-    assert match is not None, text
-    text = text[: match.start()] + text[match.start() :].replace("value = 0 : i32", "value = -1 : i32", 1)
-    assert "value = -1 : i32" in text
+    text = mutate_constant_operand(text, "tla_dist.signal", 2, -1)
     result = lower(tmp_path, text)
     assert result.returncode != 0 and "nonnegative" in result.stderr
 
@@ -232,15 +264,41 @@ def test_collective_loop_bounds_require_local_uniformity(tmp_path, divergent):
 
 
 def test_handwritten_nan_is_rejected(tmp_path):
-    import re
-
     @tla.kernel
     def kernel(counter: tla.Tensor):
         with tla.vector():
             tla_dist.wait_until(counter, 1.0)
 
     text = kernel.dump_mlir(type_args=(slot(tla.Float32),))
-    text, changed = re.subn(r"value = [^}\n]+ : f32", "value = 0x7FC00000 : f32", text, count=1)
-    assert changed == 1, text
+    text = mutate_constant_operand(text, "tla_dist.wait_until", 1, float("nan"))
     result = lower(tmp_path, text)
     assert result.returncode != 0 and "NaN" in result.stderr
+
+
+@pytest.mark.parametrize("kind", ["auto", "rdma", "set", "add", "mte", "udma", "wait"])
+def test_shared_resource_static_budget_matrix(tmp_path, kind):
+    from end_to_end import test_sync as common
+
+    text = common.resource_guard.dump_mlir(
+        type_args=(slot(), slot(shape=(1, 4)), tla.Int32(0), kind, False, 188 * 1024 + 32)
+    )
+    result = lower(tmp_path, text)
+    if kind in ("auto", "rdma", "set", "add"):
+        assert result.returncode != 0 and "188 KiB" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert "tla_dist.sync_resource_abi" not in result.stdout
+
+
+@pytest.mark.parametrize("transport", [SyncTransport.AUTO, SyncTransport.RDMA])
+def test_collective_reserved_event_zero_rejected(tmp_path, transport):
+    @tla.kernel
+    def kernel():
+        event = tla.flag("user", tla.pipes.SCALAR, tla.pipes.MTE3, id=0)
+        with tla.vector():
+            tla.set_flag(event)
+            tla.wait_flag(event)
+            tla_dist.sync_all(transport)
+
+    result = lower(tmp_path, kernel.dump_mlir(type_args=()))
+    assert result.returncode != 0 and "event 0" in result.stderr

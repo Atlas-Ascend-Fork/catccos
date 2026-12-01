@@ -15,9 +15,11 @@ Set VQR_SYNC_EVIDENCE_DIR to retain the exact device cache and launch records.
 """
 
 import argparse
+import ctypes
 import fnmatch
 import os
-from dataclasses import dataclass
+import struct
+from dataclasses import dataclass, replace
 
 from catccos import tla_dist  # isort: skip
 from catlass import tla
@@ -35,7 +37,7 @@ class NetworkCase:
     action: str
     mixed: bool = False
     mode: str = "put"
-    transport: SyncTransport = SyncTransport.AUTO
+    transport: SyncTransport = SyncTransport.UDMA
     engine: str = "udma"
 
 
@@ -95,10 +97,10 @@ def network(
         tla.allocate(16, tla.Float32, tla.AddressSpace.ub, 32),
         tla.make_layout(tla.make_shape(1, 16), tla.make_stride(16, 1), layoutTag=tla.arch.RowMajor),
     )
-    loaded = tla.flag("network_read", tla.arch.MTE2, tla.arch.MTE3, id=2)
-    completed = tla.flag("network_store", tla.arch.MTE3, tla.arch.MTE2, id=2)
-    work_loaded = tla.flag("network_work_read", tla.arch.MTE2, tla.arch.MTE3, id=3)
-    work_completed = tla.flag("network_work_store", tla.arch.MTE3, tla.arch.MTE2, id=3)
+    loaded = tla.flag("network_read", tla.pipes.MTE2, tla.pipes.MTE3, id=2)
+    completed = tla.flag("network_store", tla.pipes.MTE3, tla.pipes.MTE2, id=2)
+    work_loaded = tla.flag("network_work_read", tla.pipes.MTE2, tla.pipes.MTE3, id=3)
+    work_completed = tla.flag("network_work_store", tla.pipes.MTE3, tla.pipes.MTE2, id=3)
     layout = tla.make_layout(tla.make_shape(5, 13), tla.make_stride(32, 1), layoutTag=tla.arch.RowMajor)
     target = tla.make_tensor(dst.ptr + 32, layout)
     src = tla.make_tensor(source.ptr + 32, layout)
@@ -187,7 +189,7 @@ def run_case(runtime, action, *, transport=SyncTransport.AUTO, engine="udma"):
     sentinel = -1024.0
     launches = 0
     try:
-        for mixed in (False, True) if transport is SyncTransport.MTE else (False,):
+        for mixed in (False,) if transport is SyncTransport.AUTO else (False, True):
             for mode in ("get", "put"):
                 case = NetworkCase(action, mixed, mode, transport, engine)
                 cpu_source = torch.full((14, 32), sentinel, dtype=torch.float32)
@@ -252,40 +254,349 @@ def run_case(runtime, action, *, transport=SyncTransport.AUTO, engine="udma"):
     return launches
 
 
-def manifest():
-    for transport in (SyncTransport.AUTO, SyncTransport.MTE):
-        for action in ("barrier", "interlock"):
-            yield f"udma/{transport.value}/{action}", (transport, action)
-    yield "udma/publication-two-slot", (SyncTransport.MTE, "publication")
+@dataclass(frozen=True)
+class ProtocolCase:
+    mixed: bool = False
+    icache: bool = False
+    mixed_transports: bool = False
+    revision: int = 0
+    ratio: int = 2
+
+
+@tla.kernel
+def protocol(
+    flags: tla.Tensor,
+    observed: tla.Tensor,
+    done: tla.Tensor,
+    lhs: tla.Tensor,
+    rhs: tla.Tensor,
+    cube_result: tla.Tensor,
+    rank: tla.Int32,
+    world: tla.Int32,
+    writers: tla.Int32,
+    iterations: tla.Int32,
+    first: tla.Int32,
+    wide: tla.Int64,
+    last: tla.Int32,
+    case: tla.Constexpr[ProtocolCase],
+):
+    if tla.const_expr(case.mixed):
+        common.cube_work(lhs, rhs, cube_result)
+        with tla.cube():
+            if tla.arch.block_idx() == 0:
+                common.backend_await_started(common._address(done.ptr))
+    with tla.vector():
+        if tla.const_expr(case.icache):
+            tla.arch.icache_prefetch(2)
+        if tla.const_expr(case.mixed):
+            flat = tla.arch.block_idx() * case.ratio + tla.arch.sub_block_idx()
+        else:
+            flat = tla.arch.block_idx()
+        # A real IR change makes the second binary independent of the first.
+        common.backend_delay(case.revision)
+        for iteration in tla.range(iterations):
+            if rank == world - 1 and flat == writers - 1:
+                common.backend_delay(100000)
+            value = (rank + 1) * 1000000 + (iteration + 1) * 100 + flat
+            common.backend_write(common._address(flags.ptr + flat * 16), tla.Int64(value), 2, 0)
+            tla_dist.sync_all(SyncTransport.UDMA)
+            for peer in tla.range(world):
+                remote = tla_dist.shmem_ptr(flags.ptr + flat * 16, peer)
+                offset = ((iteration * world + peer) * writers + flat) * 64
+                common.backend_observe(common._address(remote), common._address(observed.ptr + offset), 2)
+            # Do not let a fast next iteration overwrite the snapshot oracle.
+            tla_dist.barrier_all(SyncTransport.UDMA)
+            if tla.const_expr(case.mixed_transports):
+                tla_dist.sync_all(SyncTransport.MTE)
+                tla_dist.sync_all(SyncTransport.AUTO)
+        # The actual C++ pass appends its hidden i64 after these interleaved
+        # user scalars. Snapshot them independently of the state pointer.
+        common.backend_write(common._address(observed.ptr + flat * 64 + 8), tla.Int64(first), 7, 0)
+        common.backend_write(common._address(observed.ptr + flat * 64 + 16), wide, 7, 0)
+        common.backend_write(common._address(observed.ptr + flat * 64 + 24), tla.Int64(last), 7, 0)
+        if flat == 0:
+            common.backend_write(common._address(done.ptr), tla.Int64(1), 2, 0)
+
+
+# Reuse one implementation body; the pinned decorator controls the true ABI
+# ratio without a dummy Cube function or duplicated algorithm.
+protocol_1_1 = tla.kernel(core_ratio=tla.arch.C1V1)(protocol.fn)
+
+
+def _arena_copy(runtime, *, write=None):
+    """Controlled test oracle, called only after explicit device completion."""
+    arena = runtime.shmem._sync_arena
+    size = int(arena.owner.length)
+    library = ctypes.CDLL("libascendcl.so")
+    copy = library.aclrtMemcpy
+    copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    copy.restype = ctypes.c_int
+    data = (ctypes.c_uint8 * size)()
+    status = copy(ctypes.addressof(data), size, int(arena.owner.addr), size, 2)
+    if status:
+        raise RuntimeError(f"arena D2H failed: {status}")
+    content = bytearray(data)
+    padding = arena.address - int(arena.owner.addr)
+    if write is not None:
+        for line in range(arena.rounds + 1):
+            struct.pack_into("<Q", content, padding + line * 64, write)
+        source = (ctypes.c_uint8 * size).from_buffer_copy(content)
+        status = copy(int(arena.owner.addr), size, ctypes.addressof(source), size, 1)
+        if status:
+            raise RuntimeError(f"arena H2D seed failed: {status}")
+    return arena, content, padding
+
+
+def run_protocol(runtime, case, *, iterations=100, seed=None, cache_paths=True):
+    torch = runtime.torch
+    blocks = 2
+    writers = blocks * (case.ratio if case.mixed else 1)
+    flag = runtime.shmem.symmetric_tensor((1, (writers + 2) * 16), torch.int32)
+    # Adjacent symmetric storage detects any arena-slot/padding overrun.
+    guard = runtime.shmem.symmetric_tensor((1, 64), torch.uint8)
+    launches = 0
+    alternate = None
+
+    def restore_arena():
+        nonlocal alternate
+        if alternate is None:
+            return
+        original, replacement, old_bytes = alternate
+        from catccos.tla_dist import _sync_state
+        import shmem
+
+        with _sync_state._LOCK:
+            _sync_state._ARENAS[original.key] = original
+            runtime.shmem._sync_arena = original
+        _, current, _ = _arena_copy(runtime)
+        runtime.check_errors(None if current == old_bytes else "cached artifact touched the inactive old arena")
+        shmem.core.free(replacement.owner)
+        alternate = None
+
+    try:
+        guard.fill_(0x6D)
+        root = torch.full(
+            (1, iterations * runtime.world_size * writers * 64 + 128), 0x5A, dtype=torch.uint8, device=flag.device
+        )
+        observation = common._view(root[:, 64:-64]).mark_layout_dynamic()
+        done = torch.zeros((1, 16), dtype=torch.int32, device=flag.device)
+        lhs, rhs, cube_result = common._cube_inputs(runtime, blocks)
+        args = tuple(common._view(value) for value in (flag[:, 16:], done, lhs, rhs, cube_result))
+        user = (
+            args[0],
+            observation,
+            *args[1:],
+            tla.Int32(runtime.rank),
+            tla.Int32(runtime.world_size),
+            tla.Int32(writers),
+            tla.Int32(iterations),
+            tla.Int32(17),
+            tla.Int64(0x123456789ABC),
+            tla.Int32(29),
+        )
+        torch.npu.synchronize()
+        runtime.dist.barrier()
+        if seed is not None:
+            _arena_copy(runtime, write=seed)
+            runtime.dist.barrier()
+        arena, initial, padding = _arena_copy(runtime)
+        common._evidence(
+            runtime,
+            "arena-initial",
+            {
+                "generation": arena.generation,
+                "address": arena.address,
+                "raw_address": int(arena.owner.addr),
+                "padding": padding,
+                "bytes": arena.usable_bytes,
+                "rounds": arena.rounds,
+                "seed": seed,
+            },
+        )
+        first = None
+        phases = ("first", "memory", "disk", "other-binary", "first-again", "new-arena") if cache_paths else ("first",)
+        for phase in phases:
+            if phase == "disk":
+                from catccos.tla_dist.compiler import _execution
+
+                _execution._MEMORY_COMPILE_CACHE.clear()
+            if phase in ("first-again", "new-arena"):
+                artifact = first
+            else:
+                selected = replace(case, revision=case.revision + 1000) if phase == "other-binary" else case
+                kernel = protocol_1_1 if selected.mixed and selected.ratio == 1 else protocol
+                artifact = common._compile(runtime, kernel, (*user, selected), mixed=selected.mixed)
+                if phase == "first":
+                    expected_phase = os.environ.get("VQR_SYNC_CACHE_EXPECT")
+                    runtime.check_errors(
+                        None
+                        if runtime._last_compile_phase in ("fresh", "disk")
+                        and (expected_phase is None or runtime._last_compile_phase == expected_phase)
+                        else "UDMA first cache path did not match its declared phase"
+                    )
+                if phase == "memory":
+                    runtime.check_errors(
+                        None if runtime._last_compile_phase == "memory" else "UDMA binder memory path was not a hit"
+                    )
+                if phase == "disk":
+                    runtime.check_errors(
+                        None if runtime._last_compile_phase == "disk" else "UDMA binder disk path recompiled"
+                    )
+            if first is None:
+                first = artifact
+            if phase == "new-arena":
+                # Controlled internal-ABI experiment: keep A allocated while B
+                # becomes this runtime's descriptor, proving the same compiled
+                # artifact looks up B on every launch. No vendor state changes.
+                import shmem
+                from catccos.tla_dist import _sync_state
+
+                original = runtime.shmem._sync_arena
+                owner = shmem.core.calloc(1, original.usable_bytes + 63, shmem.core.MemType.DEVICE_SIDE)
+                replacement = replace(
+                    original,
+                    owner=owner,
+                    address=(int(owner.addr) + 63) & ~63,
+                    generation=next(_sync_state._GENERATIONS),
+                )
+                assert replacement.address != original.address
+                alternate = original, replacement, initial
+                with _sync_state._LOCK:
+                    _sync_state._ARENAS[original.key] = replacement
+                    runtime.shmem._sync_arena = replacement
+                arena, initial, padding = _arena_copy(runtime)
+            flag.fill_(-17)
+            root.fill_(0x5A)
+            done.zero_()
+            cube_result.fill_(-1)
+            before = struct.unpack_from("<Q", initial, padding)[0]
+            common._launch(runtime, artifact, user, blocks)
+            launches += 1
+            arena, after, padding = _arena_copy(runtime)
+            expected_epoch = before + 2 * iterations
+            if expected_epoch > 2**64 - 1:
+                raise AssertionError("positive epoch test would wrap")
+            expected_arena = bytearray(initial)
+            for line in range(arena.rounds + 1):
+                struct.pack_into("<Q", expected_arena, padding + line * 64, expected_epoch)
+            runtime.check_errors(None if after == expected_arena else "UDMA epoch/round slot/padding mismatch")
+            expected = bytearray([0x5A] * root.numel())
+            for iteration in range(iterations):
+                for peer in range(runtime.world_size):
+                    for flat in range(writers):
+                        offset = 64 + ((iteration * runtime.world_size + peer) * writers + flat) * 64
+                        value = (peer + 1) * 1000000 + (iteration + 1) * 100 + flat
+                        struct.pack_into("<Q", expected, offset, value)
+            for flat in range(writers):
+                for offset, value in ((8, 17), (16, 0x123456789ABC), (24, 29)):
+                    struct.pack_into("<Q", expected, 64 + flat * 64 + offset, value)
+            runtime.check_errors(
+                None
+                if bytes(root.cpu().reshape(-1).tolist()) == expected
+                else "UDMA returned before WORLD/AIV publication or corrupted observation guards"
+            )
+            expected_flags = torch.full((1, (writers + 2) * 16), -17, dtype=torch.int32)
+            for flat in range(writers):
+                expected_flags[0, (flat + 1) * 16] = (runtime.rank + 1) * 1000000 + iterations * 100 + flat
+            runtime.assert_equal(flag, expected_flags)
+            runtime.assert_equal(guard, torch.full((1, 64), 0x6D, dtype=torch.uint8))
+            runtime.check_errors(
+                None if done.cpu()[0, 0].item() == 1 else "UDMA AIV path did not release the independent AIC witness"
+            )
+            if case.mixed:
+                common._check_cube(runtime, cube_result)
+            common._evidence(
+                runtime,
+                "arena-observed",
+                {
+                    "phase": phase,
+                    "generation": arena.generation,
+                    "address": arena.address,
+                    "epoch": expected_epoch,
+                    "iterations": iterations,
+                    "collective_calls": 2 * iterations,
+                    "mixed_transports": case.mixed_transports,
+                },
+            )
+            initial = after
+            if phase == "new-arena":
+                restore_arena()
+    finally:
+        restore_arena()
+        for tensor in (guard, flag):
+            runtime.shmem.free(tensor)
+    return launches
+
+
+def manifest(world_size=2):
+    if world_size == 2:
+        for transport in (SyncTransport.AUTO, SyncTransport.UDMA):
+            for action in ("barrier", "interlock"):
+                yield f"udma/{transport.value}/{action}", ("network", transport, action)
+        yield "udma/publication-two-slot", ("network", SyncTransport.UDMA, "publication")
+    yield f"udma/resource/world{world_size}/ub-guards", ("resource",)
+    for mixed, ratio in ((False, 1), (True, 1), (True, 2)):
+        for icache in (False, True):
+            revision = 10 + int(mixed) * 4 + ratio * 2 + int(icache)
+            carrier = f"mix-c1v{ratio}" if mixed else "aiv"
+            yield (
+                f"udma/protocol/world{world_size}/{carrier}/cache-{'icache' if icache else 'normal'}",
+                ("protocol", ProtocolCase(mixed=mixed, icache=icache, revision=revision, ratio=ratio), 100, None, True),
+            )
+    yield (
+        f"udma/protocol/world{world_size}/mixed-transports",
+        ("protocol", ProtocolCase(mixed_transports=True, revision=30), 4, None, False),
+    )
+    yield f"udma/protocol/world{world_size}/unsigned-high", ("protocol", ProtocolCase(revision=31), 1, 2**63 - 1, False)
+    # Last: reaching MAX is legal; no later UDMA collective may advance it.
+    yield f"udma/protocol/world{world_size}/epoch-max", ("protocol", ProtocolCase(revision=32), 1, 2**64 - 3, False)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--case", default="*")
+    parser.add_argument("--iterations", type=int, help="development probe override; frozen acceptance uses defaults")
+    parser.add_argument("--world-size", type=int, choices=(1, 2, 3), default=int(os.environ.get("WORLD_SIZE", "2")))
     args = parser.parse_args()
-    cases = [(name, item) for name, item in manifest() if fnmatch.fnmatch(name, args.case)]
+    if args.iterations is not None and args.iterations <= 0:
+        parser.error("--iterations must be positive")
+    cases = [(name, item) for name, item in manifest(args.world_size) if fnmatch.fnmatch(name, args.case)]
     if not cases:
         parser.error("no matching cases")
     if args.list:
         for name, _ in cases:
             print(name)
         return 0
-    if os.environ.get("WORLD_SIZE") != "2":
-        parser.error("use two torchrun ranks")
+    if int(os.environ.get("WORLD_SIZE", "0")) != args.world_size:
+        parser.error("torchrun WORLD_SIZE must match --world-size")
     from test_remote_copy_udma import initialized_runtime
 
     with initialized_runtime() as runtime:
-        for name, (transport, action) in cases:
+        for name, item in cases:
             if runtime.rank == 0:
-                print(f"RUN {name}", flush=True)
-            launches = run_case(runtime, action, transport=transport)
-            print(f"DEVICE_PASS {name} rank={runtime.rank} launches={launches}", flush=True)
+                common._record(f"RUN {name}")
+            if item[0] == "resource":
+                launches = common._resource(runtime, "udma")
+            elif item[0] == "network":
+                launches = run_case(runtime, item[2], transport=item[1])
+            else:
+                launches = run_protocol(
+                    runtime,
+                    item[1],
+                    iterations=args.iterations if args.iterations is not None and item[3] is None else item[2],
+                    seed=item[3],
+                    cache_paths=item[4],
+                )
+            common._evidence(
+                runtime, "cases", {"id": name, "rank": runtime.rank, "launches": launches, "device_pass": True}
+            )
+            common._record(f"DEVICE_PASS {name} rank={runtime.rank} launches={launches}")
             runtime.dist.barrier()
             if runtime.rank == 0:
-                print(f"PASS {name}", flush=True)
+                common._record(f"PASS {name}")
         if runtime.rank == 0:
-            print(f"{len(cases)} passed", flush=True)
+            common._record(f"{len(cases)} passed")
     return 0
 
 

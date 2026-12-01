@@ -55,3 +55,13 @@ def test_native_trace_and_exception_restore():
         raise RuntimeError("launch failure")
     assert vars(acl.rt) == original
     assert events[0][1]["options"] == [] and events[1][1]["logical_name"] == "logical"
+
+
+def test_short_record_is_one_write_and_flush(monkeypatch):
+    events = []
+    stream = SimpleNamespace(
+        write=lambda value: events.append(("write", value)), flush=lambda: events.append(("flush",))
+    )
+    monkeypatch.setattr(evidence.sys, "stdout", stream)
+    evidence.write_record("DEVICE_PASS probe rank=1 launches=6")
+    assert events == [("write", "DEVICE_PASS probe rank=1 launches=6\n"), ("flush",)]

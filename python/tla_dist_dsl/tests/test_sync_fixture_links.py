@@ -26,10 +26,10 @@ def tensor(dtype=tla.Float32, shape=(1, 256)):
     return tla.make_fake_tensor(
         dtype,
         shape,
-        (shape[-1], 1),
+        (shape[-1], 1) if len(shape) == 2 else (1,),
         addrspace=tla.AddressSpace.gm,
         origin_shape=shape,
-        coord=(0, 0),
+        coord=(0,) * len(shape),
         layout_tag=tla.arch.RowMajor,
     )
 
@@ -59,27 +59,55 @@ def samples(name):
         return common.typed_wait, args
     if name.startswith("publication-"):
         return common.publication, (
-            tensor(),
-            tensor(),
-            flag,
-            flag,
-            tensor(),
+            tensor(shape=(14 * 32 - 8,)),
+            tensor(shape=(702 * 32 - 8,)),
+            tensor(tla.Int32, (1, 48)),
+            tensor(tla.Int32, (1, 48)),
+            tensor(shape=(702 * 32 - 8,)),
             *cube,
             tla.Int32(1),
             tla.Int32(0),
-            8,
+            100,
             False,
             name.split("-")[1],
         )
     if name.startswith("network-"):
         engine = name.split("-")[1]
-        transport = SyncTransport.MTE if name.endswith("mixed") else SyncTransport.AUTO
+        transport = SyncTransport.UDMA if engine == "udma" else SyncTransport.MTE
         mixed = name.endswith("mixed")
         return network.network, (
-            *(tensor() for _ in range(8)),
+            *(tensor(shape=(14 * 32 - 8,)) for _ in range(3)),
+            *(tensor(shape=(8, 16)) for _ in range(3)),
+            tensor(shape=(1, 16)),
+            tensor(shape=(1, 16)),
             *cube,
             tla.Int32(1),
             network.NetworkCase("barrier", mixed, "put", transport, engine),
+        )
+    if name.startswith("protocol-"):
+        ratio = 1 if name.endswith("1") else 2
+        mixed = "mix-" in name
+        case = network.ProtocolCase(
+            mixed=mixed,
+            icache=name == "protocol-icache",
+            mixed_transports=name == "protocol-mixed-transports",
+            ratio=ratio,
+        )
+        kernel = network.protocol_1_1 if mixed and ratio == 1 else network.protocol
+        writers = 4 if mixed and ratio == 2 else 2
+        return kernel, (
+            tensor(tla.Int32, (1, (writers + 1) * 16)),
+            tensor(tla.UInt8, (1, 3 * 2 * writers * 64)).mark_layout_dynamic(),
+            tensor(tla.Int32, (1, 16)),
+            *cube,
+            tla.Int32(0),
+            tla.Int32(2),
+            tla.Int32(4 if mixed and ratio == 2 else 2),
+            tla.Int32(3),
+            tla.Int32(17),
+            tla.Int64(0x123456789ABC),
+            tla.Int32(29),
+            case,
         )
     if name.startswith("bf16-"):
         return udma.bf16_quiet_observe, (
@@ -89,6 +117,10 @@ def samples(name):
         )
     if name in ("add-static", "add-dynamic"):
         return common.dynamic_ub_guard if name.endswith("dynamic") else common.ub_guard, (flag, flag, tla.Int32(1))
+    if name.startswith("resource-"):
+        kind = name.removeprefix("resource-")
+        size = 188 * 1024 if kind in ("auto", "rdma", "set", "add") else 188 * 1024 + 32
+        return common.resource_guard, (flag, flag, tla.Int32(1), kind, True, size)
     if name.startswith("cache-"):
         return common.cache_probe, (flag, int(name.split("-")[1]))
     if name == "set-multislot":
@@ -108,6 +140,11 @@ def samples(name):
         "network-mte",
         "network-udma",
         "network-udma-mixed",
+        "protocol-aiv",
+        "protocol-mix-1",
+        "protocol-mix-2",
+        "protocol-icache",
+        "protocol-mixed-transports",
         "bf16-get",
         "bf16-put",
         "add-static",
@@ -116,6 +153,12 @@ def samples(name):
         "cache-1",
         "cache-2",
         "set-multislot",
+        "resource-auto",
+        "resource-rdma",
+        "resource-set",
+        "resource-mte",
+        "resource-udma",
+        "resource-wait",
     ],
 )
 def test_actual_fixture_kernel_links(tmp_path, name):

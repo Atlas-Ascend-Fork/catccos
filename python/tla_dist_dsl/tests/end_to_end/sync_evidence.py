@@ -9,6 +9,13 @@
 """Trace original cache/ACL calls in the test process, restoring every wrapper."""
 
 from contextlib import contextmanager
+import sys
+
+
+def write_record(line):
+    """Emit one short record without print's separate text/newline writes."""
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
 
 
 @contextmanager
