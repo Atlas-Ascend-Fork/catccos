@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 
-def test_pinned_route_and_add_policy(tmp_path):
+def test_pinned_engine_routes_signal_owner_and_resources(tmp_path):
     compiler = shutil.which("clang++") or shutil.which("c++")
     if compiler is None:
         pytest.skip("Host C++ compiler is unavailable")
@@ -28,16 +28,23 @@ def test_pinned_route_and_add_policy(tmp_path):
 #include <cassert>
 using namespace tla_dist_sync;
 int main() {
-    for(bool roce:{false,true}) for(bool sdma:{false,true}) {
-        assert(peerRouteAllowed(true,true,roce,sdma,false));
-        assert(peerRouteAllowed(true,true,roce,sdma,true)==(!roce&&!sdma));
-        assert(!peerRouteAllowed(false,true,roce,sdma,false));
-        assert(!peerRouteAllowed(true,false,roce,sdma,false));
+    for(bool mte:{false,true}) for(bool base:{false,true})
+    for(bool roce:{false,true}) for(bool udma:{false,true}) {
+        assert(routeAllowed(mte,base,roce,udma,Route::Mte)==(mte&&base));
+        assert(routeAllowed(mte,base,roce,udma,Route::Roce)==roce);
+        assert(routeAllowed(mte,base,roce,udma,Route::Udma)==udma);
+        assert(routeAllowed(mte,base,roce,udma,Route::Standard)==
+            ((!mte||base)&&((mte&&base)||roce)));
+        for(bool owner:{false,true}) {
+            assert(signalAllowed(mte,base,roce,true,owner)==(mte&&base));
+            assert(signalAllowed(mte,base,roce,false,owner)==
+                ((!mte||base)&&((mte&&base)||(roce&&owner))));
+        }
     }
-    assert(addResourcesAllowed(192*1024,16*1024,0));
-    assert(!addResourcesAllowed(0,16*1024,0));
-    assert(!addResourcesAllowed(192*1024,16*1024,1));
-    assert(!addResourcesAllowed(192*1024,32,0));
+    assert(resourcesAllowed(192*1024,16*1024,0));
+    assert(!resourcesAllowed(0,16*1024,0));
+    assert(!resourcesAllowed(192*1024,16*1024,1));
+    assert(!resourcesAllowed(192*1024,32,0));
 }
 """
     )

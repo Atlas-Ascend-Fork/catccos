@@ -1,6 +1,6 @@
 {
   "revision": "3ed85a9ce25b91a2ebfde7f2346d61106e2a91f5",
-  "resource_abi": 1,
+  "resource_abi": 2,
   "mte_offset": 196608,
   "mte_bytes": 16384,
   "mte_event": 0,
@@ -13,5 +13,6 @@
     "src/device/gm2gm/shmemi_device_cc.h": "8df2b7fb175016a055cd0357bbdc22f688cb354f151cf86c3869d6570a1d75aa",
     "src/device/gm2gm/shmem_device_mo.hpp": "40381b5183666735bb99ed2374a83d77e5b687f91663009baabfa461fc06b68b",
     "include/host/shmem_host_def.h": "901e48818b94154223203f9552d80ee841a3b90db476938db0c09a873f2b0140"
-  }
+  },
+  "max_pes": 16384
 }

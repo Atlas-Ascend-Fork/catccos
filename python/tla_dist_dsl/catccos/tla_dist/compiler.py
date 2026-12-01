@@ -25,7 +25,15 @@ from catlass.base_dsl.jit_executor import JitCompiledFunction
 from catlass.dsl import TlaJitFunction, _bind_kernel_call_args
 from catlass.execution import TlaRuntimeUnavailableError, TlaUnsupportedAbiError
 
-from ._sync_metadata import METADATA_ABI, SINGLE_MIX_AIV, PAIRED_MTE, SYNC_MODES, parse_runtime_metadata
+from ._sync_metadata import (
+    METADATA_ABI,
+    PROTOCOL_ABI,
+    STATE_ABI,
+    SINGLE_MIX_AIV,
+    PAIRED_MTE,
+    SYNC_MODES,
+    parse_runtime_metadata,
+)
 from ._shmem_contract import RESOURCE_ABI
 from .compiler_bridge import bridge_path, build_kernel_abi, lower_tlair_to_mlir_cli
 
@@ -130,6 +138,28 @@ def _catccos_execution_hooks() -> Iterator[None]:
     original_resolve_metadata = _execution._resolve_compile_option_from_metadata
     original_manifest_metadata = _execution._runtime_metadata_from_manifest
     original_hivmc_command = _execution._build_hivmc_a5_command
+    original_maker = _execution._new_jit_compiled_function
+
+    def make_compiled(**kwargs):
+        metadata = kwargs["runtime_metadata"]
+        artifact = original_maker(**kwargs)
+        if getattr(metadata, "sync_state_abi", 0):
+            from dataclasses import fields
+            from ._sync_binding import SyncExecutionArgs
+            from catlass.base_dsl.jit_executor import ExecutionArgs
+
+            original_args = artifact.execution_args
+            if not isinstance(original_args, SyncExecutionArgs):
+                values = {
+                    field.name: getattr(original_args, field.name) for field in fields(ExecutionArgs) if field.init
+                }
+                binder = SyncExecutionArgs(
+                    **values,
+                    sync_state_abi=metadata.sync_state_abi,
+                    sync_state_tail_bytes=metadata.sync_state_tail_bytes,
+                )
+                artifact.jit_module = replace(artifact.jit_module, execution_args=binder)
+        return artifact
 
     def hivmc_command(**kwargs: Any) -> Any:
         runtime = kwargs["compile_option"]
@@ -148,7 +178,7 @@ def _catccos_execution_hooks() -> Iterator[None]:
 
     def manifest_metadata(manifest: Any, *, entrypoint: str) -> Any:
         data = manifest.get("runtime_metadata")
-        if isinstance(data, dict) and data.get("kernel_mode") in SYNC_MODES:
+        if isinstance(data, dict) and (data.get("kernel_mode") in SYNC_MODES or "sync_state_abi" in data):
             try:
                 result = parse_runtime_metadata(data)
                 return result if result.entrypoint == entrypoint else None
@@ -216,9 +246,11 @@ def _catccos_execution_hooks() -> Iterator[None]:
         kwargs["tlair_mlir"] = (
             f"{kwargs['tlair_mlir']}\n// tla_dist-template-bitcode-sha256: {_bitcode_fingerprint(templates)}\n"
             f"// tla_dist-signal-resource-abi: {RESOURCE_ABI}\n// single-mix-metadata-abi: {METADATA_ABI}"
+            f"\n// sync-state-abi: {STATE_ABI} protocol: {PROTOCOL_ABI}"
         )
         return original_cache_key(**kwargs)
 
+    _execution._new_jit_compiled_function = make_compiled
     _execution._run_tla_lowering_to_mlir = lower_driver
     _execution.resolve_bridge_extension_path = bridge_path
     _execution._resolve_hivm_template_bitcode = resolve_bitcode
@@ -230,6 +262,7 @@ def _catccos_execution_hooks() -> Iterator[None]:
     try:
         yield
     finally:
+        _execution._new_jit_compiled_function = original_maker
         _execution._run_tla_lowering_to_mlir = original_lower_driver
         _execution.resolve_bridge_extension_path = original_bridge_path
         _execution._resolve_hivm_template_bitcode = original_bitcode

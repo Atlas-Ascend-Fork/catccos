@@ -112,6 +112,38 @@ static FailureOr<llvm::json::Object> collectRuntimeMetadata(ModuleOp module)
         if (function->hasAttr("tla.print.layout") || module->hasAttr("tla.simt_print.formats"))
             return fail("TLA_DIST runtime metadata does not support device print contexts");
     }
+    int64_t stateAbi = 0;
+    for (auto function : entries) {
+        auto abi = function->getAttrOfType<IntegerAttr>("tla_dist.udma_state_abi");
+        int64_t version = abi ? abi.getInt() : 0;
+        if (version != 0 && version != 1)
+            return fail("unsupported internal UDMA state ABI");
+        if (function == entries.front())
+            stateAbi = version;
+        else if (stateAbi != version)
+            return fail("MIX sides disagree on internal UDMA state ABI");
+        unsigned marked = 0;
+        for (unsigned index = 0; index < function.getNumArguments(); ++index) {
+            if (!function.getArgAttr(index, "tla_dist.udma_state"))
+                continue;
+            ++marked;
+            if (!version || index + 1 != function.getNumArguments() ||
+                !function.getArgument(index).getType().isSignlessInteger(64))
+                return fail("invalid internal UDMA state tail argument");
+        }
+        if (marked != static_cast<unsigned>(version))
+            return fail("missing or duplicate internal UDMA state argument");
+    }
+    llvm::json::Array transports;
+    unsigned transportMask = 0;
+    if (auto mask = module->getAttrOfType<IntegerAttr>("tla_dist.collective_transports"))
+        transportMask = mask.getInt();
+    const char* transportNames[] = {"auto", "mte", "rdma", "udma"};
+    for (unsigned index = 0; index < 4; ++index)
+        if (transportMask & (1U << index))
+            transports.push_back(transportNames[index]);
+    if (transportMask & ~15U || static_cast<bool>(transportMask & 8U) != static_cast<bool>(stateAbi))
+        return fail("collective transport metadata disagrees with internal state ABI");
     llvm::json::Array icachePrefetchCores;
     if (module.lookupSymbol<func::FuncOp>("_mlir_ciface_tla_icache_prefetch_aic"))
         icachePrefetchCores.push_back("aic");
@@ -129,6 +161,9 @@ static FailureOr<llvm::json::Object> collectRuntimeMetadata(ModuleOp module)
         {"schema_version", 2},
         {"entrypoint", entrypoint},
         {"kernel_mode", launchMode},
+        {"sync_state_abi", stateAbi},
+        {"sync_state_tail_bytes", stateAbi ? 8 : 0},
+        {"collective_transports", std::move(transports)},
         {"icache_prefetch_cores", std::move(icachePrefetchCores)},
         {"target_arch", "c310"},
         {"aiv_subblock_count", subblocks},

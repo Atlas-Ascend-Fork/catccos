@@ -61,6 +61,7 @@ class ShmemRuntime:
     _shmem: Any | None = field(default=None, init=False, repr=False)
     _allocations: dict[int, Any] = field(default_factory=dict, init=False, repr=False)
     _initialized: bool = field(default=False, init=False)
+    _sync_arena: Any | None = field(default=None, init=False, repr=False)
 
     def initialize(self) -> ShmemRuntime:
         if self._initialized:
@@ -69,6 +70,9 @@ class ShmemRuntime:
             raise ValueError("world_size and heap_size must be positive")
         if not 0 <= int(self.rank) < int(self.world_size):
             raise ValueError(f"rank must be in [0, world_size), got {self.rank}/{self.world_size}")
+        from ._sync_state import ensure_available
+
+        ensure_available(int(self.device_id))
         shmem = _load_shmem()
         if self.transport not in ("mte", "rdma", "udma"):
             raise ValueError(f"unsupported SHMEM transport: {self.transport}")
@@ -98,11 +102,23 @@ class ShmemRuntime:
             result = shmem.aclshmemx_set_mte_config(MTE_OFFSET, MTE_BYTES, MTE_EVENT)
             if result not in (None, 0):
                 raise ShmemRuntimeError(f"ACLSHMEM MTE resource configuration failed with status {result}")
+            result = shmem.aclshmemx_set_rdma_config(MTE_OFFSET, MTE_BYTES, MTE_EVENT)
+            if result not in (None, 0):
+                raise ShmemRuntimeError(f"ACLSHMEM RDMA resource configuration failed with status {result}")
         except Exception:
             shmem.aclshmem_finalize()
             raise
         self._shmem = shmem
         self._initialized = True
+        try:
+            from ._sync_state import allocate
+
+            self._sync_arena = allocate(self, shmem)
+        except Exception:
+            self._initialized = False
+            self._shmem = None
+            shmem.aclshmem_finalize()
+            raise
         return self
 
     def _require_initialized(self) -> Any:
@@ -148,12 +164,24 @@ class ShmemRuntime:
 
     def finalize(self) -> None:
         shmem = self._require_initialized()
+        # The SHMEM caller contract requires all related asynchronous work to
+        # finish before finalize; no implicit per-launch synchronization.
+        from ._sync_state import withdraw
+
+        arena = self._sync_arena
+        if arena is None:
+            raise ShmemRuntimeError("SHMEM runtime is missing its owned synchronization arena")
+        withdraw(arena)
         errors: list[BaseException] = []
         for tensor in reversed(tuple(self._allocations.values())):
             try:
                 self.free(tensor)
             except Exception as exc:  # noqa: BLE001 - finalize remaining allocations
                 errors.append(exc)
+        try:
+            shmem.core.free(arena.owner)
+        except Exception as exc:  # noqa: BLE001 - preserve native cleanup failures
+            errors.append(exc)
         try:
             result = shmem.aclshmem_finalize()
             if result not in (None, 0):
@@ -162,6 +190,7 @@ class ShmemRuntime:
             self._allocations.clear()
             self._initialized = False
             self._shmem = None
+            self._sync_arena = None
         if errors:
             raise ShmemRuntimeError(f"failed to free {len(errors)} symmetric allocation(s)") from errors[0]
 

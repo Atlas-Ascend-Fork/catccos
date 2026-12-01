@@ -35,7 +35,10 @@ def metadata(monkeypatch):
         "catlass.compiler_metadata", ROOT.parents[1] / "3rdparty/catlass/python/tla_dsl/catlass/compiler_metadata.py"
     )
     monkeypatch.setitem(sys.modules, "catlass.compiler_metadata", upstream)
-    own = _load("sync_metadata_contract_test", ROOT / "catccos/tla_dist/_sync_metadata.py")
+    contract = ModuleType("_sync_contract_parent")
+    contract.__path__ = [str(ROOT / "catccos/tla_dist")]
+    monkeypatch.setitem(sys.modules, contract.__name__, contract)
+    own = _load("_sync_contract_parent._sync_metadata", ROOT / "catccos/tla_dist/_sync_metadata.py")
     return upstream, own
 
 
@@ -46,7 +49,7 @@ def test_structured_single_side_round_trip(metadata):
     restored = own.parse_runtime_metadata(original.to_dict())
     assert restored == original and not restored.is_mixed
     assert restored.aiv_subblock_count == 1 and restored.entrypoint == "logical"
-    with pytest.raises(ValueError, match="core type"):
+    with pytest.raises(ValueError, match="missing or unknown runtime metadata fields"):
         upstream.KernelRuntimeMetadata.from_dict(original.to_dict())
 
 
@@ -71,6 +74,7 @@ def runtime(monkeypatch):
     tree = ast.parse(source.read_text())
     tree.body = [node for node in tree.body if not (isinstance(node, ast.ImportFrom) and node.level)]
     scope = {
+        "current_context": lambda: 123,
         "SINGLE_MIX_AIV": "mix_aiv_1_0",
         "AIV_MTE": "aiv_mte_sync",
         "PAIRED_MTE": {"mix_mte_1_1": 1, "mix_mte_1_2": 2},
@@ -163,3 +167,30 @@ def test_mte_launch_metadata_retains_actual_ratio(metadata, mode, ratio):
     assert restored.is_mixed == (mode != "aiv_mte_sync")
     with pytest.raises(ValueError):
         own.parse_runtime_metadata({**value.to_dict(), "aiv_subblock_count": 2 if ratio == 1 else 1})
+
+
+@pytest.mark.parametrize("mode", ["mix_aiv_1_0", "mix_mte_1_1", "mix_mte_1_2"])
+def test_udma_state_metadata_round_trip(metadata, mode):
+    _, own = metadata
+    value = own.SyncKernelRuntimeMetadata(
+        "logical",
+        kernel_mode=mode,
+        aiv_subblock_count=2 if mode.endswith("1_2") else 1,
+        sync_state_abi=1,
+        sync_state_tail_bytes=8,
+        collective_transports=("mte", "udma"),
+    )
+    restored = own.parse_runtime_metadata(value.to_dict())
+    assert restored == value
+    for change in ({"sync_state_abi": 0}, {"sync_state_tail_bytes": 16}, {"collective_transports": ["udma", "mte"]}):
+        with pytest.raises(ValueError):
+            own.parse_runtime_metadata({**value.to_dict(), **change})
+
+
+def test_loaded_collective_handle_rejects_another_context(runtime):
+    scope, execution, _ = runtime
+    scope["install"]()
+    execution.load_binary(kernel_mode="mix_aiv_1_0", entrypoint="logical", kernel_binary_path=Path("k.o"))
+    scope["current_context"] = lambda: 456
+    with pytest.raises(ValueError, match="another ACL context"):
+        execution.launch_kernel(function_handle=7, device_id=3)

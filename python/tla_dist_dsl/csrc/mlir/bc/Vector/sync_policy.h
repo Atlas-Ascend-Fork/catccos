@@ -9,19 +9,34 @@
 #pragma once
 #include <cstdint>
 namespace tla_dist_sync {
+enum class Route { Standard, Mte, Roce, Udma };
 #if defined(__NPU_ARCH__)
 __aicore__
 #endif
     constexpr bool
-    peerRouteAllowed(bool mte, bool base, bool roce, bool sdma, bool completion)
+    routeAllowed(bool mte, bool base, bool roce, bool udma, Route route)
 {
-    return mte && base && (!completion || (!roce && !sdma));
+    if (route == Route::Mte)
+        return mte && base;
+    if (route == Route::Roce)
+        return roce;
+    if (route == Route::Udma)
+        return udma;
+    return (!mte || base) && ((mte && base) || roce);
 }
 #if defined(__NPU_ARCH__)
 __aicore__
 #endif
     constexpr bool
-    addResourcesAllowed(int64_t offset, uint32_t size, uint32_t event)
+    signalAllowed(bool mte, bool base, bool roce, bool add, bool owner)
+{
+    return (!mte || base) && ((mte && base) || (!add && roce && owner));
+}
+#if defined(__NPU_ARCH__)
+__aicore__
+#endif
+    constexpr bool
+    resourcesAllowed(int64_t offset, uint32_t size, uint32_t event)
 {
     return offset == 192 * 1024 && size == 16 * 1024 && event == 0;
 }

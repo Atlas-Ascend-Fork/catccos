@@ -384,10 +384,8 @@ def _collective(name: str, transport: SyncTransport, loc: Any) -> None:
     _require_simd(name)
     attr = _enum_attr("transport", transport, SyncTransport, _TRANSPORT)
     transport = _core._resolve_bound_value(transport)
-    if transport == SyncTransport.RDMA:
-        raise TlaLoweringError(f"{name}: rdma collectives are deferred in this build")
-    if transport in (SyncTransport.UDMA, SyncTransport.SDMA):
-        raise TlaLoweringError(f"{name}: {transport.value} has no public collective protocol")
+    if transport == SyncTransport.SDMA:
+        raise TlaLoweringError(f"{name}: sdma collective transport is reserved and not implemented")
     mlir_ir.Operation.create(name, attributes={"transport": attr}, loc=loc)
 
 
@@ -399,11 +397,12 @@ def sync_all(transport: SyncTransport = SyncTransport.AUTO, *, loc: mlir_ir.Loca
 
 @dsl_user_op
 def barrier_all(transport: SyncTransport = SyncTransport.AUTO, *, loc: mlir_ir.Location | None = None) -> None:
-    """Complete local work/default device communication, then synchronize WORLD.
+    """Complete the selected transport domain, then synchronize WORLD AIVs.
 
-    Every actual AIV participates in the same order. Nondefault QPs require
-    matching quiet. Supported WORLD peers are MTE reachable, without RoCE/SDMA.
-    AUTO uses a single-side MIX_AIV_1_0 launch; MTE selects public vector sync.
+    AUTO preserves standard SHMEM completion; MTE completes local MTE work,
+    RDMA drains its configured QPs, and UDMA completes the default QP/shared
+    jetty group. Nondefault UDMA QPs require their matching quiet. All actual
+    AIVs and WORLD PEs must participate in the same order.
     """
     _collective("tla_dist.barrier_all", transport, loc)
 

@@ -6,13 +6,14 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""Pinned read-only SHMEM state and signal ADD resource contract."""
+"""Pinned read-only SHMEM state and shared synchronization resource contract."""
 
 import json
 from pathlib import Path
 
 CONTRACT = json.loads(Path(__file__).with_suffix(".json").read_text())
 RESOURCE_ABI = CONTRACT["resource_abi"]
+STATE_ABI = 1
 MTE_OFFSET = CONTRACT["mte_offset"]
 MTE_BYTES = CONTRACT["mte_bytes"]
 MTE_EVENT = CONTRACT["mte_event"]

@@ -13,10 +13,11 @@ import ctypes
 import threading
 from typing import Any
 from ._sync_metadata import AIV_MTE, PAIRED_MTE, SYNC_MODES
+from ._sync_state import current_context
 
 _LOCK = threading.RLock()
 _INSTALLED = False
-_HANDLES: dict[tuple[int, int], tuple[int, bool]] = {}
+_HANDLES: dict[tuple[int, int], tuple[int, bool, int]] = {}
 
 
 def resident_block_limit(device: int, *, ratio: int = 0) -> int:
@@ -30,9 +31,11 @@ def resident_block_limit(device: int, *, ratio: int = 0) -> int:
         count = ctypes.c_int64()
         status = int(query(device, 201, ctypes.byref(count)))
     except (OSError, AttributeError) as error:
-        raise TlaRuntimeUnavailableError("cannot query AUTO vector core residency") from error
+        raise TlaRuntimeUnavailableError("cannot query collective vector core residency") from error
     if status != 0 or count.value <= 0:
-        raise TlaRuntimeUnavailableError(f"cannot verify AUTO residency: status={status}, vector cores={count.value}")
+        raise TlaRuntimeUnavailableError(
+            f"cannot verify collective residency: status={status}, vector cores={count.value}"
+        )
     if ratio:
         cubes = ctypes.c_int64()
         cube_status = int(query(device, 102, ctypes.byref(cubes)))
@@ -49,16 +52,16 @@ def launch_sync_kernel(**kwargs: Any) -> None:
 
     blocks = kwargs["block_num"]
     if type(blocks) is not int or blocks <= 0:
-        raise TlaUnsupportedAbiError("AUTO block_num must be a positive integer")
+        raise TlaUnsupportedAbiError("collective block_num must be a positive integer")
     device = kwargs.get("device_id")
     if type(device) is not int:
-        raise TlaUnsupportedAbiError("AUTO launch is missing the actual device identity")
+        raise TlaUnsupportedAbiError("collective launch is missing the actual device identity")
     limit = resident_block_limit(device, ratio=kwargs.get("sync_ratio", 0))
     if blocks > limit:
-        raise TlaUnsupportedAbiError(f"AUTO block_num={blocks} exceeds resident vector limit {limit}")
+        raise TlaUnsupportedAbiError(f"collective block_num={blocks} exceeds resident vector limit {limit}")
     print_config = kwargs.get("print_config")
     if print_config is not None and print_config.print_argument_layout:
-        raise TlaUnsupportedAbiError("AUTO does not support device print contexts")
+        raise TlaUnsupportedAbiError("collective does not support device print contexts")
     config = _launch_config(kwargs.get("dyn_ubuf_bytes", 0))
     if kwargs.get("sync_batch", True):
         config.append({"id": 1, "value": 1})  # CANN 9.2 SCHEM_MODE, batch.
@@ -75,7 +78,7 @@ def launch_sync_kernel(**kwargs: Any) -> None:
             [],
             0,
         ),
-        "acl.rt.launch_kernel_with_host_args(AUTO batch)",
+        "acl.rt.launch_kernel_with_host_args(collective)",
     )
 
 
@@ -100,19 +103,26 @@ def install() -> None:
                     **kwargs,
                     "kernel_mode": "mix" if batch else "aiv",
                 }  # Explicit [] magic options; logical name unchanged.
+            context = current_context() if selected else None
             result = original_load(**kwargs)
             key = (int(current_device()), int(result[1]))
             with _LOCK:
                 _HANDLES.pop(key, None)
                 if selected:
-                    _HANDLES[key] = (ratio, batch)
+                    _HANDLES[key] = (ratio, batch, context)
             return result
 
         def launch_kernel(**kwargs):
             key = (int(kwargs.get("device_id", -1)), int(kwargs["function_handle"]))
             with _LOCK:
                 selected = key in _HANDLES
-                ratio, batch = _HANDLES.get(key, (0, False))
+                ratio, batch, context = _HANDLES.get(key, (0, False, None))
+            if selected and current_context() != context:
+                from catlass.execution import TlaUnsupportedAbiError
+
+                raise TlaUnsupportedAbiError(
+                    "collective function was loaded in another ACL context; create a new compiled function in the current context"
+                )
             return (
                 launch_sync_kernel(**kwargs, sync_ratio=ratio, sync_batch=batch)
                 if selected

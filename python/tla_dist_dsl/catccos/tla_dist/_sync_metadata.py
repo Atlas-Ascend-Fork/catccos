@@ -6,12 +6,16 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""CATCCOS extension of the pinned structured metadata schema for one AIV side."""
+"""CATCCOS collective carrier modes and the internal UDMA state metadata."""
 
 from dataclasses import dataclass, replace
 from catlass.compiler_metadata import KernelRuntimeMetadata
 
-METADATA_ABI = 2
+from ._shmem_contract import STATE_ABI
+
+METADATA_ABI = 3
+
+PROTOCOL_ABI = "udma-dissemination-u64-ge-v1"
 SINGLE_MIX_AIV = "mix_aiv_1_0"
 AIV_MTE = "aiv_mte_sync"
 PAIRED_MTE = {"mix_mte_1_1": 1, "mix_mte_1_2": 2}
@@ -20,11 +24,44 @@ SYNC_MODES = {SINGLE_MIX_AIV, AIV_MTE, *PAIRED_MTE}
 
 @dataclass(frozen=True)
 class SyncKernelRuntimeMetadata(KernelRuntimeMetadata):
+    sync_state_abi: int = 0
+    sync_state_tail_bytes: int = 0
+    collective_transports: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data):
+        if not isinstance(data, dict):
+            raise ValueError("invalid synchronization metadata")
+        values = dict(data)
+        transports = values.get("collective_transports")
+        if not isinstance(transports, (list, tuple)):
+            raise ValueError("missing collective transport metadata")
+        values["collective_transports"] = tuple(transports)
+        return super().from_dict(values)
+
     @property
     def is_mixed(self) -> bool:
         return self.kernel_mode in {"mix", *PAIRED_MTE}
 
     def validate(self) -> None:
+        if (
+            type(self.sync_state_abi) is not int
+            or self.sync_state_abi not in (0, STATE_ABI)
+            or type(self.sync_state_tail_bytes) is not int
+            or self.sync_state_tail_bytes != (8 if self.sync_state_abi else 0)
+        ):
+            raise ValueError("invalid internal synchronization state ABI")
+        transports = self.collective_transports
+        if (
+            not isinstance(transports, tuple)
+            or any(type(value) is not str or value not in ("auto", "mte", "rdma", "udma") for value in transports)
+            or tuple(value for value in ("auto", "mte", "rdma", "udma") if value in transports) != transports
+            or ("udma" in transports) != bool(self.sync_state_abi)
+        ):
+            raise ValueError("invalid collective transport/state metadata")
+        if self.kernel_mode in {"aic", "aiv", "mix"}:
+            KernelRuntimeMetadata.validate(self)
+            return
         if self.kernel_mode in PAIRED_MTE:
             if self.aiv_subblock_count != PAIRED_MTE[self.kernel_mode]:
                 raise ValueError("MTE mixed launch ratio does not match its structured mode")
@@ -40,7 +77,7 @@ class SyncKernelRuntimeMetadata(KernelRuntimeMetadata):
 def parse_runtime_metadata(data):
     cls = (
         SyncKernelRuntimeMetadata
-        if isinstance(data, dict) and data.get("kernel_mode") in SYNC_MODES
+        if isinstance(data, dict) and (data.get("kernel_mode") in SYNC_MODES or "sync_state_abi" in data)
         else KernelRuntimeMetadata
     )
     return cls.from_dict(data)

@@ -57,6 +57,7 @@ class BitcodeSelectionTests(unittest.TestCase):
             type_ignores=[],
         )
         self.execution = SimpleNamespace(
+            _new_jit_compiled_function=lambda **kwargs: None,
             _run_tla_lowering_to_mlir=None,
             resolve_bridge_extension_path=None,
             _resolve_hivm_template_bitcode=None,
@@ -71,7 +72,9 @@ class BitcodeSelectionTests(unittest.TestCase):
             "SINGLE_MIX_AIV": "mix_aiv_1_0",
             "PAIRED_MTE": {"mix_mte_1_1": 1, "mix_mte_1_2": 2},
             "SYNC_MODES": {"mix_aiv_1_0", "mix_mte_1_1", "mix_mte_1_2"},
-            "RESOURCE_ABI": 1,
+            "RESOURCE_ABI": 2,
+            "STATE_ABI": 1,
+            "PROTOCOL_ABI": "udma-dissemination-u64-ge-v1",
             "METADATA_ABI": 2,
             "parse_runtime_metadata": lambda data: SimpleNamespace(**data),
             "__file__": str(self.package / "compiler.py"),

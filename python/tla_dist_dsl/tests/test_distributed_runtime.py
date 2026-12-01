@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import sys
 from pathlib import Path
@@ -27,6 +28,11 @@ def _load_distributed() -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    state = importlib.import_module("tla_dist_distributed_test._sync_state")
+    state.current_context = lambda: 123
+    state.current_identity = lambda: (0, 123, 0)
+    state._ARENAS.clear()
+    module._test_state = state
     return module
 
 
@@ -42,6 +48,29 @@ class FakeShmem(ModuleType):
         self.attr_status = 0
         self.init_status = 0
         self.mte_status = 0
+        self.rdma_status = 0
+        self.core = SimpleNamespace(
+            current_instance=lambda: 0,
+            MemType=SimpleNamespace(DEVICE_SIDE=0),
+            calloc=self.calloc,
+            free=self.free_arena,
+        )
+
+    def calloc(self, count, size, mem_type):
+        self.events.append(("arena_calloc", count, size, mem_type))
+        return SimpleNamespace(addr=65552, length=count * size, release_called=False)
+
+    def free_arena(self, owner):
+        assert not owner.release_called
+        owner.release_called = True
+        self.events.append(("arena_free", owner))
+
+    def aclshmemx_get_heap_base(self):
+        return 65536
+
+    def aclshmemx_set_rdma_config(self, offset, size, event):
+        self.events.append(("rdma_config", offset, size, event))
+        return self.rdma_status
 
     def aclshmemx_set_attr_uniqueid_args(self, rank, world_size, heap_size, uid, attr):
         # SHMEM fills defaults here; the selected engine must be set afterwards.
@@ -111,9 +140,16 @@ def test_uid_initialization_selects_transport(monkeypatch, transport, engine, qp
     uid = b"uid\x00with-null"
     runtime = distributed.ShmemRuntime(uid, 1, 3, 8192, transport=transport, qp_num=qp_num).initialize()
     if transport == "mte":
-        assert fake.events == [("init", 1, 3, 8192, uid), ("mte_config", 192 * 1024, 16 * 1024, 0)]
+        assert fake.events == [
+            ("init", 1, 3, 8192, uid),
+            ("mte_config", 192 * 1024, 16 * 1024, 0),
+            ("rdma_config", 192 * 1024, 16 * 1024, 0),
+            ("arena_calloc", 1, 255, 0),
+        ]
     else:
-        setup, qp_config, init, mte = fake.events
+        setup, qp_config, init, mte, rdma, arena = fake.events
+        assert rdma == ("rdma_config", 192 * 1024, 16 * 1024, 0)
+        assert arena == ("arena_calloc", 1, 255, 0)
         assert mte == ("mte_config", 192 * 1024, 16 * 1024, 0)
         assert qp_config == ("set_qp_num", engine, qp_num)
         assert setup[:4] == ("set_attr", 1, 3, 8192)
@@ -190,3 +226,61 @@ def test_mte_configuration_failure_finalizes(monkeypatch):
         runtime.initialize()
     assert fake.events[-1] == "finalize"
     assert not runtime._initialized
+
+
+def test_owned_arena_context_and_lifetime(monkeypatch):
+    distributed = _load_distributed()
+    fake = FakeShmem()
+    monkeypatch.setitem(sys.modules, "shmem", fake)
+    runtime = distributed.ShmemRuntime(b"uid", 0, 2, 4096).initialize()
+    state = distributed._test_state
+    arena = state.lookup()
+    assert arena.address == 65600 and arena.usable_bytes == 128 and arena.rounds == 1
+    assert arena.owner.addr == 65552 and arena.generation > 0
+    state.current_identity = lambda: (0, 456, 0)
+    with pytest.raises(RuntimeError, match="active CATCCOS"):
+        state.lookup()
+    with pytest.raises(RuntimeError, match="owning ACL context"):
+        runtime.finalize()
+    assert not arena.owner.release_called
+    state.current_identity = lambda: (0, 123, 0)
+    runtime.finalize()
+    assert arena.owner.release_called
+    with pytest.raises(RuntimeError, match="active CATCCOS"):
+        state.lookup()
+
+
+def test_arena_layout_bounds_and_single_peer():
+    distributed = _load_distributed()
+    layout = distributed._test_state.arena_layout
+    assert layout(1) == (0, 64)
+    assert layout(3) == (2, 192)
+    assert layout(16384) == (14, 960)
+    for invalid in (0, -1, 16385, True):
+        with pytest.raises(ValueError):
+            layout(invalid)
+
+
+def test_rdma_configuration_failure_finalizes(monkeypatch):
+    distributed = _load_distributed()
+    fake = FakeShmem()
+    fake.rdma_status = 9
+    monkeypatch.setitem(sys.modules, "shmem", fake)
+    runtime = distributed.ShmemRuntime(b"uid", 0, 2, 4096)
+    with pytest.raises(distributed.ShmemRuntimeError, match="RDMA resource configuration"):
+        runtime.initialize()
+    assert fake.events[-1] == "finalize"
+    assert not runtime._initialized
+
+
+def test_duplicate_runtime_rejected_before_native_reinitialization(monkeypatch):
+    distributed = _load_distributed()
+    fake = FakeShmem()
+    monkeypatch.setitem(sys.modules, "shmem", fake)
+    first = distributed.ShmemRuntime(b"uid", 0, 2, 4096).initialize()
+    snapshot = list(fake.events)
+    second = distributed.ShmemRuntime(b"uid", 0, 2, 4096)
+    with pytest.raises(RuntimeError, match="already owns"):
+        second.initialize()
+    assert fake.events == snapshot and first._initialized
+    first.finalize()

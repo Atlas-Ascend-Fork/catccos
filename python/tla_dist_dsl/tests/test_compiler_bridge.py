@@ -62,6 +62,9 @@ def load_bridge():
     execution = ModuleType("catlass.execution")
     execution.TlaKernelCompileError = type("TlaKernelCompileError", (RuntimeError,), {})
     execution.TlaRuntimeUnavailableError = RuntimeError
+    own_package = ModuleType("_dist_bridge_contract_test")
+    own_package.__path__ = [str(ROOT / "catccos/tla_dist")]
+    sys.modules[own_package.__name__] = own_package
     with patch.dict(
         sys.modules,
         {
@@ -74,7 +77,13 @@ def load_bridge():
             "catlass.compiler_bridge",
             catlass_root / "compiler_bridge.py",
         )
-        return load("_test_dist_bridge", ROOT / "catccos/tla_dist/compiler_bridge.py")
+        metadata = load("_dist_bridge_contract_test._sync_metadata", ROOT / "catccos/tla_dist/_sync_metadata.py")
+        bridge = load("_dist_bridge_contract_test.compiler_bridge", ROOT / "catccos/tla_dist/compiler_bridge.py")
+    # Keep the actual metadata parser available for the bridge's lazy relative
+    # import after the temporary native-package stubs have been restored.
+    sys.modules["_dist_bridge_contract_test._sync_metadata"] = metadata
+    sys.modules["_dist_bridge_contract_test.compiler_bridge"] = bridge
+    return bridge
 
 
 class LaunchAbiTests(unittest.TestCase):

@@ -89,9 +89,8 @@ public:
     {
         auto result = getOperation().walk([&](Operation* op) {
             bool collective = isa<SyncAllOp, BarrierAllOp>(op);
-            if (auto signal = dyn_cast<SignalOp>(op)) {
-                if (signal.getOp() == SignalKind::ADD)
-                    getOperation()->setAttr("tla_dist.signal_add", UnitAttr::get(&getContext()));
+            if (isa<SignalOp>(op)) {
+                getOperation()->setAttr("tla_dist.sync_resources", UnitAttr::get(&getContext()));
             }
             if (!collective)
                 return WalkResult::advance();
@@ -107,7 +106,17 @@ public:
             if (!core || core.getFuncCoreType() == hivm::TFuncCoreType::AIC ||
                 (transport == SyncTransport::AUTO && core.getFuncCoreType() != hivm::TFuncCoreType::AIV))
                 return fail("AUTO requires a single AIV entry; AIC participation is unsupported");
-            if (transport == SyncTransport::MTE) {
+            unsigned mask = 0;
+            if (auto old = getOperation()->getAttrOfType<IntegerAttr>("tla_dist.collective_transports"))
+                mask = old.getInt();
+            mask |= 1U << static_cast<unsigned>(transport);
+            getOperation()->setAttr(
+                "tla_dist.collective_transports", IntegerAttr::get(IntegerType::get(&getContext(), 32), mask));
+            if (transport == SyncTransport::AUTO || transport == SyncTransport::RDMA)
+                getOperation()->setAttr("tla_dist.sync_resources", UnitAttr::get(&getContext()));
+            if (transport == SyncTransport::UDMA)
+                function->setAttr("tla_dist.udma_state_abi", IntegerAttr::get(IntegerType::get(&getContext(), 32), 1));
+            if (transport != SyncTransport::AUTO) {
                 getOperation()->setAttr("tla_dist.mte_world_sync", UnitAttr::get(&getContext()));
                 if (core.getFuncCoreType() == hivm::TFuncCoreType::MIX)
                     getOperation()->setAttr("tla_dist.mte_mixed_sync", UnitAttr::get(&getContext()));
@@ -125,12 +134,30 @@ public:
                         return fail("collective loop bounds and step must be uniform across local AIVs");
                 }
             }
-            if (cast<SyncTransportAttr>(op->getAttr("transport")).getValue() == SyncTransport::AUTO)
+            if (transport == SyncTransport::AUTO ||
+                ((transport == SyncTransport::RDMA || transport == SyncTransport::UDMA) &&
+                 core.getFuncCoreType() == hivm::TFuncCoreType::AIV))
                 getOperation()->setAttr("tla_dist.single_mix_aiv", UnitAttr::get(&getContext()));
             return WalkResult::advance();
         });
         if (result.wasInterrupted())
             signalPassFailure();
+    }
+};
+class AppendSyncStatePass final : public PassWrapper<AppendSyncStatePass, OperationPass<ModuleOp>> {
+public:
+    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(AppendSyncStatePass)
+    StringRef getArgument() const override { return "tla_dist-append-sync-state"; }
+    void runOnOperation() override
+    {
+        for (auto function : getOperation().getOps<func::FuncOp>()) {
+            if (!function->hasAttr("tla_dist.udma_state_abi") || function.isDeclaration())
+                continue;
+            unsigned tail = function.getNumArguments();
+            function.insertArgument(
+                tail, IntegerType::get(&getContext(), 64), DictionaryAttr::get(&getContext()), function.getLoc());
+            function.setArgAttr(tail, "tla_dist.udma_state", UnitAttr::get(&getContext()));
+        }
     }
 };
 class FinalizeSyncMetadataPass final : public PassWrapper<FinalizeSyncMetadataPass, OperationPass<ModuleOp>> {
@@ -140,11 +167,11 @@ public:
     void runOnOperation() override
     {
         auto module = getOperation();
-        if (module->hasAttr("tla_dist.signal_add")) {
+        if (module->hasAttr("tla_dist.sync_resources")) {
             for (StringRef key : {"tla.ub_static_bytes", "tla.ub_dynamic_base"}) {
                 auto size = module->getAttrOfType<IntegerAttr>(key);
                 if (size && size.getInt() > userUbLimit) {
-                    module.emitOpError("signal ADD reserves SHMEM scratch; user UB exceeds 188 KiB");
+                    module.emitOpError("SHMEM synchronization resources reserve scratch; user UB exceeds 188 KiB");
                     signalPassFailure();
                     return;
                 }
@@ -154,7 +181,7 @@ public:
                 "tla.ub_programmable_bytes", IntegerAttr::get(
                                                  IntegerType::get(&getContext(), 64),
                                                  budget ? std::min(budget.getInt(), userUbLimit) : userUbLimit));
-            module->setAttr("tla_dist.signal_resource_abi", IntegerAttr::get(IntegerType::get(&getContext(), 32), 1));
+            module->setAttr("tla_dist.sync_resource_abi", IntegerAttr::get(IntegerType::get(&getContext(), 32), 2));
         }
         if (!module->hasAttr("tla_dist.single_mix_aiv"))
             return;
@@ -190,5 +217,6 @@ public:
 };
 } // namespace
 std::unique_ptr<Pass> createValidateSyncContractPass() { return std::make_unique<ValidateSyncContractPass>(); }
+std::unique_ptr<Pass> createAppendSyncStatePass() { return std::make_unique<AppendSyncStatePass>(); }
 std::unique_ptr<Pass> createFinalizeSyncMetadataPass() { return std::make_unique<FinalizeSyncMetadataPass>(); }
 } // namespace tla_dist

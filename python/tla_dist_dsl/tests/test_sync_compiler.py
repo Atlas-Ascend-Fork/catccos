@@ -65,7 +65,7 @@ def test_typed_wait_kernel_links(tmp_path, dtype):
     assert "tla_dist_wait_" in artifact.artifacts.LLVM
 
 
-@pytest.mark.parametrize("transport", [SyncTransport.AUTO, SyncTransport.MTE])
+@pytest.mark.parametrize("transport", [SyncTransport.AUTO, SyncTransport.MTE, SyncTransport.RDMA, SyncTransport.UDMA])
 @pytest.mark.parametrize("barrier", [False, True])
 def test_collective_kernel_links(tmp_path, transport, barrier):
     artifact = compile_kernel(tmp_path, collective_kernel, (transport, barrier))
@@ -73,9 +73,19 @@ def test_collective_kernel_links(tmp_path, transport, barrier):
     assert artifact.kernel_binary_path.is_file()
     assert ("tla_dist_barrier_all_" if barrier else "tla_dist_sync_all_") + transport.value in text
     metadata = json.loads((artifact.kernel_binary_path.parent / "manifest.json").read_text())["runtime_metadata"]
-    assert metadata["kernel_mode"] == ("mix_aiv_1_0" if transport is SyncTransport.AUTO else "aiv_mte_sync")
+    assert metadata["kernel_mode"] == ("aiv_mte_sync" if transport is SyncTransport.MTE else "mix_aiv_1_0")
     assert metadata["aiv_subblock_count"] == 1
-    if transport is SyncTransport.AUTO:
+    assert metadata["collective_transports"] == [transport.value]
+    assert metadata["sync_state_abi"] == (1 if transport is SyncTransport.UDMA else 0)
+    assert metadata["sync_state_tail_bytes"] == (8 if transport is SyncTransport.UDMA else 0)
+    if transport is SyncTransport.UDMA:
+        from catccos.tla_dist._sync_binding import SyncExecutionArgs
+
+        assert isinstance(artifact.execution_args, SyncExecutionArgs)
+        assert not artifact.execution_args.kernel_abi.arguments
+        assert "tla_dist.udma_state" in text
+
+    if transport is not SyncTransport.MTE:
         assert "hivm.core_ratio<0, 1>" in text and "_mix_aiv" in text and "_mix_aic" not in text
     # Fresh/disk/in-memory restoration retains the actual logical mode and ABI.
     mtime = artifact.kernel_binary_path.stat().st_mtime_ns
@@ -85,6 +95,10 @@ def test_collective_kernel_links(tmp_path, transport, barrier):
     assert disk.kernel_binary_path.stat().st_mtime_ns == mtime
     assert disk.kernel_mode == memory.kernel_mode == artifact.kernel_mode
     assert disk.jit_module.entrypoint == memory.jit_module.entrypoint == artifact.jit_module.entrypoint
+    if transport is SyncTransport.UDMA:
+        assert isinstance(disk.execution_args, SyncExecutionArgs) and isinstance(
+            memory.execution_args, SyncExecutionArgs
+        )
 
 
 @pytest.mark.parametrize("op", list(SignalOp))
@@ -93,9 +107,8 @@ def test_signal_kernel_links(tmp_path, op):
     assert artifact.kernel_binary_path.is_file()
     text = artifact.artifacts.LLVM
     assert "tla_dist_signal_i32" in text
-    assert ("tla_dist.signal_resource_abi" in text) == (op is SignalOp.ADD)
-    if op is SignalOp.ADD:
-        assert "tla.ub_programmable_bytes = 192512" in text
+    assert "tla_dist.sync_resource_abi" in text
+    assert "tla.ub_programmable_bytes = 192512" in text
 
 
 @pytest.mark.parametrize("attribute", ["7 : i32", "0 : i64", '"ge"'])
@@ -106,7 +119,7 @@ def test_closed_compare_ir_rejected(tmp_path, attribute):
     assert result.returncode != 0 and "cmp" in result.stderr
 
 
-@pytest.mark.parametrize("code", [2, 3, 4, 5])
+@pytest.mark.parametrize("code", [4, 5])
 def test_transport_ir_unsupported(tmp_path, code):
     text = collective_kernel.dump_mlir(type_args=(SyncTransport.MTE, False))
     assert "transport = 1 : i32" in text
@@ -153,7 +166,7 @@ def test_unsigned_literal_native_parse(tmp_path, dtype, value):
 
 
 @pytest.mark.parametrize("op", list(SignalOp))
-def test_only_add_restricts_user_ub(tmp_path, op):
+def test_signal_resources_restrict_user_ub(tmp_path, op):
     @tla.kernel
     def kernel(counter: tla.Tensor):
         ptr = tla.allocate((188 * 1024 + 32) // 4, tla.Int32, tla.AddressSpace.ub, 32)
@@ -170,11 +183,7 @@ def test_only_add_restricts_user_ub(tmp_path, op):
             tla_dist.signal(counter, 1, peer=0, op=op)
 
     result = lower(tmp_path, kernel.dump_mlir(type_args=(slot(),)))
-    if op is SignalOp.ADD:
-        assert result.returncode != 0 and "188 KiB" in result.stderr
-    else:
-        assert result.returncode == 0, result.stderr
-        assert "tla_dist.signal_resource_abi" not in result.stdout
+    assert result.returncode != 0 and "188 KiB" in result.stderr
 
 
 def test_other_event_zero_direction_remains_legal(tmp_path):

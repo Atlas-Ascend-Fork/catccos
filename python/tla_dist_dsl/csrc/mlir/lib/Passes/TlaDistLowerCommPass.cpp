@@ -510,8 +510,38 @@ public:
         std::string name;
         if (isa<SyncAllOp, BarrierAllOp>(op)) {
             auto transport = cast<SyncTransportAttr>(op->getAttr("transport")).getValue();
-            name = std::string(isa<SyncAllOp>(op) ? "tla_dist_sync_all_" : "tla_dist_barrier_all_") +
-                   (transport == SyncTransport::AUTO ? "auto" : "mte");
+            StringRef suffix;
+            switch (transport) {
+                case SyncTransport::AUTO:
+                    suffix = "auto";
+                    break;
+                case SyncTransport::MTE:
+                    suffix = "mte";
+                    break;
+                case SyncTransport::RDMA:
+                    suffix = "rdma";
+                    break;
+                case SyncTransport::UDMA:
+                    suffix = "udma";
+                    break;
+                default:
+                    return op->emitOpError("unsupported collective transport"), failure();
+            }
+            name = std::string(isa<SyncAllOp>(op) ? "tla_dist_sync_all_" : "tla_dist_barrier_all_") + suffix.str();
+            if (transport == SyncTransport::UDMA) {
+                auto function = op->getParentOfType<func::FuncOp>();
+                Value state;
+                for (unsigned index = 0; index < function.getNumArguments(); ++index)
+                    if (function.getArgAttr(index, "tla_dist.udma_state")) {
+                        if (state || index + 1 != function.getNumArguments() ||
+                            !function.getArgument(index).getType().isSignlessInteger(64))
+                            return op->emitOpError("invalid internal UDMA state tail ABI"), failure();
+                        state = function.getArgument(index);
+                    }
+                if (!state)
+                    return op->emitOpError("missing internal UDMA state argument"), failure();
+                args.push_back(state);
+            }
         } else if (auto signal = dyn_cast<SignalOp>(op)) {
             auto address = materializeSlotAddress(op, signal.getFlag(), rewriter, cache);
             if (failed(address))
@@ -628,15 +658,14 @@ public:
 
     void runOnOperation() override
     {
-        bool add = false, conflict = false;
-        getOperation().walk([&](SignalOp op) { add |= op.getOp() == SignalKind::ADD; });
+        bool add = getOperation()->hasAttr("tla_dist.sync_resources"), conflict = false;
         if (add) {
             getOperation().walk([&](::tla::FlagOp flag) {
                 auto src = flag->getAttrOfType<::tla::PipeAttr>("src_pipe");
                 auto dst = flag->getAttrOfType<::tla::PipeAttr>("dst_pipe");
                 if (flag.getId() == 0 && src && dst && src.getPipe() == ::Pipe::scalar &&
                     dst.getPipe() == ::Pipe::mte3) {
-                    flag.emitOpError("signal ADD reserves S->MTE3 event 0");
+                    flag.emitOpError("SHMEM synchronization reserves S->MTE3 event 0");
                     conflict = true;
                 }
             });
@@ -650,7 +679,7 @@ public:
                 auto pipe = op->getAttrOfType<StringAttr>("wqe_pipe");
                 if (id && id.getInt() == 0 &&
                     (transport == "rdma" || (copy && transport == "udma" && (!pipe || pipe.getValue() == "mte3")))) {
-                    op->emitOpError("signal ADD conflicts with communication S->MTE3 event 0");
+                    op->emitOpError("SHMEM synchronization conflicts with communication S->MTE3 event 0");
                     conflict = true;
                 }
             });
@@ -666,8 +695,8 @@ public:
         unsigned nextName = 0;
         if (add) {
             Operation* anchor = nullptr;
-            getOperation().walk([&](SignalOp op) {
-                if (!anchor)
+            getOperation().walk([&](Operation* op) {
+                if (!anchor && isa<SignalOp, SyncAllOp, BarrierAllOp>(op))
                     anchor = op;
             });
             std::string name = "__tla_dist_signal_add";

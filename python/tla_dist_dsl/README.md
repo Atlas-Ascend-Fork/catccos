@@ -64,40 +64,56 @@ The synchronization enums are ordinary `Enum` classes in `tla_dist.params`:
 `SyncTransport.AUTO/MTE/RDMA/UDMA/SDMA`, `SignalOp.SET/ADD`, and
 `CompareOp.EQ/NE/GT/GE/LT/LE`. These APIs require exact members; strings,
 integers and `CopyTransport` members are rejected. Existing `CopyParams`
-string compatibility remains available. Only AUTO and MTE collectives are
-implemented: RDMA is deferred, and UDMA/SDMA lack a public collective protocol.
-Unsupported members raise a compile-time diagnostic; they never select AUTO.
+string compatibility remains available. AUTO, MTE, RDMA and UDMA select
+independent collective routes. SDMA is reserved and raises a compile-time
+diagnostic; an explicit transport never falls back to AUTO or changes SHMEM
+topology.
 
-AUTO calls standard `aclshmem_sync_all` / `aclshmem_barrier_all`. It requires
-one real AIV side of a `MIX_AIV_1_0` kernel, with no AIC entry. The compiler
-preserves its structured mode, logical entrypoint, single mixed-AIV normal or
-icache template, cache restoration and explicit metadata-based binary loading.
-MTE selects public `aclshmemx_sync_vec_all`; its barrier performs local
-PIPE_ALL/cache completion, vector sync, flat-AIV0 public quiet, then vector
-sync again. MTE also works in the AIV side of a real MIX kernel, without
-waiting for AIC. All WORLD PEs and actual AIVs must enter in the same order;
-dynamic branches/while and loop bounds not provably uniform across local
-AIVs are rejected. WORLD peers must use the same loop trip count. Every collective launch checks physical residency; AUTO and real
-MIX use batch scheduling and the actual core ratio. Pure MTE retains VECTOR
-loading and ordinary scheduling. Ordinary kernels are not changed by this bridge.
+AUTO calls standard `aclshmem_sync_all` / `aclshmem_barrier_all` on one real
+AIV side of `MIX_AIV_1_0`, with no AIC entry. MTE calls public vector sync;
+its barrier completes each participating AIV's local PIPE_ALL/cache work,
+then vector sync, without completing another engine's requests. RDMA uses
+public ROCE sync/barrier with local AIV rendezvous; its barrier drains all
+configured RDMA QPs. UDMA uses public uint64 atomic SET and typed GE wait in
+a dissemination protocol. Its barrier first quiets the default UDMA QP/shared
+jetty group; nondefault UDMA QPs require their matching quiet. The public UDMA
+SET may incidentally drain QP0, which is not a general sync completion promise.
 
-The current sync topology requires every WORLD peer to be MTE reachable;
-signal requires its target to be MTE reachable. Extra RoCE/SDMA bits are allowed
-for sync/signal, whose direct paths use MTE, but are rejected for barrier
-because public quiet would also poll those completion paths. MTE+UDMA is
-supported, with one serial owner of default QP/CQ completion; nondefault QPs
-need explicit matching quiet. This bounded read-only topology adapter checks
-the pinned SHMEM state version and build-time header hashes. It never changes
-shared topology. RDMA/cross-server synchronization validation is deferred.
+All WORLD PEs and actual AIVs enter in the same order. Dynamic if/while and
+loop bounds not provably uniform among local AIVs are rejected; matching WORLD
+trip counts remain the caller's contract. Explicit transports also work in
+the AIV region of a real MIX kernel, without waiting for AIC work. Every
+collective launch checks physical residency; hardware AIV rendezvous uses
+batch scheduling and the actual ratio. Pure MTE retains VECTOR loading and
+ordinary scheduling. Shared WORLD and QP/CQ access must not overlap illegally;
+same-stream order or explicit events may enforce the existing SHMEM contract.
 
-Signal/wait accept only a linear symmetric GM descriptor with logical shape
-`(1,)` or `(1,1)`; base, storage offset and tile coordinates are retained.
-Signal ADD uses a fixed SHMEM resource ABI. `ShmemRuntime.initialize()` calls
-the public MTE setter with UB offset 192 KiB, size 16 KiB, event 0, and finalizes
-on failure. External Host initialization must configure the same values.
-Only kernels containing ADD reserve the S→MTE3 event 0 direction and limit
-user UB to 188 KiB; explicit conflicts and static/dynamic overflows are
-rejected. SET, wait and collectives do not acquire that ADD-specific UB cap.
+`ShmemRuntime` owns an independent symmetric UDMA arena with a persistent
+uint64 epoch and one 64-byte slot per dissemination round. Initialization
+collectively allocates and zeroes it before user allocations. An internal i64
+physical tail passes its current address; public signatures and descriptor
+packing stay unchanged. Fresh, disk and memory cache retain only the state
+ABI, never an arena address. Every UDMA launch resolves the live context and
+SHMEM instance; unregistered external initialization is rejected. The caller
+must finish related asynchronous work before finalize. Loaded collective
+handles are rejected after an ACL context switch; create a new compiled
+function in the current context. No per-launch Host wait is introduced.
+
+The bounded read-only capability adapter checks peer topology, the pinned
+SHMEM state version and build-time header hashes. Explicit arrival traffic
+uses the selected engine. Signal SET uses MTE when available, or owner-only
+RoCE; ADD requires MTE. RDMA compilation is supported independently of this
+machine's optional copy-backend configuration. RDMA/cross-server device
+validation remains deferred.
+
+Signal/wait accept only linear symmetric GM slots of shape `(1,)` or `(1,1)`;
+base, storage offset and tile coordinates are retained. AUTO, explicit RDMA,
+and signal SET/ADD share the fixed UB offset192 KiB/size16 KiB/event0 resource
+ABI. Initialization uses the public MTE and RDMA setters. These kernels reserve
+S→MTE3 event0 and limit user UB to188 KiB; explicit conflicts and static/dynamic
+overflows are rejected. Pure MTE/UDMA collectives and wait-only kernels do not
+acquire that cap. External initialization must configure the shared scratch
+for the public standard/ROCE signal paths.
 
 `barrier_all()` keeps its old call syntax with corrected completion semantics.
 Code needing the previous arrival-only behavior should call

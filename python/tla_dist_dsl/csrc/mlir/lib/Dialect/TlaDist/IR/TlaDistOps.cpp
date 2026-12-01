@@ -75,11 +75,8 @@ mlir::LogicalResult verifyCollective(mlir::Operation* op, tla_dist::SyncTranspor
 {
     if (!op->getParentOfType<::tla::VectorOp>() || op->getParentOfType<::tla::VecFuncOp>())
         return op->emitOpError("requires the scalar body of tla.vector");
-    if (transport == tla_dist::SyncTransport::RDMA)
-        return op->emitOpError("rdma collectives are deferred in this build");
-    if (transport != tla_dist::SyncTransport::AUTO && transport != tla_dist::SyncTransport::MTE)
-        return op->emitOpError() << (transport == tla_dist::SyncTransport::UDMA ? "udma" : "sdma")
-                                 << " has no public collective protocol";
+    if (transport == tla_dist::SyncTransport::SDMA)
+        return op->emitOpError("sdma collective transport is reserved and not implemented");
     return mlir::success();
 }
 } // namespace

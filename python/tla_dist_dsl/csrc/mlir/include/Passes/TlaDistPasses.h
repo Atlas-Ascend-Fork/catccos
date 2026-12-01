@@ -21,6 +21,7 @@ std::unique_ptr<mlir::Pass> createLowerShmemPtrPass();
 std::unique_ptr<mlir::Pass> createPrepareCommFlagsPass();
 std::unique_ptr<mlir::Pass> createLowerCommPass();
 std::unique_ptr<mlir::Pass> createValidateSyncContractPass();
+std::unique_ptr<mlir::Pass> createAppendSyncStatePass();
 std::unique_ptr<mlir::Pass> createFinalizeSyncMetadataPass();
 void registerTlaDistPasses();
 void buildTlaDistPipeline(mlir::OpPassManager& manager);

@@ -306,67 +306,154 @@ CATLASS_DEVICE __gm__ aclshmem_device_host_state_t* tlaDistCheckedState()
     }
     return state;
 }
-CATLASS_DEVICE bool tlaDistPeerAllowed(__gm__ aclshmem_device_host_state_t* state, int peer, bool barrier = false)
+using TlaDistRoute = tla_dist_sync::Route;
+CATLASS_DEVICE bool tlaDistCheckWorld(__gm__ aclshmem_device_host_state_t* state, TlaDistRoute route)
 {
-    if (peer < 0 || peer >= state->npes)
-        return false;
-    auto topo = state->topo_list[peer];
-    return tla_dist_sync::peerRouteAllowed(
-        topo & ACLSHMEM_TRANSPORT_MTE, state->p2p_device_heap_base[peer] != nullptr, topo & ACLSHMEM_TRANSPORT_ROCE,
-        topo & ACLSHMEM_TRANSPORT_SDMA, barrier);
-}
-CATLASS_DEVICE void tlaDistCheckWorld(bool barrier = false)
-{
-    auto* state = tlaDistCheckedState();
     if (!state)
-        return;
+        return false;
     for (int peer = 0; peer < state->npes; ++peer) {
-        if (peer != state->mype && !tlaDistPeerAllowed(state, peer, barrier)) {
+        if (peer == state->mype)
+            continue;
+        auto topo = state->topo_list[peer];
+        bool reachable = tla_dist_sync::routeAllowed(
+            topo & ACLSHMEM_TRANSPORT_MTE, state->p2p_device_heap_base[peer] != nullptr, topo & ACLSHMEM_TRANSPORT_ROCE,
+            topo & ACLSHMEM_TRANSPORT_UDMA, route);
+        if (!reachable) {
             trap();
-            return;
+            return false;
         }
     }
+    return true;
+}
+CATLASS_DEVICE bool tlaDistResources(__gm__ aclshmem_device_host_state_t* state, bool mte)
+{
+    auto config = mte ? state->mte_config : state->rdma_config;
+    if (!tla_dist_sync::resourcesAllowed(config.aclshmem_ub, config.ub_size, config.sync_id)) {
+        trap();
+        return false;
+    }
+    return true;
 }
 CATLASS_DEVICE void tlaDistCompleteLocal()
 {
     AscendC::PipeBarrier<PIPE_ALL>();
     dcci_entire_cache();
 }
+CATLASS_DEVICE void tlaDistLocalSync()
+{
+#ifdef __CCE_AICORE_ENABLE_MIX__
+    AscendC::SyncAll<true>();
+#else
+    // RDMA/UDMA callers are promoted to single-side MIX or keep a real MIX.
+    // Their local rendezvous cannot fall back to a different engine protocol.
+    trap();
+#endif
+}
 [aicore] __attribute__((always_inline, convergent)) void tla_dist_sync_all_auto()
 {
-    tlaDistCheckWorld();
-    aclshmem_sync_all();
+    auto* state = tlaDistCheckedState();
+    if (tlaDistCheckWorld(state, TlaDistRoute::Standard) && tlaDistResources(state, false))
+        aclshmem_sync_all();
 }
 [aicore] __attribute__((always_inline, convergent)) void tla_dist_sync_all_mte()
 {
-    tlaDistCheckWorld();
-    aclshmemx_sync_vec_all();
+    if (tlaDistCheckWorld(tlaDistCheckedState(), TlaDistRoute::Mte))
+        aclshmemx_sync_vec_all();
 }
 [aicore] __attribute__((always_inline, convergent)) void tla_dist_barrier_all_auto()
 {
-    tlaDistCheckWorld(true);
+    auto* state = tlaDistCheckedState();
+    if (!tlaDistCheckWorld(state, TlaDistRoute::Standard) || !tlaDistResources(state, false))
+        return;
     tlaDistCompleteLocal();
     aclshmem_barrier_all();
 }
 [aicore] __attribute__((always_inline, convergent)) void tla_dist_barrier_all_mte()
 {
-    tlaDistCheckWorld(true);
+    if (!tlaDistCheckWorld(tlaDistCheckedState(), TlaDistRoute::Mte))
+        return;
     tlaDistCompleteLocal();
     aclshmemx_sync_vec_all();
-    if (AscendC::GetBlockIdx() == 0)
-        aclshmem_quiet();
-    aclshmemx_sync_vec_all();
+}
+CATLASS_DEVICE void tlaDistRoce(bool barrier)
+{
+    auto* state = tlaDistCheckedState();
+    if (!tlaDistCheckWorld(state, TlaDistRoute::Roce) || !tlaDistResources(state, false))
+        return;
+    tlaDistCompleteLocal();
+    tlaDistLocalSync();
+    if (AscendC::GetBlockIdx() == 0) {
+        auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(state->rdma_config.aclshmem_ub);
+        if (barrier)
+            aclshmemx_roce_barrier_all(scratch, state->rdma_config.sync_id);
+        else
+            aclshmemx_roce_sync_all(scratch, state->rdma_config.sync_id);
+    }
+    tlaDistLocalSync();
+    dcci_entire_cache();
+}
+[aicore] __attribute__((always_inline, convergent)) void tla_dist_sync_all_rdma() { tlaDistRoce(false); }
+[aicore] __attribute__((always_inline, convergent)) void tla_dist_barrier_all_rdma() { tlaDistRoce(true); }
+CATLASS_DEVICE void tlaDistUdma(uint64_t address, bool barrier)
+{
+    auto* state = tlaDistCheckedState();
+    if (!tlaDistCheckWorld(state, TlaDistRoute::Udma))
+        return;
+    if (!address || address % 64) {
+        trap();
+        return;
+    }
+    tlaDistCompleteLocal();
+    tlaDistLocalSync();
+    if (AscendC::GetBlockIdx() == 0) {
+        auto* arena = reinterpret_cast<__gm__ uint64_t*>(address);
+        uint64_t epoch = *reinterpret_cast<__gm__ volatile uint64_t*>(arena);
+        if (epoch == UINT64_MAX) {
+            trap();
+            return;
+        }
+        ++epoch;
+        AscendC::GlobalTensor<uint64_t> epochWord;
+        epochWord.SetGlobalBuffer(arena);
+        epochWord.SetValue(0, epoch);
+        AscendC::DataCacheCleanAndInvalid<
+            uint64_t, AscendC::CacheLine::SINGLE_CACHE_LINE, AscendC::DcciDst::CACHELINE_OUT>(epochWord);
+        if (barrier)
+            for (int peer = 0; peer < state->npes; ++peer)
+                if (peer != state->mype)
+                    aclshmemx_udma_quiet(peer);
+        unsigned round = 0;
+        for (uint32_t distance = 1; distance < static_cast<uint32_t>(state->npes); distance <<= 1, ++round) {
+            auto* slot = arena + 8 * (1 + round);
+            int peer = (static_cast<uint32_t>(state->mype) + distance) % state->npes;
+            aclshmemx_udma_atomic_set<uint64_t>(slot, epoch, peer);
+            aclshmem_uint64_wait_until(slot, ACLSHMEM_CMP_GE, epoch);
+        }
+    }
+    tlaDistLocalSync();
+    dcci_entire_cache();
+}
+[aicore] __attribute__((always_inline, convergent)) void tla_dist_sync_all_udma(uint64_t state)
+{
+    tlaDistUdma(state, false);
+}
+[aicore] __attribute__((always_inline, convergent)) void tla_dist_barrier_all_udma(uint64_t state)
+{
+    tlaDistUdma(state, true);
 }
 [aicore] __attribute__((always_inline, convergent)) void tla_dist_signal_i32(
     uint64_t addr, int32_t value, int32_t op, int32_t peer)
 {
     auto* state = tlaDistCheckedState();
-    if (!state || !tlaDistPeerAllowed(state, peer)) {
+    if (!state || peer < 0 || peer >= state->npes) {
         trap();
         return;
     }
-    if (op == 1 && !tla_dist_sync::addResourcesAllowed(
-                       state->mte_config.aclshmem_ub, state->mte_config.ub_size, state->mte_config.sync_id)) {
+    auto topo = state->topo_list[peer];
+    if (!tla_dist_sync::signalAllowed(
+            topo & ACLSHMEM_TRANSPORT_MTE, state->p2p_device_heap_base[peer] != nullptr, topo & ACLSHMEM_TRANSPORT_ROCE,
+            op == 1, AscendC::GetBlockIdx() == 0) ||
+        !tlaDistResources(state, op == 1)) {
         trap();
         return;
     }

@@ -157,14 +157,14 @@ def test_transport_requires_exact_enum(bad):
         kernel.dump_mlir(type_args=())
 
 
-@pytest.mark.parametrize("transport", [SyncTransport.RDMA, SyncTransport.UDMA, SyncTransport.SDMA])
+@pytest.mark.parametrize("transport", [SyncTransport.SDMA])
 def test_transport_unsupported(transport):
     @tla.kernel
     def kernel():
         with tla.vector():
             tla_dist.barrier_all(transport)
 
-    with pytest.raises(TlaLoweringError, match="deferred|no public collective"):
+    with pytest.raises(TlaLoweringError, match="reserved and not implemented"):
         kernel.dump_mlir(type_args=())
 
 
