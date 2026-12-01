@@ -658,14 +658,58 @@ public:
 
     void runOnOperation() override
     {
-        bool add = getOperation()->hasAttr("tla_dist.sync_resources"), conflict = false;
-        if (add) {
+        using Directions = std::set<std::pair<::Pipe, ::Pipe>>;
+        DenseMap<Operation*, Directions> functionDirections;
+        auto reserveRoce = [&](Directions& directions) {
+            directions.emplace(::Pipe::scalar, ::Pipe::mte3);
+            directions.emplace(::Pipe::mte3, ::Pipe::scalar);
+#if TLA_DIST_RDMA_BACKEND_HNS_1825
+            directions.emplace(::Pipe::mte2, ::Pipe::scalar);
+#endif
+        };
+        getOperation().walk([&](Operation* op) {
+            if (!isa<SignalOp, SyncAllOp, BarrierAllOp>(op))
+                return;
+            auto& directions = functionDirections[op->getParentOfType<func::FuncOp>().getOperation()];
+            if (auto signal = dyn_cast<SignalOp>(op)) {
+                if (signal.getOp() == SignalKind::SET)
+                    reserveRoce(directions);
+                else
+                    directions.emplace(::Pipe::scalar, ::Pipe::mte3);
+            } else if (isa<SyncAllOp, BarrierAllOp>(op)) {
+                auto transport = cast<SyncTransportAttr>(op->getAttr("transport")).getValue();
+                if (transport == SyncTransport::AUTO || transport == SyncTransport::RDMA)
+                    reserveRoce(directions);
+            }
+        });
+        Directions syncDirections;
+        for (auto& entry : functionDirections)
+            syncDirections.insert(entry.second.begin(), entry.second.end());
+        auto directionsFor = [&](Operation* op) -> const Directions& {
+            static const Directions empty;
+            auto function = op->getParentOfType<func::FuncOp>();
+            auto found = functionDirections.find(function.getOperation());
+            return found == functionDirections.end() ? empty : found->second;
+        };
+        bool conflict = false;
+        if (!syncDirections.empty()) {
             getOperation().walk([&](::tla::FlagOp flag) {
+                // MIX splitting can retain an unused AIC declaration in AIV.
+                // Only actual uses in this resource-bearing function conflict.
+                bool used = !flag.getFlag().use_empty();
+                if (!used) {
+                    flag->getParentOfType<func::FuncOp>().walk([&](Operation* op) {
+                        if (isa<::tla::SetFlagOp, ::tla::WaitFlagOp>(op)) {
+                            auto name = op->getAttrOfType<StringAttr>("flag");
+                            used |= name && name.getValue() == flag.getName();
+                        }
+                    });
+                }
                 auto src = flag->getAttrOfType<::tla::PipeAttr>("src_pipe");
                 auto dst = flag->getAttrOfType<::tla::PipeAttr>("dst_pipe");
-                if (flag.getId() == 0 && src && dst && src.getPipe() == ::Pipe::scalar &&
-                    dst.getPipe() == ::Pipe::mte3) {
-                    flag.emitOpError("SHMEM synchronization reserves S->MTE3 event 0");
+                if (used && flag.getId() == 0 && src && dst &&
+                    directionsFor(flag).count({src.getPipe(), dst.getPipe()})) {
+                    flag.emitOpError("SHMEM synchronization reserves event 0 for this pipe direction");
                     conflict = true;
                 }
             });
@@ -674,12 +718,14 @@ public:
                 auto quiet = dyn_cast<QuietOp>(op);
                 if (!copy && !quiet)
                     return;
+                if (directionsFor(op).empty())
+                    return;
                 auto id = copy ? copy.getEventIdAttr() : quiet.getEventIdAttr();
                 auto transport = copy ? copy.getTransport() : quiet.getTransport();
                 auto pipe = op->getAttrOfType<StringAttr>("wqe_pipe");
                 if (id && id.getInt() == 0 &&
                     (transport == "rdma" || (copy && transport == "udma" && (!pipe || pipe.getValue() == "mte3")))) {
-                    op->emitOpError("SHMEM synchronization conflicts with communication S->MTE3 event 0");
+                    op->emitOpError("SHMEM synchronization conflicts with communication event 0");
                     conflict = true;
                 }
             });
@@ -693,21 +739,26 @@ public:
         // Match CATLASS's module-wide allocation scope, deduplicating by pipe pair and id.
         std::set<std::tuple<::Pipe, ::Pipe, int64_t>> reserved;
         unsigned nextName = 0;
-        if (add) {
+        if (!syncDirections.empty()) {
             Operation* anchor = nullptr;
             getOperation().walk([&](Operation* op) {
                 if (!anchor && isa<SignalOp, SyncAllOp, BarrierAllOp>(op))
                     anchor = op;
             });
-            std::string name = "__tla_dist_signal_add";
-            while (!names.insert(name).second)
-                name += "_";
-            OpBuilder builder(anchor);
-            builder.create<::tla::FlagOp>(
-                anchor->getLoc(), ::tla::FlagType::get(&getContext()), name,
-                ::tla::PipeAttr::get(&getContext(), ::Pipe::scalar), ::tla::PipeAttr::get(&getContext(), ::Pipe::mte3),
-                0);
-            reserved.emplace(::Pipe::scalar, ::Pipe::mte3, 0);
+            // ROCE helpers also consume completion tokens on reverse pipe pairs.
+            // Reserve exactly the reachable directions before CATLASS allocates
+            // automatic flags; otherwise an opaque helper can steal a user token.
+            for (auto [src, dst] : syncDirections) {
+                std::string name;
+                do {
+                    name = "__tla_dist_sync_flag_" + std::to_string(nextName++);
+                } while (!names.insert(name).second);
+                OpBuilder builder(anchor);
+                builder.create<::tla::FlagOp>(
+                    anchor->getLoc(), ::tla::FlagType::get(&getContext()), name,
+                    ::tla::PipeAttr::get(&getContext(), src), ::tla::PipeAttr::get(&getContext(), dst), 0);
+                reserved.emplace(src, dst, 0);
+            }
         }
 
         getOperation().walk([&](Operation* op) {

@@ -72,7 +72,7 @@ class BitcodeSelectionTests(unittest.TestCase):
             "SINGLE_MIX_AIV": "mix_aiv_1_0",
             "PAIRED_MTE": {"mix_mte_1_1": 1, "mix_mte_1_2": 2},
             "SYNC_MODES": {"mix_aiv_1_0", "mix_mte_1_1", "mix_mte_1_2"},
-            "RESOURCE_ABI": 2,
+            "RESOURCE_ABI": 3,
             "STATE_ABI": 1,
             "PROTOCOL_ABI": "udma-dissemination-u64-ge-v1",
             "METADATA_ABI": 2,
@@ -255,6 +255,19 @@ class BitcodeSelectionTests(unittest.TestCase):
             second = key()
             mixed.write_bytes(b"changed mixed aiv")
             assert len({initial, second, key()}) == 3
+
+    def test_resource_abi_change_invalidates_cached_event_allocation(self):
+        self.write(self.package / "bc/meta_op.mix_aiv.c310.bc")
+        with self.scope["_catccos_execution_hooks"]():
+
+            def key():
+                return self.execution._cache_key(
+                    compile_option=Runtime("aiv", "aiv.c310"), tlair_mlir='"tla_dist.sync_all"'
+                )
+
+            before = key()
+            self.scope["RESOURCE_ABI"] += 1
+            assert key() != before
 
 
 if __name__ == "__main__":

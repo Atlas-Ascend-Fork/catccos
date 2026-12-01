@@ -343,7 +343,9 @@ def publication(
             layoutTag=tla.arch.RowMajor,
         ),
     )
-    complete = tla.flag("publication_complete", tla.pipes.MTE3, tla.pipes.MTE2, id=2)
+    # Completion must reach the scalar pipe before publishing ready/ack.
+    complete = tla.flag("publication_complete", tla.pipes.MTE3, tla.pipes.SCALAR, id=2)
+    scalar_ready = tla.flag("publication_scalar_ready", tla.pipes.SCALAR, tla.pipes.MTE2, id=2)
     loaded = tla.flag("publication_loaded", tla.pipes.MTE2, tla.pipes.MTE3, id=2)
     layout = tla.make_layout(tla.make_shape(5, 13), tla.make_stride(32, 1), layoutTag=tla.arch.RowMajor)
     if tla.const_expr(mixed):
@@ -379,6 +381,8 @@ def publication(
                     tla.wait_flag(complete)
                 tla_dist.signal(ready, epoch, peer=peer)
                 tla_dist.wait_until(ready, epoch)
+                tla.set_flag(scalar_ready)
+                tla.wait_flag(scalar_ready)
                 tla.copy(scratch, destination)
                 tla.set_flag(loaded)
                 tla.wait_flag(loaded)
@@ -387,6 +391,9 @@ def publication(
                 tla.wait_flag(complete)
                 tla_dist.signal(acknowledged, epoch, peer=peer)
                 tla_dist.wait_until(acknowledged, epoch)
+                # Release the next source read only after scalar slot ownership.
+                tla.set_flag(scalar_ready)
+                tla.wait_flag(scalar_ready)
             tla_dist.sync_all(SyncTransport.MTE)
 
 

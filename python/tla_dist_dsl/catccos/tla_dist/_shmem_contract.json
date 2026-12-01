@@ -1,6 +1,6 @@
 {
   "revision": "3ed85a9ce25b91a2ebfde7f2346d61106e2a91f5",
-  "resource_abi": 2,
+  "resource_abi": 3,
   "mte_offset": 196608,
   "mte_bytes": 16384,
   "mte_event": 0,

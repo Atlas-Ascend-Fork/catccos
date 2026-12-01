@@ -181,7 +181,7 @@ public:
                 "tla.ub_programmable_bytes", IntegerAttr::get(
                                                  IntegerType::get(&getContext(), 64),
                                                  budget ? std::min(budget.getInt(), userUbLimit) : userUbLimit));
-            module->setAttr("tla_dist.sync_resource_abi", IntegerAttr::get(IntegerType::get(&getContext(), 32), 2));
+            module->setAttr("tla_dist.sync_resource_abi", IntegerAttr::get(IntegerType::get(&getContext(), 32), 3));
         }
         if (!module->hasAttr("tla_dist.single_mix_aiv"))
             return;

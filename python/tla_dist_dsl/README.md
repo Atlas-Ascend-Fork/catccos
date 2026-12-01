@@ -109,9 +109,14 @@ validation remains deferred.
 Signal/wait accept only linear symmetric GM slots of shape `(1,)` or `(1,1)`;
 base, storage offset and tile coordinates are retained. AUTO, explicit RDMA,
 and signal SET/ADD share the fixed UB offset192 KiB/size16 KiB/event0 resource
-ABI. Initialization uses the public MTE and RDMA setters. These kernels reserve
-S→MTE3 event0 and limit user UB to188 KiB; explicit conflicts and static/dynamic
-overflows are rejected. Pure MTE/UDMA collectives and wait-only kernels do not
+ABI. Initialization uses the public MTE and RDMA setters. AUTO, explicit RDMA,
+and signal SET reserve event0 on S→MTE3 and MTE3→S; HNS_1825 additionally reserves
+MTE2→S for CQ polling. Signal ADD reserves only S→MTE3 event0. These kernels
+limit user UB to188 KiB; explicit conflicts in the resource-bearing AIV function
+and static/dynamic overflows are rejected. AIC-only explicit flags in a real MIX
+kernel remain independent. Automatic flags use CATLASS's module-wide allocation
+pool and conservatively skip the reserved IDs across both cores.
+Pure MTE/UDMA collectives and wait-only kernels do not
 acquire that cap. External initialization must configure the shared scratch
 for the public standard/ROCE signal paths.
 

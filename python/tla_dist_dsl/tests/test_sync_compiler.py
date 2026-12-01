@@ -9,7 +9,9 @@
 """Native compiler/verifier and actual SDK link tests; separate from CPU mocks."""
 
 import json
+import re
 import subprocess
+from pathlib import Path
 import pytest
 import catccos  # noqa: F401
 
@@ -302,3 +304,106 @@ def test_collective_reserved_event_zero_rejected(tmp_path, transport):
 
     result = lower(tmp_path, kernel.dump_mlir(type_args=()))
     assert result.returncode != 0 and "event 0" in result.stderr
+
+
+EVENT_DIRECTIONS = {
+    "s-mte3": (tla.pipes.SCALAR, tla.pipes.MTE3, "S", "MTE3"),
+    "mte3-s": (tla.pipes.MTE3, tla.pipes.SCALAR, "MTE3", "S"),
+    "mte2-s": (tla.pipes.MTE2, tla.pipes.SCALAR, "MTE2", "S"),
+}
+EVENT_KINDS = ("auto-sync", "auto-barrier", "rdma-sync", "rdma-barrier", "set", "add", "mte", "udma", "wait")
+
+
+def event_contract_kernel(kind, direction, event_id):
+    src, dst, _, _ = EVENT_DIRECTIONS[direction]
+
+    @tla.kernel
+    def kernel(counter: tla.Tensor):
+        event = tla.flag("user_across_shmem", src, dst, id=event_id)
+        with tla.vector():
+            tla.set_flag(event)
+            if tla.const_expr(kind == "auto-sync"):
+                tla_dist.sync_all(SyncTransport.AUTO)
+            elif tla.const_expr(kind == "auto-barrier"):
+                tla_dist.barrier_all(SyncTransport.AUTO)
+            elif tla.const_expr(kind == "rdma-sync"):
+                tla_dist.sync_all(SyncTransport.RDMA)
+            elif tla.const_expr(kind == "rdma-barrier"):
+                tla_dist.barrier_all(SyncTransport.RDMA)
+            elif tla.const_expr(kind == "mte"):
+                tla_dist.sync_all(SyncTransport.MTE)
+            elif tla.const_expr(kind == "udma"):
+                tla_dist.sync_all(SyncTransport.UDMA)
+            elif tla.const_expr(kind == "wait"):
+                tla_dist.wait_until(counter, 1)
+            elif tla.const_expr(kind == "set"):
+                tla_dist.signal(counter, 1, peer=0, op=SignalOp.SET)
+            else:
+                tla_dist.signal(counter, 1, peer=0, op=SignalOp.ADD)
+            tla.wait_flag(event)
+
+    return kernel
+
+
+def compiler_rdma_backend():
+    compiler = resolve_tla_dist_compile()
+    assert compiler is not None
+    return json.loads(Path(str(compiler) + ".json").read_text())["rdma_backend"]
+
+
+@pytest.mark.parametrize("kind", EVENT_KINDS)
+@pytest.mark.parametrize("direction", EVENT_DIRECTIONS)
+@pytest.mark.parametrize("event_id", [-1, 0], ids=["automatic", "explicit-zero"])
+def test_sync_event_direction_contract(tmp_path, kind, direction, event_id):
+    kernel = event_contract_kernel(kind, direction, event_id)
+    result = lower(tmp_path, kernel.dump_mlir(type_args=(slot(),)))
+    roce = kind in ("auto-sync", "auto-barrier", "rdma-sync", "rdma-barrier", "set")
+    reserved = (
+        (direction == "s-mte3" and (roce or kind == "add"))
+        or (direction == "mte3-s" and roce)
+        or (direction == "mte2-s" and roce and compiler_rdma_backend() == "HNS_1825")
+    )
+    if event_id == 0 and reserved:
+        assert result.returncode != 0 and "reserves event 0" in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    _, _, src, dst = EVENT_DIRECTIONS[direction]
+    events = re.findall(
+        rf"hivm\.hir\.(?:set_flag|wait_flag)\[<PIPE_{src}>, <PIPE_{dst}>, <EVENT_ID(\d+)>\]",
+        result.stdout,
+    )
+    assert events == ["1" if reserved else "0"] * 2, result.stdout
+
+
+@pytest.mark.parametrize("direction", EVENT_DIRECTIONS)
+def test_mixed_aic_only_event_zero_remains_legal(tmp_path, direction):
+    from end_to_end import test_sync as common
+    from test_sync_fixture_links import tensor
+
+    src, dst, src_name, dst_name = EVENT_DIRECTIONS[direction]
+
+    @tla.kernel
+    def kernel(lhs: tla.Tensor, rhs: tla.Tensor, product: tla.Tensor):
+        event = tla.flag("aic_only", src, dst, id=0)
+        with tla.cube():
+            tla.set_flag(event)
+        common.cube_work(lhs, rhs, product)
+        with tla.cube():
+            tla.wait_flag(event)
+        with tla.vector():
+            tla_dist.sync_all(SyncTransport.RDMA)
+
+    args = (tensor(tla.Float16, (16, 16)), tensor(tla.Float16, (16, 16)), tensor(tla.Float32, (32, 16)))
+    result = lower(tmp_path, kernel.dump_mlir(type_args=args))
+    assert result.returncode == 0, result.stderr
+    assert "mmad" in result.stdout
+    assert f"hivm.hir.set_flag[<PIPE_{src_name}>, <PIPE_{dst_name}>, <EVENT_ID0>]" in result.stdout
+    assert f"hivm.hir.wait_flag[<PIPE_{src_name}>, <PIPE_{dst_name}>, <EVENT_ID0>]" in result.stdout
+
+
+@pytest.mark.parametrize("kind", ["auto-sync", "rdma-sync"])
+def test_automatic_reverse_event_kernel_links(tmp_path, kind):
+    artifact = compile_kernel(tmp_path, event_contract_kernel(kind, "mte3-s", -1), (slot(),))
+    assert artifact.kernel_binary_path.is_file()
+    assert "hivm.hir.set_flag[<PIPE_MTE3>, <PIPE_S>, <EVENT_ID1>]" in artifact.artifacts.LLVM
+    assert "tla_dist.sync_resource_abi = 3" in artifact.artifacts.LLVM
