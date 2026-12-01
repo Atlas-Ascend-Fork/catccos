@@ -22,6 +22,9 @@ params = import_module(".params", __name__)
 
 __version__ = _version.__version__
 barrier_all = _comm.barrier_all
+sync_all = _comm.sync_all
+signal = _comm.signal
+wait_until = _comm.wait_until
 quiet = _comm.quiet
 remote_copy = _comm.remote_copy
 shmem_ptr = _comm.shmem_ptr
@@ -40,6 +43,9 @@ __all__ = [  # noqa: PLE0604 - the pinned upstream export list is intentional
     "CompileCallable",
     "__version__",
     "barrier_all",
+    "sync_all",
+    "signal",
+    "wait_until",
     "compile",
     "distributed",
     "params",

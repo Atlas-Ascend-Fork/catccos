@@ -24,7 +24,7 @@ def test_matmul_reduce_scatter_emits_communication_ir():
     ir = module["dump_tlair"]()
     copies = [line for line in ir.splitlines() if '"tla_dist.remote_copy"' in line]
     assert copies
-    assert '"tla_dist.barrier_all"' in ir
+    assert '"tla_dist.sync_all"' in ir
     for copy in copies:
         assert "atomic_add" in copy
         assert 'mode = "get"' in copy

@@ -2,9 +2,9 @@
 // RUN: %tla_dist_compile %t.mlir -o - | %filecheck %s --implicit-check-not=tla_dist.
 
 // CHECK-DAG: func.func private @shmem_remote_get_gm_row_major_to_gm_row_major_float
-// CHECK-DAG: func.func private @shmem_barrier_all_vec()
-// CHECK: call @shmem_barrier_all_vec()
+// CHECK-DAG: func.func private @tla_dist_sync_all_mte()
+// CHECK: call @tla_dist_sync_all_mte()
 // CHECK: hivm.hir.set_ctrl true at ctrl[6]
 // CHECK: call @shmem_remote_get_gm_row_major_to_gm_row_major_float(
 // CHECK: hivm.hir.set_ctrl false at ctrl[6]
-// CHECK: call @shmem_barrier_all_vec()
+// CHECK: call @tla_dist_sync_all_mte()

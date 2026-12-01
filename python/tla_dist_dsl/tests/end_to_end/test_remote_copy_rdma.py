@@ -102,11 +102,11 @@ def remote_copy(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Con
         with tla.cube():
             tla.pipe_barrier(tla.pipes.ALL)
     with tla.vector():
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             submit_remote(target, source, peer, control, event_id, params)
             tla_dist.quiet(params, peer=peer, ub_tensor=control, event_id=event_id)
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
 
 
 @tla.kernel
@@ -124,10 +124,10 @@ def multi_qp(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Conste
         shape = tla.make_shape(case.rows, case.columns)
         source = tla.tile_view(src, shape, tla.make_coord(qp, 0))
         target = tla.tile_view(dst, shape, tla.make_coord(qp, 0))
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
         tla_dist.remote_copy(target, source, params, peer=peer, ub_tensor=control, event_id=0)
         tla_dist.quiet(params, peer=peer, ub_tensor=control, event_id=0)
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
 
 
 @tla.kernel
@@ -139,11 +139,11 @@ def remote_copy_ub_offset(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, cas
     source = tla.tile_view(src, shape, tla.make_coord(0, 0))
     target = tla.tile_view(dst, shape, tla.make_coord(0, 0))
     with tla.vector():
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             submit_remote(target, source, peer, control, event_id, params)
             tla_dist.quiet(params, peer=peer, ub_tensor=control, event_id=event_id)
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
 
 
 @tla.jit
@@ -183,7 +183,7 @@ def quiet_observe(
     load = tla.flag("observe_load", tla.pipes.MTE2, tla.pipes.MTE3, id=1)
     store = tla.flag("observe_store", tla.pipes.MTE3, tla.pipes.MTE2, id=1)
     with tla.vector():
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
         for iteration in tla.range(case.rounds):
             if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
                 submit_batch(dst, src, peer, control, event_id, iteration, case, params)
@@ -191,11 +191,11 @@ def quiet_observe(
                 if tla.const_expr(case.mode == "get"):
                     observe_batch(dst, observed, local, load, store, iteration, case)
             # PUT receivers read only after every sender has completed its quiet.
-            tla_dist.barrier_all()
+            tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
             if tla.const_expr(case.mode == "put"):  # noqa: SIM102 - compile-time branch before device predicate
                 if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
                     observe_batch(dst, observed, local, load, store, iteration, case)
-            tla_dist.barrier_all()
+            tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
 
 
 @tla.kernel
@@ -212,13 +212,13 @@ def get_then_put(
     target = tla.tile_view(dst, shape, coord)
     tmp = tla.tile_view(temporary, shape, coord)
     with tla.vector():
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             submit_remote(tmp, source, peer, control, event_id, get_params)
             tla_dist.quiet(get_params, peer=peer, ub_tensor=control, event_id=event_id)
             submit_remote(target, tmp, peer, control, event_id, put_params)
             tla_dist.quiet(put_params, peer=peer, ub_tensor=control, event_id=event_id)
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
 
 
 @tla.kernel
@@ -235,12 +235,12 @@ def mixed_get_put(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.C
     put_src = tla.tile_view(src, shape, put_coord)
     put_dst = tla.tile_view(dst, shape, put_coord)
     with tla.vector():
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             submit_remote(get_dst, get_src, peer, control, event_id, get_params)
             submit_remote(put_dst, put_src, peer, control, event_id, put_params)
             tla_dist.quiet(put_params, peer=peer, ub_tensor=control, event_id=event_id)
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
 
 
 @tla.kernel
@@ -259,11 +259,11 @@ def empty_copy(
     source = tla.make_tensor(src.ptr, layout)
     target = tla.make_tensor(dst.ptr, layout)
     with tla.vector():
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             submit_remote(target, source, peer, control, event_id, params)
             tla_dist.quiet(params, peer=peer, ub_tensor=control, event_id=event_id)
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
 
 
 @tla.kernel
@@ -275,13 +275,13 @@ def repeated_quiet(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.
     source = tla.tile_view(src, shape, tla.make_coord(0, 0))
     target = tla.tile_view(dst, shape, tla.make_coord(0, 0))
     with tla.vector():
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             tla_dist.quiet(params, peer=peer, ub_tensor=control, event_id=event_id)
             submit_remote(target, source, peer, control, event_id, params)
             tla_dist.quiet(params, peer=peer, ub_tensor=control, event_id=event_id)
             tla_dist.quiet(params, peer=peer, ub_tensor=control, event_id=event_id)
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
 
 
 def _tensor(runtime, tensor, dynamic):

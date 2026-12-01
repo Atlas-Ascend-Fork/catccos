@@ -45,7 +45,9 @@ def test_device_symbols_are_catccos_owned() -> None:
     assert "ACLSHMEM_INTERNAL_UB_BUF_START_ADDR" not in gm_to_gm
     assert "DESC_ABI_PARAMS(ub)" in source
     assert "TENSOR_DESC_12(ub)" in source
-    assert "shmem_barrier_all_vec" in source
+    assert "tla_dist_barrier_all_auto" in source
+    assert "aclshmem_barrier_all();" in source
+    assert "aclshmemx_barrier_all_vec();" not in source
     assert "shmem_set_sync_base_addr" not in source
     assert "catccos_shmem" not in source
 

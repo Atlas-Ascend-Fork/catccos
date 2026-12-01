@@ -62,9 +62,17 @@ class BitcodeSelectionTests(unittest.TestCase):
             _resolve_hivm_template_bitcode=None,
             _create_stamped_hivmc_input=None,
             _cache_key=lambda **kwargs: kwargs["tlair_mlir"],
+            _resolve_compile_option_from_metadata=lambda runtime, metadata: runtime,
+            _runtime_metadata_from_manifest=lambda *args, **kwargs: None,
+            _build_hivmc_a5_command=lambda **kwargs: kwargs,
         )
         self.scope = {
             "_execution": self.execution,
+            "SINGLE_MIX_AIV": "mix_aiv_1_0",
+            "PAIRED_MTE": {"mix_mte_1_1": 1, "mix_mte_1_2": 2},
+            "SYNC_MODES": {"mix_aiv_1_0", "mix_mte_1_1", "mix_mte_1_2"},
+            "RESOURCE_ABI": 1,
+            "parse_runtime_metadata": lambda data: SimpleNamespace(**data),
             "__file__": str(self.package / "compiler.py"),
             "Path": Path,
             "os": os,
@@ -197,3 +205,35 @@ class BitcodeSelectionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_single_side_only_uses_mix_aiv_template(self):
+        path = self.write(self.package / "bc/meta_op.mix_aiv.c310.bc")
+        assert self.resolve("mix_aiv_1_0") == path
+
+    def test_single_side_icache_preserves_variant(self):
+        path = self.write(self.package / "bc/meta_op.mix_aiv.icache.c310.bc")
+        runtime = Runtime("mix_aiv_1_0", "aiv.c310")
+        assert self.scope["_resolve_base_bitcode"](runtime, icache_cores=frozenset({"aiv"})) == path
+
+    def test_single_side_missing_template_fails(self):
+        self.write(self.package / "bc/meta_op.aiv.c310.bc")
+        with self.assertRaisesRegex(RuntimeError, "mix_aiv"):
+            self.resolve("mix_aiv_1_0")
+
+    def test_auto_collective_fingerprints_both_mix_aiv_variants(self):
+        bc = self.package / "bc"
+        self.write(bc / "meta_op.aiv.c310.bc")
+        regular = Path(self.write(bc / "meta_op.mix_aiv.c310.bc"))
+        icache = Path(self.write(bc / "meta_op.mix_aiv.icache.c310.bc"))
+
+        def key():
+            with self.scope["_catccos_execution_hooks"]():
+                return self.execution._cache_key(
+                    compile_option=Runtime("aiv", "aiv.c310"), tlair_mlir='"tla_dist.sync_all"'
+                )
+
+        before = key()
+        regular.write_bytes(b"changed")
+        middle = key()
+        icache.write_bytes(b"changed icache")
+        assert len({before, middle, key()}) == 3

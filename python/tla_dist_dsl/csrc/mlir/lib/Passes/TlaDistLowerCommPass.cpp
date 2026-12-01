@@ -469,20 +469,129 @@ public:
     }
 };
 
-class LowerBarrierAllPattern final : public OpRewritePattern<BarrierAllOp> {
-public:
-    explicit LowerBarrierAllPattern(MLIRContext* context) : OpRewritePattern<BarrierAllOp>(context, /*benefit=*/3) {}
+// The slot ABI is an address plus an exactly typed threshold; it is independent
+// of the copy ABI and does not inherit its Float32 restriction.
+FailureOr<Value> materializeSlotAddress(Operation* op, Value tensor, OpBuilder& builder, DenseMap<Value, Value>& cache)
+{
+    auto source = tensor.getDefiningOp<::tla::TensorDescOp>();
+    if (!source)
+        return op->emitOpError("requires a materialized tensor descriptor"), failure();
+    auto decoded = ::tla::descriptorFromTensorDescOp(source);
+    if (failed(decoded) || decoded->addrspace != "gm" || !::tla::isLinearLayout(decoded->layoutTag))
+        return op->emitOpError("requires a linear symmetric GM slot"), failure();
+    auto& desc = *decoded;
+    auto base = ::tla::getOrMaterializeDescriptorBaseMemref(builder, op->getLoc(), desc, op, cache);
+    if (failed(base))
+        return failure();
+    auto metadata = builder.create<memref::ExtractStridedMetadataOp>(op->getLoc(), *base);
+    auto i64 = [&](Value v) { return ::tla::castValueToI64(builder, op->getLoc(), v); };
+    Location loc = op->getLoc();
+    Value offset = i64(metadata.getOffset());
+    for (unsigned dim = 0; dim != 2; ++dim) {
+        Value delta = builder.create<arith::MulIOp>(loc, i64(desc.coord[dim]), i64(desc.stride[dim]));
+        offset = builder.create<arith::AddIOp>(loc, offset, delta);
+    }
+    Value pointer = builder.create<memref::ExtractAlignedPointerAsIndexOp>(loc, metadata.getBaseBuffer());
+    Value bytes = builder.create<arith::ConstantIntOp>(loc, desc.elementType.getIntOrFloatBitWidth() / 8, 64);
+    Value displacement = builder.create<arith::MulIOp>(loc, offset, bytes);
+    return builder.create<arith::AddIOp>(loc, i64(pointer), displacement).getResult();
+}
 
-    LogicalResult matchAndRewrite(BarrierAllOp operation, PatternRewriter& rewriter) const override
+class LowerSyncPattern final : public RewritePattern {
+public:
+    LowerSyncPattern(MLIRContext* ctx, DenseMap<Value, Value>& cache)
+        : RewritePattern(MatchAnyOpTypeTag(), 2, ctx), cache(cache)
+    {}
+    LogicalResult matchAndRewrite(Operation* op, PatternRewriter& rewriter) const override
     {
-        if (!isInsideVectorRegion(operation.getOperation()))
-            return operation->emitOpError("must be nested inside a tla.vector region"), failure();
-        func::FuncOp callee =
-            getOrCreateAivRuntimeCall(operation->getParentOfType<ModuleOp>(), "shmem_barrier_all_vec", {});
-        rewriter.create<func::CallOp>(operation->getLoc(), callee, ValueRange{});
-        rewriter.eraseOp(operation);
+        if (!isa<SyncAllOp, BarrierAllOp, SignalOp, WaitUntilOp>(op))
+            return failure();
+        SmallVector<Value> args;
+        std::string name;
+        if (isa<SyncAllOp, BarrierAllOp>(op)) {
+            auto transport = cast<SyncTransportAttr>(op->getAttr("transport")).getValue();
+            name = std::string(isa<SyncAllOp>(op) ? "tla_dist_sync_all_" : "tla_dist_barrier_all_") +
+                   (transport == SyncTransport::AUTO ? "auto" : "mte");
+        } else if (auto signal = dyn_cast<SignalOp>(op)) {
+            auto address = materializeSlotAddress(op, signal.getFlag(), rewriter, cache);
+            if (failed(address))
+                return failure();
+            int32_t code;
+            switch (signal.getOp()) {
+                case SignalKind::SET:
+                    code = 0;
+                    break;
+                case SignalKind::ADD:
+                    code = 1;
+                    break;
+            }
+            args = {
+                *address, signal.getValue(), rewriter.create<arith::ConstantIntOp>(op->getLoc(), code, 32),
+                signal.getPeer()};
+            name = "tla_dist_signal_i32";
+        } else if (auto wait = dyn_cast<WaitUntilOp>(op)) {
+            auto address = materializeSlotAddress(op, wait.getCounter(), rewriter, cache);
+            if (failed(address))
+                return failure();
+            auto type = wait.getValue().getType();
+            Value threshold = wait.getValue();
+            if (type.isF32())
+                name = "tla_dist_wait_f32";
+            else {
+                auto integer = cast<IntegerType>(type);
+                name = std::string("tla_dist_wait_") + (integer.isUnsigned() ? "u" : "i") +
+                       std::to_string(integer.getWidth());
+                if (!integer.isSignless()) {
+                    threshold = rewriter
+                                    .create<UnrealizedConversionCastOp>(
+                                        op->getLoc(), rewriter.getIntegerType(integer.getWidth()), threshold)
+                                    .getResult(0);
+                }
+                if (integer.getWidth() < 64) {
+                    if (integer.isUnsigned())
+                        threshold = rewriter.create<arith::ExtUIOp>(op->getLoc(), rewriter.getI64Type(), threshold);
+                    else
+                        threshold = rewriter.create<arith::ExtSIOp>(op->getLoc(), rewriter.getI64Type(), threshold);
+                }
+            }
+            int32_t code;
+            switch (wait.getCmp()) {
+                case CompareKind::EQ:
+                    code = 0;
+                    break;
+                case CompareKind::NE:
+                    code = 1;
+                    break;
+                case CompareKind::GT:
+                    code = 2;
+                    break;
+                case CompareKind::GE:
+                    code = 3;
+                    break;
+                case CompareKind::LT:
+                    code = 4;
+                    break;
+                case CompareKind::LE:
+                    code = 5;
+                    break;
+            }
+            args = {*address, threshold, rewriter.create<arith::ConstantIntOp>(op->getLoc(), code, 32)};
+        }
+        SmallVector<Type> types;
+        for (Value arg : args)
+            types.push_back(arg.getType());
+        auto callee = ::tla::getOrCreateRuntimeCall(op->getParentOfType<ModuleOp>(), name, types, {});
+        annotateAivRuntimeCall(callee);
+        // Kept through func-to-LLVM; never mark waits willreturn/readnone.
+        callee->setAttr("passthrough", rewriter.getArrayAttr({rewriter.getStringAttr("convergent")}));
+        auto call = rewriter.create<func::CallOp>(op->getLoc(), callee, args);
+        call->setAttr("convergent", rewriter.getUnitAttr());
+        rewriter.eraseOp(op);
         return success();
     }
+
+private:
+    DenseMap<Value, Value>& cache;
 };
 
 class ValidateCommAutoSyncPass final : public PassWrapper<ValidateCommAutoSyncPass, OperationPass<ModuleOp>> {
@@ -519,11 +628,59 @@ public:
 
     void runOnOperation() override
     {
+        bool add = false, conflict = false;
+        getOperation().walk([&](SignalOp op) { add |= op.getOp() == SignalKind::ADD; });
+        if (add) {
+            getOperation().walk([&](::tla::FlagOp flag) {
+                auto src = flag->getAttrOfType<::tla::PipeAttr>("src_pipe");
+                auto dst = flag->getAttrOfType<::tla::PipeAttr>("dst_pipe");
+                if (flag.getId() == 0 && src && dst && src.getPipe() == ::Pipe::scalar &&
+                    dst.getPipe() == ::Pipe::mte3) {
+                    flag.emitOpError("signal ADD reserves S->MTE3 event 0");
+                    conflict = true;
+                }
+            });
+            getOperation().walk([&](Operation* op) {
+                auto copy = dyn_cast<RemoteCopyOp>(op);
+                auto quiet = dyn_cast<QuietOp>(op);
+                if (!copy && !quiet)
+                    return;
+                auto id = copy ? copy.getEventIdAttr() : quiet.getEventIdAttr();
+                auto transport = copy ? copy.getTransport() : quiet.getTransport();
+                auto pipe = op->getAttrOfType<StringAttr>("wqe_pipe");
+                if (id && id.getInt() == 0 &&
+                    (transport == "rdma" || (copy && transport == "udma" && (!pipe || pipe.getValue() == "mte3")))) {
+                    op->emitOpError("signal ADD conflicts with communication S->MTE3 event 0");
+                    conflict = true;
+                }
+            });
+        }
+        if (conflict) {
+            signalPassFailure();
+            return;
+        }
         llvm::StringSet<> names;
         getOperation().walk([&](::tla::FlagOp flag) { names.insert(flag.getName()); });
         // Match CATLASS's module-wide allocation scope, deduplicating by pipe pair and id.
         std::set<std::tuple<::Pipe, ::Pipe, int64_t>> reserved;
         unsigned nextName = 0;
+        if (add) {
+            Operation* anchor = nullptr;
+            getOperation().walk([&](SignalOp op) {
+                if (!anchor)
+                    anchor = op;
+            });
+            std::string name = "__tla_dist_signal_add";
+            while (!names.insert(name).second)
+                name += "_";
+            OpBuilder builder(anchor);
+            builder.create<::tla::FlagOp>(
+                anchor->getLoc(), ::tla::FlagType::get(&getContext()), name,
+                ::tla::PipeAttr::get(&getContext(), ::Pipe::scalar), ::tla::PipeAttr::get(&getContext(), ::Pipe::mte3),
+                0);
+            reserved.emplace(::Pipe::scalar, ::Pipe::mte3, 0);
+        }
+
         getOperation().walk([&](Operation* op) {
             auto copy = dyn_cast<RemoteCopyOp>(op);
             auto quiet = dyn_cast<QuietOp>(op);
@@ -598,7 +755,8 @@ public:
         DenseMap<Value, Value> baseMemrefCache;
         RewritePatternSet patterns(&getContext());
         patterns.add<LowerRemoteCopyPattern>(&getContext(), baseMemrefCache);
-        patterns.add<LowerQuietPattern, LowerBarrierAllPattern>(&getContext());
+        patterns.add<LowerQuietPattern>(&getContext());
+        patterns.add<LowerSyncPattern>(&getContext(), baseMemrefCache);
         if (failed(applyPatternsGreedily(module, std::move(patterns)))) {
             signalPassFailure();
             return;

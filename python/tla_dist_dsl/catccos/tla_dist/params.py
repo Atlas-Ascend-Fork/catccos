@@ -11,12 +11,37 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, unique
 from typing import Any
 
 from catlass import params as _params
 from catlass.core_api import IndexLike
 from catlass.params import AtomicMode
+
+
+@unique
+class SyncTransport(Enum):
+    AUTO = "auto"
+    MTE = "mte"
+    RDMA = "rdma"
+    UDMA = "udma"
+    SDMA = "sdma"
+
+
+@unique
+class SignalOp(Enum):
+    SET = "set"
+    ADD = "add"
+
+
+@unique
+class CompareOp(Enum):
+    EQ = "eq"
+    NE = "ne"
+    GT = "gt"
+    GE = "ge"
+    LT = "lt"
+    LE = "le"
 
 
 class CopyMode(str, Enum):
@@ -88,4 +113,13 @@ def __dir__() -> list[str]:
     return sorted(set(globals()) | set(dir(_params)))
 
 
-__all__ = ["AtomicMode", "CopyMode", "CopyParams", "CopyTransport", "CopyWqePipe"]
+__all__ = [
+    "SyncTransport",
+    "SignalOp",
+    "CompareOp",
+    "AtomicMode",
+    "CopyMode",
+    "CopyParams",
+    "CopyTransport",
+    "CopyWqePipe",
+]

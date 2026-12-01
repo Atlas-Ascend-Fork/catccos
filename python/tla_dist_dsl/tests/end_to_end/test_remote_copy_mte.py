@@ -93,7 +93,7 @@ def remote_copy(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Con
     with tla.cube():
         tla.pipe_barrier(tla.pipes.ALL)
     with tla.vector():
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
             for _ in tla.range(case.repeats):
                 if tla.const_expr(case.route == "gm_to_gm"):
@@ -143,7 +143,7 @@ def remote_copy(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.Con
                 tla.set_flag(complete)
                 tla.wait_flag(complete)
         # Idle AIVs also participate; completion waits precede rank visibility.
-        tla_dist.barrier_all()
+        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
 
 
 @tla.kernel
@@ -185,7 +185,7 @@ def barrier_visibility(
                 tla.set_flag(complete)
                 tla.wait_flag(complete)
             # Read back the next rank's destination only after all writers finish.
-            tla_dist.barrier_all()
+            tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
             if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
                 tla_dist.remote_copy(
                     observed_tile,
@@ -198,7 +198,7 @@ def barrier_visibility(
                 tla.set_flag(complete)
                 tla.wait_flag(complete)
             # Readers must finish before the next iteration overwrites dst.
-            tla_dist.barrier_all()
+            tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
 
 
 def _tensor(runtime, tensor, dynamic):

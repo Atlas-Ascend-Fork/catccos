@@ -35,7 +35,6 @@ from catlass.compiler_bridge import (
     KernelAbiScalarDescriptor,
     TlaLoweringResult,
 )
-from catlass.compiler_metadata import KernelRuntimeMetadata
 from catlass.execution import TlaKernelCompileError, TlaRuntimeUnavailableError
 
 
@@ -370,7 +369,9 @@ def lower_tlair_to_mlir_cli(
         cores = metadata.pop("icache_prefetch_cores", [])
         if not isinstance(cores, list) or any(core not in ("aic", "aiv") for core in cores):
             raise ValueError("invalid icache_prefetch_cores")
-        runtime_metadata = KernelRuntimeMetadata.from_dict(metadata)
+        from ._sync_metadata import parse_runtime_metadata
+
+        runtime_metadata = parse_runtime_metadata(metadata)
     except (OSError, ValueError, TypeError) as exc:
         raise TlaKernelCompileError(f"TlaDistCompile produced missing or invalid runtime metadata: {exc}") from exc
     if runtime_metadata.entrypoint != kernel_abi.entrypoint:

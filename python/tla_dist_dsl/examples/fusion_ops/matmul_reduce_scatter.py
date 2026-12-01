@@ -679,7 +679,7 @@ def matmul_reduce_scatter(
             # All ranks publish this round's remote workspace blocks and
             # finish their direct local-GM stores before remote reads/adds.
             tla.pipe_barrier(tla.pipes.ALL)
-            tla_dist.barrier_all()
+            tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
 
             blocks_this_rank = min(
                 blocks_per_comm_in_rank,
@@ -778,7 +778,7 @@ def matmul_reduce_scatter(
 
             # No rank may overwrite a slot until every peer has read it.
             tla.pipe_barrier(tla.pipes.ALL)
-            tla_dist.barrier_all()
+            tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
             if comm_idx + WORKSPACE_STAGES < comm_loops:
                 if stage_id == 0:
                     tla.cross_core_set_flag(aiv_to_aic_stage_0, tla.pipes.MTE3)

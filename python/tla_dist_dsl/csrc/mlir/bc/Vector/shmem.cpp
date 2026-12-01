@@ -269,7 +269,137 @@ REGISTER_SHMEM_DIRECT_COPY(int32_t)
 REGISTER_SHMEM_DIRECT_COPY(uint32_t)
 #undef REGISTER_SHMEM_DIRECT_COPY
 
-[aicore] __attribute__((always_inline)) void shmem_barrier_all_vec() { aclshmemx_barrier_all_vec(); }
-
 #endif
+
+CATLASS_DEVICE int tlaDistCompare(int cmp)
+{
+    switch (cmp) {
+        case 0:
+            return ACLSHMEM_CMP_EQ;
+        case 1:
+            return ACLSHMEM_CMP_NE;
+        case 2:
+            return ACLSHMEM_CMP_GT;
+        case 3:
+            return ACLSHMEM_CMP_GE;
+        case 4:
+            return ACLSHMEM_CMP_LT;
+        case 5:
+            return ACLSHMEM_CMP_LE;
+        default:
+            trap();
+            return ACLSHMEM_CMP_EQ;
+    }
+}
+// Bounded private dependency: inspect the pinned state ABI, then call public APIs.
+CATLASS_DEVICE __gm__ aclshmem_device_host_state_t* tlaDistCheckedState()
+{
+    auto* state = aclshmemi_get_state();
+    if (state->version != (1U << 16) + sizeof(aclshmem_device_host_state_t)) {
+        trap();
+        return nullptr;
+    }
+    if (state->npes <= 0 || state->npes > ACLSHMEM_MAX_PES || state->mype < 0 || state->mype >= state->npes) {
+        trap();
+        return nullptr;
+    }
+    return state;
+}
+CATLASS_DEVICE bool tlaDistPeerAllowed(__gm__ aclshmem_device_host_state_t* state, int peer, bool barrier = false)
+{
+    if (peer < 0 || peer >= state->npes)
+        return false;
+    auto topo = state->topo_list[peer];
+    return (topo & ACLSHMEM_TRANSPORT_MTE) &&
+           (!barrier || !(topo & (ACLSHMEM_TRANSPORT_ROCE | ACLSHMEM_TRANSPORT_SDMA))) &&
+           state->p2p_device_heap_base[peer] != nullptr;
+}
+CATLASS_DEVICE void tlaDistCheckWorld(bool barrier = false)
+{
+    auto* state = tlaDistCheckedState();
+    if (!state)
+        return;
+    for (int peer = 0; peer < state->npes; ++peer) {
+        if (peer != state->mype && !tlaDistPeerAllowed(state, peer, barrier)) {
+            trap();
+            return;
+        }
+    }
+}
+CATLASS_DEVICE void tlaDistCompleteLocal()
+{
+    AscendC::PipeBarrier<PIPE_ALL>();
+    dcci_entire_cache();
+}
+[aicore] __attribute__((always_inline, convergent)) void tla_dist_sync_all_auto()
+{
+    tlaDistCheckWorld();
+    aclshmem_sync_all();
+}
+[aicore] __attribute__((always_inline, convergent)) void tla_dist_sync_all_mte()
+{
+    tlaDistCheckWorld();
+    aclshmemx_sync_vec_all();
+}
+[aicore] __attribute__((always_inline, convergent)) void tla_dist_barrier_all_auto()
+{
+    tlaDistCheckWorld(true);
+    tlaDistCompleteLocal();
+    aclshmem_barrier_all();
+}
+[aicore] __attribute__((always_inline, convergent)) void tla_dist_barrier_all_mte()
+{
+    tlaDistCheckWorld(true);
+    tlaDistCompleteLocal();
+    aclshmemx_sync_vec_all();
+    if (AscendC::GetBlockIdx() == 0)
+        aclshmem_quiet();
+    aclshmemx_sync_vec_all();
+}
+[aicore] __attribute__((always_inline, convergent)) void tla_dist_signal_i32(
+    uint64_t addr, int32_t value, int32_t op, int32_t peer)
+{
+    auto* state = tlaDistCheckedState();
+    if (!state || !tlaDistPeerAllowed(state, peer)) {
+        trap();
+        return;
+    }
+    if (op == 1 && (state->mte_config.aclshmem_ub != 192 * 1024 || state->mte_config.ub_size != 16 * 1024 ||
+                    state->mte_config.sync_id != 0)) {
+        trap();
+        return;
+    }
+    int backend;
+    switch (op) {
+        case 0:
+            backend = ACLSHMEM_SIGNAL_SET;
+            break;
+        case 1:
+            backend = ACLSHMEM_SIGNAL_ADD;
+            break;
+        default:
+            trap();
+            return;
+    }
+    aclshmemx_signal_op(reinterpret_cast<__gm__ int32_t*>(addr), value, backend, peer);
+}
+// Small-integer thresholds use a 64-bit C ABI, avoiding target-specific
+// signext/zeroext attributes. UInt64 never passes through a signed value.
+#define TLA_DIST_WAIT(NAME, BACKEND, TYPE, ABI)                                                                     \
+    [aicore]                                                                                                        \
+        __attribute__((always_inline, convergent)) void tla_dist_wait_##NAME(uint64_t addr, ABI value, int32_t cmp) \
+    {                                                                                                               \
+        aclshmem_##BACKEND##_wait_until(                                                                            \
+            reinterpret_cast<__gm__ TYPE*>(addr), tlaDistCompare(cmp), static_cast<TYPE>(value));                   \
+    }
+TLA_DIST_WAIT(i8, int8, int8_t, int64_t)
+TLA_DIST_WAIT(i16, int16, int16_t, int64_t)
+TLA_DIST_WAIT(i32, int32, int32_t, int64_t)
+TLA_DIST_WAIT(i64, int64, int64_t, int64_t)
+TLA_DIST_WAIT(u8, uint8, uint8_t, uint64_t)
+TLA_DIST_WAIT(u16, uint16, uint16_t, uint64_t)
+TLA_DIST_WAIT(u32, uint32, uint32_t, uint64_t)
+TLA_DIST_WAIT(u64, uint64, uint64_t, uint64_t)
+TLA_DIST_WAIT(f32, float, float, float)
+#undef TLA_DIST_WAIT
 }

@@ -10,6 +10,8 @@ include "mlir/IR/OpBase.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 include "Dialect/TlaDist/IR/TlaDistDialect.td"
 
+include "Dialect/TlaDist/IR/TlaDistEnums.td"
+
 class TlaDist_Op<string mnemonic, list<Trait> traits = []>
     : Op<TlaDistDialect, mnemonic, traits>;
 
@@ -55,8 +57,20 @@ def TlaDist_QuietOp
   }];
 }
 
-def TlaDist_BarrierAllOp
-    : TlaDist_Op<"barrier_all", [MemoryEffects<[MemRead, MemWrite]>]> {
-  let summary = "Synchronize all participating ranks";
+class TlaDist_CollectiveOp<string name> : TlaDist_Op<name, [MemoryEffects<[MemRead, MemWrite]>]> {
+  let arguments = (ins TlaDist_SyncTransport:$transport);
   let assemblyFormat = "attr-dict";
+  let hasVerifier = 1;
+}
+def TlaDist_SyncAllOp : TlaDist_CollectiveOp<"sync_all">;
+def TlaDist_BarrierAllOp : TlaDist_CollectiveOp<"barrier_all">;
+def TlaDist_SignalOp : TlaDist_Op<"signal", [MemoryEffects<[MemRead, MemWrite]>]> {
+  let arguments = (ins AnyType:$flag, I32:$value, I32:$peer, TlaDist_SignalKind:$op);
+  let assemblyFormat = "$flag `,` $value `,` $peer attr-dict `:` type($flag) `,` type($value) `,` type($peer)";
+  let hasVerifier = 1;
+}
+def TlaDist_WaitUntilOp : TlaDist_Op<"wait_until", [MemoryEffects<[MemRead, MemWrite]>]> {
+  let arguments = (ins AnyType:$counter, AnyType:$value, TlaDist_CompareOp:$cmp);
+  let assemblyFormat = "$counter `,` $value attr-dict `:` type($counter) `,` type($value)";
+  let hasVerifier = 1;
 }

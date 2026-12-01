@@ -92,6 +92,15 @@ class ShmemRuntime:
             result = shmem.aclshmemx_init_attr(shmem.InitMode.UNIQUEID, attr)
         if result not in (None, 0):
             raise ShmemRuntimeError(f"ACLSHMEM UID initialization failed with status {result}")
+        from ._shmem_contract import MTE_OFFSET, MTE_BYTES, MTE_EVENT
+
+        try:
+            result = shmem.aclshmemx_set_mte_config(MTE_OFFSET, MTE_BYTES, MTE_EVENT)
+            if result not in (None, 0):
+                raise ShmemRuntimeError(f"ACLSHMEM MTE resource configuration failed with status {result}")
+        except Exception:
+            shmem.aclshmem_finalize()
+            raise
         self._shmem = shmem
         self._initialized = True
         return self

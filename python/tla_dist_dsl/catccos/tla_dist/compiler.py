@@ -25,6 +25,8 @@ from catlass.base_dsl.jit_executor import JitCompiledFunction
 from catlass.dsl import TlaJitFunction, _bind_kernel_call_args
 from catlass.execution import TlaRuntimeUnavailableError, TlaUnsupportedAbiError
 
+from ._sync_metadata import SINGLE_MIX_AIV, PAIRED_MTE, SYNC_MODES, parse_runtime_metadata
+from ._shmem_contract import RESOURCE_ABI
 from .compiler_bridge import bridge_path, build_kernel_abi, lower_tlair_to_mlir_cli
 
 _COMPILE_LOCK = threading.RLock()
@@ -88,7 +90,9 @@ def _resolve_base_bitcode(runtime: Any, *, icache_cores: frozenset[str] = frozen
             )
         return ",".join(str(path) for path in paths)
 
-    if runtime.kernel_mode == "mix":
+    if runtime.kernel_mode == SINGLE_MIX_AIV:
+        kinds = ("mix_aiv",)
+    elif runtime.kernel_mode == "mix" or runtime.kernel_mode in PAIRED_MTE:
         kinds = ("aic", "mix_aiv")
     else:
         kinds = ("aic",) if str(runtime.arch_scope).startswith("aic") else ("aiv",)
@@ -123,6 +127,34 @@ def _catccos_execution_hooks() -> Iterator[None]:
     original_bitcode = _execution._resolve_hivm_template_bitcode
     original_hivmc_input = _execution._create_stamped_hivmc_input
     original_cache_key = _execution._cache_key
+    original_resolve_metadata = _execution._resolve_compile_option_from_metadata
+    original_manifest_metadata = _execution._runtime_metadata_from_manifest
+    original_hivmc_command = _execution._build_hivmc_a5_command
+
+    def hivmc_command(**kwargs: Any) -> Any:
+        runtime = kwargs["compile_option"]
+        if runtime.kernel_mode in PAIRED_MTE:
+            kwargs["compile_option"] = replace(runtime, kernel_mode="mix")
+        return original_hivmc_command(**kwargs)
+
+    def resolve_metadata(runtime: Any, metadata: Any) -> Any:
+        if metadata.kernel_mode in SYNC_MODES:
+            metadata.validate()
+            resolved = original_resolve_metadata(
+                runtime, replace(metadata, kernel_mode="mix" if metadata.kernel_mode in PAIRED_MTE else "aiv")
+            )
+            return replace(resolved, kernel_mode=metadata.kernel_mode)
+        return original_resolve_metadata(runtime, metadata)
+
+    def manifest_metadata(manifest: Any, *, entrypoint: str) -> Any:
+        data = manifest.get("runtime_metadata")
+        if isinstance(data, dict) and data.get("kernel_mode") in SYNC_MODES:
+            try:
+                result = parse_runtime_metadata(data)
+                return result if result.entrypoint == entrypoint else None
+            except (TypeError, ValueError, KeyError):
+                return None
+        return original_manifest_metadata(manifest, entrypoint=entrypoint)
 
     def lower_driver(
         *,
@@ -162,7 +194,10 @@ def _catccos_execution_hooks() -> Iterator[None]:
 
     def cache_key(**kwargs: Any) -> str:
         runtime = kwargs["compile_option"]
-        if '"tla.arch.icache_prefetch"' in kwargs["tlair_mlir"] and not os.getenv("TLA_DIST_DSL_BASE_BITCODE"):
+        needs_sync = any(name in kwargs["tlair_mlir"] for name in ('"tla_dist.sync_all"', '"tla_dist.barrier_all"'))
+        if (needs_sync or '"tla.arch.icache_prefetch"' in kwargs["tlair_mlir"]) and not os.getenv(
+            "TLA_DIST_DSL_BASE_BITCODE"
+        ):
             # The final core assignment is known only after lowering. A MIX
             # kernel can link normal bitcode on one core and icache on the other.
             templates = []
@@ -176,7 +211,8 @@ def _catccos_execution_hooks() -> Iterator[None]:
             template_runtime = replace(runtime, kernel_mode="mix") if runtime.kernel_mode == "aic" else runtime
             templates = [Path(value) for value in _resolve_base_bitcode(template_runtime).split(",")]
         kwargs["tlair_mlir"] = (
-            f"{kwargs['tlair_mlir']}\n// tla_dist-template-bitcode-sha256: {_bitcode_fingerprint(templates)}"
+            f"{kwargs['tlair_mlir']}\n// tla_dist-template-bitcode-sha256: {_bitcode_fingerprint(templates)}\n"
+            f"// tla_dist-signal-resource-abi: {RESOURCE_ABI}\n// single-mix-metadata-abi: 1"
         )
         return original_cache_key(**kwargs)
 
@@ -184,7 +220,10 @@ def _catccos_execution_hooks() -> Iterator[None]:
     _execution.resolve_bridge_extension_path = bridge_path
     _execution._resolve_hivm_template_bitcode = resolve_bitcode
     _execution._create_stamped_hivmc_input = hivmc_input
+    _execution._build_hivmc_a5_command = hivmc_command
     _execution._cache_key = cache_key
+    _execution._resolve_compile_option_from_metadata = resolve_metadata
+    _execution._runtime_metadata_from_manifest = manifest_metadata
     try:
         yield
     finally:
@@ -192,7 +231,10 @@ def _catccos_execution_hooks() -> Iterator[None]:
         _execution.resolve_bridge_extension_path = original_bridge_path
         _execution._resolve_hivm_template_bitcode = original_bitcode
         _execution._create_stamped_hivmc_input = original_hivmc_input
+        _execution._build_hivmc_a5_command = original_hivmc_command
         _execution._cache_key = original_cache_key
+        _execution._resolve_compile_option_from_metadata = original_resolve_metadata
+        _execution._runtime_metadata_from_manifest = original_manifest_metadata
 
 
 class CompileCallable:
@@ -220,6 +262,9 @@ class CompileCallable:
                 type_args=type_args,
                 decorator_location=func.decorator_location,
             )
+        from ._sync_runtime import install
+
+        install()
         return artifact
 
 

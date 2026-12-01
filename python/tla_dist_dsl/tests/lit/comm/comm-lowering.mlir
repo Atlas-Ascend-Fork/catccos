@@ -18,7 +18,7 @@ module {
       %scratch = tla.make_tensor_like %ub_ptr like %src layoutTag(<RowMajor>) : !tla.ptr<f32, ub, 256>, !tile0 -> !tile1
       tla_dist.remote_copy %dst, %src, %peer, %peer, %scratch {event_id = 0 : i32, mode = "get", transport = "mte"} : !tile0, !tile0, i32, i32, !tile1
       tla_dist.remote_copy %dst, %src, %peer, %peer, %scratch {event_id = 1 : i32, mode = "get", transport = "mte", atomic_add} : !tile0, !tile0, i32, i32, !tile1
-      tla_dist.barrier_all
+      tla_dist.sync_all {transport = 1 : i32}
     }) : () -> ()
     tla.return
   }
@@ -37,7 +37,7 @@ module {
 // The declarations prove that every CATCCOS operation selected its intended
 // ACLSHMEM ABI and AIV core type.
 // CHECK-DAG: func.func private @shmem_remote_get_gm_row_major_to_gm_row_major_float({{.*}}) attributes {{.*}}hivm.func_core_type = #hivm.func_core_type<AIV>
-// CHECK-DAG: func.func private @shmem_barrier_all_vec() attributes {{.*}}hivm.func_core_type = #hivm.func_core_type<AIV>
+// CHECK-DAG: func.func private @tla_dist_sync_all_mte() attributes {{.*}}hivm.func_core_type = #hivm.func_core_type<AIV>
 
 // CHECK-LABEL: func.func @comm_lowering(
 // CHECK: call @shmem_remote_get_gm_row_major_to_gm_row_major_float({{[^)]*}}%arg2, {{[^)]*}})
@@ -46,7 +46,7 @@ module {
 // CHECK: call @shmem_remote_get_gm_row_major_to_gm_row_major_float({{[^)]*}}%arg2, {{[^)]*}})
 // CHECK-SAME: : ({{.*}}>, {{((i64, ){36})}}i32, i32) -> ()
 // CHECK: hivm.hir.set_ctrl false at ctrl[6]
-// CHECK: call @shmem_barrier_all_vec()
+// CHECK: call @tla_dist_sync_all_mte()
 // CHECK-NOT: tla_dist.
 
 // CHECK-LABEL: func.func @remote_store(

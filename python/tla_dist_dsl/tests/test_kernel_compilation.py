@@ -58,7 +58,7 @@ def _prefetch(cube: tla.Constexpr, vector: tla.Constexpr):
                 tla.arch.icache_prefetch(2)
             else:
                 _ = tla.arch.get_icache_prefetch_status()
-            tla_dist.barrier_all()
+            tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
 
 
 @pytest.mark.parametrize(

@@ -75,7 +75,10 @@ static FailureOr<llvm::json::Object> collectRuntimeMetadata(ModuleOp module)
     if (entries.empty() || entries.size() > 2)
         return fail("expected one kernel entrypoint or one MIX pair");
 
+    bool singleMix = module->hasAttr("tla_dist.single_mix_aiv");
     bool mixed = entries.size() == 2;
+    if (singleMix && mixed)
+        return fail("AUTO cannot contain an AIC entry");
     std::string entrypoint, mode;
     int64_t subblocks = 1;
     unsigned coreMask = 0;
@@ -96,6 +99,14 @@ static FailureOr<llvm::json::Object> collectRuntimeMetadata(ModuleOp module)
             subblocks = ratio.getVector();
             coreMask |= cube ? 1 : 2;
         }
+        if (singleMix) {
+            auto ratio = function->getAttrOfType<hivm::TCoreRatioAttr>(hivm::TCoreRatioAttr::name);
+            auto moduleCore = module->getAttrOfType<hivm::TModuleCoreTypeAttr>(hivm::TModuleCoreTypeAttr::name);
+            if (cube || !ratio || ratio.getCube() != 0 || ratio.getVector() != 1 || !moduleCore ||
+                moduleCore != hivm::TModuleCoreTypeAttr::get(module.getContext(), hivm::TModuleCoreType::MIX) ||
+                !name.consume_back("_mix_aiv"))
+                return fail("invalid single-side MIX_AIV_1_0 metadata");
+        }
         entrypoint = name.str();
         // TLA_DIST's templates currently contain no device print helpers.
         if (function->hasAttr("tla.print.layout") || module->hasAttr("tla.simt_print.formats"))
@@ -109,7 +120,11 @@ static FailureOr<llvm::json::Object> collectRuntimeMetadata(ModuleOp module)
     return llvm::json::Object{
         {"schema_version", 2},
         {"entrypoint", entrypoint},
-        {"kernel_mode", mixed ? "mix" : mode},
+        {"kernel_mode", singleMix ? "mix_aiv_1_0" :
+                                    (mixed ? (module->hasAttr("tla_dist.mte_mixed_sync") ?
+                                                  (subblocks == 1 ? "mix_mte_1_1" : "mix_mte_1_2") :
+                                                  "mix") :
+                                             mode)},
         {"icache_prefetch_cores", std::move(icachePrefetchCores)},
         {"target_arch", "c310"},
         {"aiv_subblock_count", subblocks},
