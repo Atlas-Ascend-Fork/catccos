@@ -11,6 +11,7 @@
 import ast
 import importlib.util
 import sys
+from enum import Enum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 import pytest
@@ -51,6 +52,28 @@ def test_structured_single_side_round_trip(metadata):
     assert restored.aiv_subblock_count == 1 and restored.entrypoint == "logical"
     with pytest.raises(ValueError, match="missing or unknown runtime metadata fields"):
         upstream.KernelRuntimeMetadata.from_dict(original.to_dict())
+
+
+class TransportText(str):
+    pass
+
+
+class MaskedTransportText(str):
+    @property
+    def __class__(self):
+        return str
+
+
+class TransportEnum(str, Enum):
+    AUTO = "auto"
+
+
+@pytest.mark.parametrize("value", [TransportText("auto"), MaskedTransportText("auto"), TransportEnum.AUTO])
+def test_collective_metadata_requires_plain_transport_strings(metadata, value):
+    _, own = metadata
+    item = own.SyncKernelRuntimeMetadata("logical", kernel_mode=own.SINGLE_MIX_AIV, collective_transports=(value,))
+    with pytest.raises(ValueError, match="invalid collective transport/state metadata"):
+        item.validate()
 
 
 @pytest.mark.parametrize("change", [{"aiv_subblock_count": 2}, {"schema_version": 1}, {"unexpected": 1}])

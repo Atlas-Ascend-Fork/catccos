@@ -347,7 +347,7 @@ _WAIT_DTYPES = ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32")
 
 def _enum_attr(name: str, value: Any, enum: type, mapping: dict) -> mlir_ir.IntegerAttr:
     value = _core._resolve_bound_value(value)
-    if type(value) is not enum:
+    if not isinstance(value, enum) or not any(value is member for member in mapping):
         raise TlaLoweringError(f"{name} requires {enum.__name__} member, got {type(value).__name__}")
     return mlir_ir.IntegerAttr.get(mlir_ir.IntegerType.get_signless(32), mapping[value])
 
@@ -425,7 +425,9 @@ def _threshold(name: str, value: Any, dtype: str, loc: Any) -> mlir_ir.Value:
     value = _core._resolve_bound_value(value)
     scalar_type = Numeric.from_dtype_token(dtype)
     if isinstance(value, Numeric):
-        if type(value) is not scalar_type:
+        # Matching dtype requires the concrete Numeric class, not a user subclass.
+        actual_class = type(value)
+        if not isinstance(value, scalar_type) or actual_class is not scalar_type:
             raise TlaLoweringError(f"{name}: runtime threshold must match counter dtype {dtype}")
         constant = value.value
         if not isinstance(constant, (int, float, bool)):

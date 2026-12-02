@@ -10,7 +10,7 @@
 """Parameterised synchronization frontend contracts; no device pass is implied."""
 
 import inspect
-from enum import Enum
+from enum import Enum, IntEnum
 
 import pytest
 
@@ -106,20 +106,39 @@ def test_wait_boundaries(dtype, value):
     ],
 )
 def test_wait_bad_thresholds(dtype, value):
-    with pytest.raises(TlaLoweringError):
-        wait_ir(dtype, value)
+    error = pytest.raises(TlaLoweringError, wait_ir, dtype, value)
+    assert str(error.value)
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_runtime_threshold_requires_concrete_numeric_class(masked):
+    class ThresholdSubclass(tla.Int32, width=32, dtype="i32", mlir_type=tla.Int32.mlir_type):
+        pass
+
+    if masked:
+
+        class MaskedThreshold(ThresholdSubclass, width=32, dtype="i32", mlir_type=tla.Int32.mlir_type):
+            @property
+            def __class__(self):
+                return tla.Int32
+
+        value = MaskedThreshold(1)
+    else:
+        value = ThresholdSubclass(1)
+    error = pytest.raises(TlaLoweringError, wait_ir, tla.Int32, value)
+    assert error.match("runtime threshold must match counter dtype")
 
 
 @pytest.mark.parametrize("dtype", [tla.Float16, tla.BFloat16, tla.Bool])
 def test_wait_unsupported_dtype(dtype):
-    with pytest.raises(TlaLoweringError, match="unsupported counter dtype"):
-        wait_ir(dtype)
+    error = pytest.raises(TlaLoweringError, wait_ir, dtype)
+    assert error.match("unsupported counter dtype")
 
 
 @pytest.mark.parametrize("shape", [(2,), (1, 2), (2, 1)])
 def test_wait_rejects_non_slot(shape):
-    with pytest.raises(TlaLoweringError, match="single-slot"):
-        wait_ir(tensor=slot(shape=shape))
+    error = pytest.raises(TlaLoweringError, wait_ir, tensor=slot(shape=shape))
+    assert error.match("single-slot")
 
 
 class Wrong(Enum):
@@ -128,10 +147,22 @@ class Wrong(Enum):
     SET = "set"
 
 
-@pytest.mark.parametrize("bad", ["eq", 0, False, Wrong.EQ, SignalOp.SET, SyncTransport.AUTO])
+class WrongText(str, Enum):
+    EQ = "eq"
+    AUTO = "auto"
+    SET = "set"
+
+
+class WrongInt(IntEnum):
+    VALUE = 0
+
+
+@pytest.mark.parametrize(
+    "bad", ["eq", 0, False, Wrong.EQ, SignalOp.SET, SyncTransport.AUTO, WrongText.EQ, WrongInt.VALUE]
+)
 def test_compare_requires_exact_enum(bad):
-    with pytest.raises(TlaLoweringError, match="CompareOp member"):
-        wait_ir(cmp=bad)
+    error = pytest.raises(TlaLoweringError, wait_ir, cmp=bad)
+    assert error.match("CompareOp member")
 
 
 @pytest.mark.parametrize("transport", [SyncTransport.AUTO, SyncTransport.MTE])
@@ -146,7 +177,9 @@ def test_collective_transport(transport, op):
     assert f'transport = {0 if transport is SyncTransport.AUTO else 1} : i32' in text
 
 
-@pytest.mark.parametrize("bad", ["auto", 0, False, Wrong.EQ, SignalOp.SET, CompareOp.EQ])
+@pytest.mark.parametrize(
+    "bad", ["auto", 0, False, Wrong.EQ, SignalOp.SET, CompareOp.EQ, WrongText.AUTO, WrongInt.VALUE]
+)
 def test_transport_requires_exact_enum(bad):
     @tla.kernel
     def kernel():
@@ -179,7 +212,7 @@ def test_superseded_apis_not_exported(name):
     assert name not in tla_dist.__all__
 
 
-@pytest.mark.parametrize("bad", ["set", 0, False, CompareOp.EQ, SyncTransport.MTE])
+@pytest.mark.parametrize("bad", ["set", 0, False, CompareOp.EQ, SyncTransport.MTE, WrongText.SET, WrongInt.VALUE])
 def test_signal_requires_exact_enum(bad):
     @tla.kernel
     def kernel(counter: tla.Tensor):

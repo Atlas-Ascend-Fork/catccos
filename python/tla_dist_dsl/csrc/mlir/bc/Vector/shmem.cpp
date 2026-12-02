@@ -14,8 +14,8 @@
 #include "catlass/layout/layout.hpp"
 #include "catccos/comm/tile/tile_remote_copy.hpp"
 #include "catccos/detail/remote_copy_type.hpp"
-#include "shmem.h"
 #include "sync_policy.h"
+#include "shmem.h"
 
 // The mixed helper template selects MIX header implementations without running
 // ccec's mixed-kernel transformation on these plain C ABI exports.

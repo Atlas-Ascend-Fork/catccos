@@ -45,6 +45,9 @@ def compilation_trace(execution):
     execution._build_hivmc_a5_command = build_command
     try:
         yield state
+    except BaseException:
+        raise
+    else:
         state["completed"] = True
     finally:
         execution._get_memory_cached_function = memory

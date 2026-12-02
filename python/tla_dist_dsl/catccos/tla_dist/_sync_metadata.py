@@ -52,12 +52,15 @@ class SyncKernelRuntimeMetadata(KernelRuntimeMetadata):
         ):
             raise ValueError("invalid internal synchronization state ABI")
         transports = self.collective_transports
-        if (
-            not isinstance(transports, tuple)
-            or any(type(value) is not str or value not in ("auto", "mte", "rdma", "udma") for value in transports)
-            or tuple(value for value in ("auto", "mte", "rdma", "udma") if value in transports) != transports
-            or ("udma" in transports) != bool(self.sync_state_abi)
-        ):
+        if not isinstance(transports, tuple):
+            raise ValueError("invalid collective transport/state metadata")
+        for value in transports:
+            actual_class = type(value)
+            if not isinstance(value, str) or actual_class is not str or value not in ("auto", "mte", "rdma", "udma"):
+                raise ValueError("invalid collective transport/state metadata")
+        if tuple(value for value in ("auto", "mte", "rdma", "udma") if value in transports) != transports or (
+            "udma" in transports
+        ) != bool(self.sync_state_abi):
             raise ValueError("invalid collective transport/state metadata")
         if bool(transports) != (self.kernel_mode in SYNC_MODES):
             raise ValueError("collective transports require an explicit collective launch carrier")

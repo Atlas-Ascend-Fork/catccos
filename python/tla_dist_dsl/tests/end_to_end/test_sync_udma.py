@@ -396,10 +396,18 @@ def run_protocol(runtime, case, *, iterations=100, seed=None, cache_paths=True):
         )
         torch.npu.synchronize()
         runtime.dist.barrier()
+        seeded = None
         if seed is not None:
-            _arena_copy(runtime, write=seed)
+            seeded = _arena_copy(runtime, write=seed)
             runtime.dist.barrier()
         arena, initial, padding = _arena_copy(runtime)
+        if seeded is not None:
+            seeded_arena, seeded_content, seeded_padding = seeded
+            runtime.check_errors(
+                None
+                if arena is seeded_arena and initial == seeded_content and padding == seeded_padding
+                else "arena seed readback mismatch"
+            )
         common._evidence(
             runtime,
             "arena-initial",

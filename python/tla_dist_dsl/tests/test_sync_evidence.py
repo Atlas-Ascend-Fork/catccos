@@ -38,6 +38,21 @@ def test_trace_records_actual_called_path(phase):
     assert vars(execution) == original
 
 
+@pytest.mark.parametrize("failure", [RuntimeError("compile"), KeyboardInterrupt(), GeneratorExit()])
+def test_compile_trace_propagates_failure_and_restores_hooks(failure):
+    execution = SimpleNamespace(
+        _get_memory_cached_function=lambda key: None,
+        _load_manifest=lambda path: {},
+        _build_hivmc_a5_command=lambda **kwargs: ["hivmc-a5", "actual.mlir"],
+    )
+    original = dict(vars(execution))
+    with pytest.raises(failure.__class__) as caught, evidence.compilation_trace(execution) as state:
+        raise failure
+    assert caught.value is failure
+    assert not state["completed"] and state["phase"] == "unproven"
+    assert vars(execution) == original
+
+
 def test_native_trace_and_exception_restore():
     events = []
     acl = SimpleNamespace(

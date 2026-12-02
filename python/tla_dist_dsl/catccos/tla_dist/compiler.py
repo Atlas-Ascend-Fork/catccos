@@ -150,9 +150,10 @@ def _catccos_execution_hooks() -> Iterator[None]:
 
             original_args = artifact.execution_args
             if not isinstance(original_args, SyncExecutionArgs):
-                values = {
-                    field.name: getattr(original_args, field.name) for field in fields(ExecutionArgs) if field.init
-                }
+                values = {}
+                for field in fields(ExecutionArgs):
+                    if field.init:
+                        values[field.name] = getattr(original_args, field.name)
                 binder = SyncExecutionArgs(
                     **values,
                     sync_state_abi=metadata.sync_state_abi,

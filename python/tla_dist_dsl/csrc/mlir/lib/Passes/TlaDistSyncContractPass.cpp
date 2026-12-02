@@ -6,6 +6,8 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
+#include <algorithm>
+
 #include "Dialect/TlaDist/IR/TlaDistOps.h"
 #include "Dialect/Tla/IR/TlaOps.h"
 #include "Passes/TlaDistPasses.h"
@@ -17,7 +19,6 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/STLExtras.h"
-#include <algorithm>
 using namespace mlir;
 namespace tla_dist {
 namespace {

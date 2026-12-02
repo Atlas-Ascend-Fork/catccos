@@ -216,13 +216,14 @@ class BitcodeSelectionTests(unittest.TestCase):
         assert self.scope["_resolve_base_bitcode"](runtime, icache_cores=frozenset({"aiv"})) == path
 
     def test_single_side_missing_template_fails(self):
-        self.write(self.package / "bc/meta_op.aiv.c310.bc")
+        aiv = self.write(self.package / "bc/meta_op.aiv.c310.bc")
+        self.assertEqual(self.resolve("aiv"), aiv)
         with self.assertRaisesRegex(RuntimeError, "mix_aiv"):
-            self.resolve("mix_aiv_1_0")
+            self.fail(f"unexpected MIX template: {self.resolve('mix_aiv_1_0')}")
 
     def test_auto_collective_fingerprints_both_mix_aiv_variants(self):
         bc = self.package / "bc"
-        self.write(bc / "meta_op.aiv.c310.bc")
+        aiv = Path(self.write(bc / "meta_op.aiv.c310.bc"))
         regular = Path(self.write(bc / "meta_op.mix_aiv.c310.bc"))
         icache = Path(self.write(bc / "meta_op.mix_aiv.icache.c310.bc"))
 
@@ -237,10 +238,11 @@ class BitcodeSelectionTests(unittest.TestCase):
         middle = key()
         icache.write_bytes(b"changed icache")
         assert len({before, middle, key()}) == 3
+        assert aiv.read_bytes() == b"test bitcode"
 
     def test_slot_only_mixed_kernel_fingerprints_both_core_templates(self):
         bc = self.package / "bc"
-        self.write(bc / "meta_op.aiv.c310.bc")
+        aiv = Path(self.write(bc / "meta_op.aiv.c310.bc"))
         cube = Path(self.write(bc / "meta_op.aic.c310.bc"))
         mixed = Path(self.write(bc / "meta_op.mix_aiv.c310.bc"))
         with self.scope["_catccos_execution_hooks"]():
@@ -255,9 +257,10 @@ class BitcodeSelectionTests(unittest.TestCase):
             second = key()
             mixed.write_bytes(b"changed mixed aiv")
             assert len({initial, second, key()}) == 3
+            assert aiv.read_bytes() == b"test bitcode"
 
     def test_resource_abi_change_invalidates_cached_event_allocation(self):
-        self.write(self.package / "bc/meta_op.mix_aiv.c310.bc")
+        mixed = Path(self.write(self.package / "bc/meta_op.mix_aiv.c310.bc"))
         with self.scope["_catccos_execution_hooks"]():
 
             def key():
@@ -268,6 +271,7 @@ class BitcodeSelectionTests(unittest.TestCase):
             before = key()
             self.scope["RESOURCE_ABI"] += 1
             assert key() != before
+            assert mixed.read_bytes() == b"test bitcode"
 
 
 if __name__ == "__main__":
