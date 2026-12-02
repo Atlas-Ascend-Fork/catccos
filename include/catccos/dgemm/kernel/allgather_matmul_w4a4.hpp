@@ -294,10 +294,7 @@ public:
             MatrixCoord commSrcOffset{commIdx * commSizeM, 0};
 
             if (commIdx < commLoops) {
-                if (commIdx >= WORKSPACE_STAGES) {
-                    Catlass::Arch::CrossCoreWaitFlag(flagAicFinishStore[stageId]);
-                }
-
+                // Each stage's prior AIC completion is consumed by dequant before reuse.
                 aclshmemx_barrier_all_vec();
                 blockRemoteCopy.InitBlockLoop();
                 if (subcoreIdx == 0 && aicoreIdx < commAicoreNum) {
