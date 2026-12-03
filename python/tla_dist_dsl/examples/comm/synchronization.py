@@ -76,7 +76,8 @@ def main():
             print(f"rank={rank} launching", flush=True)
             kernel(*user, block_num=1)
             torch.npu.synchronize()
-            assert flag.cpu()[0, 0].item() == 1
+            if flag.cpu()[0, 0].item() != 1:
+                raise RuntimeError('signal result differs from expected value 1')
             print(f"rank={rank} passed", flush=True)
     finally:
         torch.distributed.destroy_process_group()

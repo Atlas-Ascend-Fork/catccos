@@ -46,7 +46,8 @@ def main():
             if kind == 'epoch-overflow':
                 _, seeded, _ = common._arena_copy(runtime, write=2**64 - 1)
                 _, readback, _ = common._arena_copy(runtime)
-                assert seeded == readback
+                if seeded != readback:
+                    raise AssertionError('epoch seed readback mismatch')
             runtime.torch.npu.synchronize()
             runtime.shmem.barrier_all()
             common._record(f'EXPECTED_{"REJECTION" if kind == "epoch-overflow" else "HANG"} {kind} rank={runtime.rank}')
@@ -58,7 +59,8 @@ def main():
                 except Exception as error:
                     if kind == 'epoch-overflow':
                         _, raw, offset = common._arena_copy(runtime)
-                        assert struct.unpack_from('<Q', raw, offset)[0] == 2**64 - 1
+                        if struct.unpack_from('<Q', raw, offset)[0] != 2**64 - 1:
+                            raise AssertionError('epoch changed after overflow rejection') from error
                         common._record(f'NEGATIVE_REJECTED {kind} rank={runtime.rank} error={error}')
                     raise
                 common._record(f'NEGATIVE_COMPLETED {kind} rank={runtime.rank}')

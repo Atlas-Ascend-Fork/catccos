@@ -526,9 +526,9 @@ def reject_inactive_state(runtime, artifact, user):
     original = runtime.shmem._sync_arena
     changes = ({'generation': 0}, {'world_size': original.world_size + 1}, {'address': original.address + 64})
     owner = original.owner
-    fields = {
-        name: getattr(owner, name) for name in ('addr', 'length', 'owned', 'instance_id', 'mem_type', 'release_called')
-    }
+    fields = {}
+    for name in ('addr', 'length', 'owned', 'instance_id', 'mem_type', 'release_called'):
+        fields[name] = getattr(owner, name)
     changes += tuple(
         {'owner': SimpleNamespace(**{**fields, **change})}
         for change in ({'owned': False}, {'length': 1}, {'release_called': True})
@@ -560,9 +560,12 @@ def reject_loaded_context(runtime, artifact, user, blocks):
 
     old = _sync_state.current_context()
     context, status = acl.rt.create_context(runtime.shmem.device_id)
-    assert status == 0 and context
+    if status or not context:
+        raise RuntimeError(f'create ACL context failed: status={status}')
     try:
-        assert acl.rt.set_context(context) == 0
+        status = acl.rt.set_context(context)
+        if status:
+            raise RuntimeError(f'set ACL test context failed: status={status}')
         try:
             compiler._execution.launch_kernel(
                 function_handle=executor.function_handle,
@@ -576,8 +579,14 @@ def reject_loaded_context(runtime, artifact, user, blocks):
         else:
             raise AssertionError('old collective handle accepted another context')
     finally:
-        assert acl.rt.set_context(old) == 0
-        assert acl.rt.destroy_context(context) == 0
+        try:
+            status = acl.rt.set_context(old)
+            if status:
+                raise RuntimeError(f'restore ACL context failed: status={status}')
+        finally:
+            status = acl.rt.destroy_context(context)
+            if status:
+                raise RuntimeError(f'destroy ACL context failed: status={status}')
 
 
 def run_participation(runtime, case, lifecycle=False, seed=None, resident=False):
@@ -629,7 +638,10 @@ def run_participation(runtime, case, lifecycle=False, seed=None, resident=False)
                 if phase == 'rebind':
                     import shmem
 
-                    _, inactive, _ = _arena_copy(runtime)
+                    try:
+                        _, inactive, _ = _arena_copy(runtime)
+                    except RuntimeError as error:
+                        raise RuntimeError('cannot snapshot inactive arena before rebind') from error
                     _sync_state.withdraw(original)
                     replacement = _sync_state.allocate(runtime.shmem, shmem)
                     runtime.shmem._sync_arena = replacement
@@ -648,7 +660,10 @@ def run_participation(runtime, case, lifecycle=False, seed=None, resident=False)
                 first = first or artifact
                 if lifecycle and phase == 'fresh':
                     reject_inactive_state(runtime, artifact, user)
-                arena, before, padding = _arena_copy(runtime)
+                try:
+                    arena, before, padding = _arena_copy(runtime)
+                except RuntimeError as error:
+                    raise RuntimeError(f'cannot snapshot arena before phase {phase}') from error
                 flag.fill_(-17)
                 flag[:, 16 : (writers + 1) * 16 : 16] = 0
                 root.fill_(0x5A)
