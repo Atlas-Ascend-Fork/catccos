@@ -41,11 +41,16 @@ def require_rdma():
         pytest.skip("RDMA is not enabled in this build")
 
 
+def case_dtype(case):
+    dtype = getattr(case, "dtype", tla_dist.Float32)
+    return getattr(tla_dist, dtype) if isinstance(dtype, str) else dtype
+
+
 def kernel_args(module, test):
     def tensor(stride):
         value = tla_dist.make_fake_tensor(
-            getattr(tla_dist, getattr(test.case, "dtype", "Float32")),
-            (8 if getattr(test.case, "dtype", "") == "BFloat16" else test.total_rows, stride),
+            case_dtype(test.case),
+            (test.total_rows, stride),
             (stride, 1),
             addrspace=tla_dist.AddressSpace.gm,
             layout_tag=tla_dist.arch.RowMajor,
@@ -53,7 +58,7 @@ def kernel_args(module, test):
         return value.mark_layout_dynamic() if test.dynamic else value
 
     args = [tensor(test.dst_stride), tensor(test.src_stride)]
-    if test.kernel in (module["quiet_observe"], module["get_then_put"], module.get("bf16_quiet_observe")):
+    if test.kernel in (module["quiet_observe"], module["get_then_put"]):
         args.append(tensor(test.dst_stride))
     args.append(tla_dist.Int32(1))
     if test.kernel is module["empty_copy"]:
@@ -90,7 +95,7 @@ def test_e2e_kernel_compiles(tmp_path, transport, test, request):
     quiet_count = 2 if test.kernel is module["get_then_put"] else 3 if test.kernel is module["repeated_quiet"] else 1
     assert result.stdout.count(f"call @shmem_{transport}_quiet(") == quiet_count
     prefix = f"udma_{test.case.wqe_pipe}" if transport == "udma" else "rdma"
-    suffix = "_bfloat16_t" if getattr(test.case, "dtype", "") == "BFloat16" else ""
+    suffix = "_bfloat16_t" if case_dtype(test.case) is tla_dist.BFloat16 else ""
     assert (
         f"call @shmem_{prefix}_get{suffix}(" in result.stdout or f"call @shmem_{prefix}_put{suffix}(" in result.stdout
     )
