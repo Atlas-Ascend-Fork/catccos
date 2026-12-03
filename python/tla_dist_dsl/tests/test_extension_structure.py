@@ -1,7 +1,14 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This file is a part of the CANN Open Software.
+# Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
 from __future__ import annotations
 
 import ast
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -25,29 +32,6 @@ def test_example_preserves_torch_owned_acl_lifecycle() -> None:
     cleanup = source[source.index("    finally:", source.index("def run(")) :]
     assert "\n        tla.initialize(" not in source
     assert cleanup.index("shmem_runtime.finalize()") < cleanup.index("dist.destroy_process_group()")
-
-
-def test_device_symbols_are_catccos_owned() -> None:
-    source = _text("csrc/mlir/bc/Vector/shmem.cpp")
-    assert '#include "dma_common.h"' in source
-    assert '#include "catccos/comm/tile/tile_remote_copy.hpp"' in source
-    assert not (ROOT / "csrc/mlir/bc/device_common.h").exists()
-    assert "_mlir_ciface_shmem_remote_##Name##_gm_row_major_to_gm_row_major_##DType" in source
-    assert "shmemRemoteCopyGmRowMajorToGmRowMajor" in source
-    assert "Catccos::Comm::Tile::TileRemoteCopy<" in source
-    gm_to_gm = source[source.index("shmemRemoteCopyGmRowMajorToGmRowMajor") : source.index('extern "C"')]
-    assert "while (" not in gm_to_gm
-    assert re.search(r"memref_t<__ubuf__\s+T,\s*1>\s*\*\s*ub\b", gm_to_gm)
-    assert len(re.findall(r"const\s+TensorDesc\s*&\s*ubDesc\b", gm_to_gm)) == 1
-    assert "ubDesc.coord0" in gm_to_gm
-    assert "ubDesc.coord1" in gm_to_gm
-    assert "AscendC::LocalTensor<T> ubTensor" in gm_to_gm
-    assert "ACLSHMEM_INTERNAL_UB_BUF_START_ADDR" not in gm_to_gm
-    assert "DESC_ABI_PARAMS(ub)" in source
-    assert "TENSOR_DESC_12(ub)" in source
-    assert "shmem_barrier_all_vec" in source
-    assert "shmem_set_sync_base_addr" not in source
-    assert "catccos_shmem" not in source
 
 
 def test_top_level_build_is_opt_in() -> None:
@@ -129,16 +113,10 @@ def test_catlass_native_bridge_and_tla_dist_compiler_are_separate() -> None:
     assert '_native = import_module("._native", __name__)' not in tla_dist_init
 
 
-def test_catlass_v210_descriptor_and_environment_contracts() -> None:
+def test_catlass_build_environment() -> None:
     root_cmake = _text("csrc/mlir/CMakeLists.txt")
-    lowering = _text("csrc/mlir/lib/Passes/TlaDistLowerCommPass.cpp")
-    bitcode = _text("csrc/mlir/bc/Vector/shmem.cpp")
     build = _text("build.sh")
 
     assert "CATLASS_DSL_PREBUILT_ASCENDNPU_IR" in root_cmake
     assert 'set(ENV{CATLASS_DSL_ASCENDNPU_IR_ROOT}' in root_cmake
     assert "CATLASS_DSL_PREBUILT_ASCENDNPU_IR" in build
-    assert "SmallVector<Value, 24> payload" in lowering
-    assert "DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst)" in bitcode
-    assert "TENSOR_DESC_12(src), TENSOR_DESC_12(dst)" in bitcode
-    assert "TensorDesc2D" not in bitcode

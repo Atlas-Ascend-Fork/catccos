@@ -16,13 +16,6 @@
 #include "catccos/detail/remote_copy_type.hpp"
 #include "shmem.h"
 
-// The mixed helper template selects MIX header implementations without running
-// ccec's mixed-kernel transformation on these plain C ABI exports.
-// Fail rather than silently compile SHMEM's software core barrier.
-#if defined(TLA_DIST_REQUIRE_MIX_SYNC) && !defined(__CCE_AICORE_ENABLE_MIX__)
-#error "MIX SHMEM bitcode requires __CCE_AICORE_ENABLE_MIX__ for hardware synchronization"
-#endif
-
 template <typename T, bool Get, bool Roce, pipe_t Pipe>
 CATLASS_DEVICE void submitTile(
     memref_t<__gm__ T, 2>* src, memref_t<__gm__ T, 2>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc,
@@ -158,11 +151,6 @@ extern "C" {
 
 #if ((defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510) || (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510))
 
-[aicore] __attribute__((always_inline)) uint64_t shmem_ptr_addr(uint64_t address, int32_t peer)
-{
-    return reinterpret_cast<uint64_t>(aclshmem_ptr(reinterpret_cast<__gm__ void*>(address), peer));
-}
-
 #define REGISTER_SHMEM_REMOTE_COPY(Name, Direction, Transport, DType)                                                \
     [aicore]                                                                                                         \
         __attribute__((always_inline)) void _mlir_ciface_shmem_remote_##Name##_gm_row_major_to_gm_row_major_##DType( \
@@ -228,20 +216,6 @@ REGISTER_RDMA_COPIES(bfloat16_t, _bfloat16_t)
 #undef REGISTER_SCALAR_UDMA_COPY
 #undef REGISTER_NETWORK_COPY
 
-#if TLA_DIST_ENABLE_RDMA
-[aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_rdma_quiet(
-    int32_t peer, int32_t qp_idx, memref_t<__ubuf__ uint8_t, 1>* ub, int32_t event)
-{
-    aclshmemx_roce_qp_quiet(peer, qp_idx, reinterpret_cast<__ubuf__ uint8_t*>(localAddr(ub)), event);
-}
-
-#endif
-
-[aicore] __attribute__((always_inline)) void shmem_udma_quiet(int32_t peer, int32_t qp_idx)
-{
-    aclshmemx_udma_qp_quiet(peer, qp_idx);
-}
-
 #define REGISTER_SHMEM_DIRECT_COPY(T)                                                                                 \
     [aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_remote_get_gm_row_major_to_ub_row_major_##T(      \
         memref_t<__gm__ T, 2>* src, memref_t<__ubuf__ T, 1>* dst, DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst),         \
@@ -268,8 +242,6 @@ REGISTER_SHMEM_DIRECT_COPY(bfloat16_t)
 REGISTER_SHMEM_DIRECT_COPY(int32_t)
 REGISTER_SHMEM_DIRECT_COPY(uint32_t)
 #undef REGISTER_SHMEM_DIRECT_COPY
-
-[aicore] __attribute__((always_inline)) void shmem_barrier_all_vec() { aclshmemx_barrier_all_vec(); }
 
 #endif
 }

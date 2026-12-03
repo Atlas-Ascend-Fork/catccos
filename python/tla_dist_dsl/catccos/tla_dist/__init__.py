@@ -15,16 +15,20 @@ import catlass.tla as _catlass
 # Import CATCCOS-owned modules by their fully qualified names so upstream
 # exports cannot shadow the private implementation modules.
 _version = import_module("._version", __name__)
-_comm = import_module("._comm", __name__)
+amo = import_module(".amo", __name__)
+collective = import_module(".collective", __name__)
+direct = import_module(".direct", __name__)
+mem = import_module(".mem", __name__)
+rma = import_module(".rma", __name__)
 _compiler = import_module(".compiler", __name__)
 distributed = import_module(".distributed", __name__)
 params = import_module(".params", __name__)
 
 __version__ = _version.__version__
-barrier_all = _comm.barrier_all
-quiet = _comm.quiet
-remote_copy = _comm.remote_copy
-shmem_ptr = _comm.shmem_ptr
+barrier_all = collective.barrier_all
+quiet = direct.quiet
+remote_copy = rma.remote_copy
+shmem_ptr = mem.shmem_ptr
 CompileCallable = _compiler.CompileCallable
 compile = _compiler.compile
 
@@ -39,12 +43,17 @@ __all__ = [  # noqa: PLE0604 - the pinned upstream export list is intentional
     *_BASE_EXPORTS,
     "CompileCallable",
     "__version__",
+    "amo",
     "barrier_all",
+    "collective",
     "compile",
+    "direct",
     "distributed",
+    "mem",
     "params",
     "quiet",
     "remote_copy",
+    "rma",
     "shmem_ptr",
 ]
 
