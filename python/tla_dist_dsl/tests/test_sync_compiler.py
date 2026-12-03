@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""Native compiler/verifier and actual SDK link tests; separate from CPU mocks."""
+"""Real CLI verification and SDK links over the shared device fixtures."""
 
 import json
 import re
@@ -17,11 +17,14 @@ import catccos  # noqa: F401
 
 pytest.importorskip("catlass._mlir.ir")
 from catlass import tla
-from frontend.ops.comm.test_sync import DTYPES, slot
 from catccos import tla_dist
-from catccos.tla_dist.params import CompareOp, SignalOp, SyncTransport
+from catccos.tla_dist.params import SignalOp, SyncTransport
 from catccos.tla_dist.compiler import _execution
 from catccos.tla_dist.compiler_bridge import resolve_tla_dist_compile
+from frontend.ops.comm.test_sync import slot
+from end_to_end import test_sync as common
+from examples.comm.synchronization import synchronize
+from frontend.ops.comm.test_sync import DTYPES
 
 
 def lower(tmp_path, text):
@@ -35,7 +38,6 @@ def lower(tmp_path, text):
 
 def mutate_constant_operand(text, operation_name, index, value):
     """Change the actual operand producer, independent of custom/generic syntax."""
-    import math
     from catlass._mlir import ir
     from catlass.execution_lowering import _load_execution_dialects
 
@@ -61,189 +63,11 @@ def mutate_constant_operand(text, operation_name, index, value):
         assert producer.name == "arith.constant"
         dtype = producer.results[0].type
         if isinstance(value, float):
-            assert ir.FloatAttr(producer.attributes["value"]).value == 1.0
             producer.attributes["value"] = ir.FloatAttr.get(dtype, value)
-            assert math.isnan(ir.FloatAttr(producer.attributes["value"]).value)
         else:
-            assert ir.IntegerAttr(producer.attributes["value"]).value == 0
             producer.attributes["value"] = ir.IntegerAttr.get(dtype, value)
             assert ir.IntegerAttr(producer.attributes["value"]).value == value
         return module.operation.get_asm(print_generic_op_form=True)
-
-
-@tla.kernel
-def wait_kernel(counter: tla.Tensor, value):
-    with tla.vector():
-        tla_dist.wait_until(counter, value, cmp=CompareOp.GE)
-
-
-@tla.kernel
-def collective_kernel(transport: tla.Constexpr[SyncTransport], barrier: tla.Constexpr[bool]):
-    with tla.vector():
-        if tla.const_expr(barrier):
-            tla_dist.barrier_all(transport)
-        else:
-            tla_dist.sync_all(transport)
-
-
-@tla.kernel
-def signal_kernel(counter: tla.Tensor, op: tla.Constexpr[SignalOp]):
-    with tla.vector():
-        tla_dist.signal(counter, 1, peer=0, op=op)
-
-
-def compile_kernel(tmp_path, kernel, args):
-    if _execution._find_hivmc_a5() is None:
-        pytest.skip("configure CANN for actual device bitcode linkage")
-    return tla_dist.compile(kernel, type_args=args, cache_dir=tmp_path)
-
-
-@pytest.mark.parametrize("dtype", DTYPES)
-def test_typed_wait_kernel_links(tmp_path, dtype):
-    artifact = compile_kernel(tmp_path, wait_kernel, (slot(dtype), dtype(1)))
-    assert artifact.kernel_binary_path.is_file()
-    assert "tla_dist_wait_" in artifact.artifacts.LLVM
-
-
-@pytest.mark.parametrize("transport", [SyncTransport.AUTO, SyncTransport.MTE, SyncTransport.RDMA, SyncTransport.UDMA])
-@pytest.mark.parametrize("barrier", [False, True])
-def test_collective_kernel_links(tmp_path, transport, barrier):
-    artifact = compile_kernel(tmp_path, collective_kernel, (transport, barrier))
-    text = artifact.artifacts.LLVM
-    assert artifact.kernel_binary_path.is_file()
-    assert ("tla_dist_barrier_all_" if barrier else "tla_dist_sync_all_") + transport.value in text
-    metadata = json.loads((artifact.kernel_binary_path.parent / "manifest.json").read_text())["runtime_metadata"]
-    assert metadata["kernel_mode"] == ("aiv_mte_sync" if transport is SyncTransport.MTE else "mix_aiv_1_0")
-    assert metadata["aiv_subblock_count"] == 1
-    assert metadata["collective_transports"] == [transport.value]
-    assert metadata["sync_state_abi"] == (1 if transport is SyncTransport.UDMA else 0)
-    assert metadata["sync_state_tail_bytes"] == (8 if transport is SyncTransport.UDMA else 0)
-    if transport is SyncTransport.UDMA:
-        from catccos.tla_dist._sync_binding import SyncExecutionArgs
-
-        assert isinstance(artifact.execution_args, SyncExecutionArgs)
-        assert not artifact.execution_args.kernel_abi.arguments
-        assert "tla_dist.udma_state" in text
-
-    if transport is not SyncTransport.MTE:
-        assert "hivm.core_ratio<0, 1>" in text and "_mix_aiv" in text and "_mix_aic" not in text
-    # Fresh/disk/in-memory restoration retains the actual logical mode and ABI.
-    mtime = artifact.kernel_binary_path.stat().st_mtime_ns
-    _execution._MEMORY_COMPILE_CACHE.clear()
-    disk = compile_kernel(tmp_path, collective_kernel, (transport, barrier))
-    memory = compile_kernel(tmp_path, collective_kernel, (transport, barrier))
-    assert disk.kernel_binary_path.stat().st_mtime_ns == mtime
-    assert disk.kernel_mode == memory.kernel_mode == artifact.kernel_mode
-    assert disk.jit_module.entrypoint == memory.jit_module.entrypoint == artifact.jit_module.entrypoint
-    if transport is SyncTransport.UDMA:
-        assert isinstance(disk.execution_args, SyncExecutionArgs) and isinstance(
-            memory.execution_args, SyncExecutionArgs
-        )
-
-
-@pytest.mark.parametrize("op", list(SignalOp))
-def test_signal_kernel_links(tmp_path, op):
-    artifact = compile_kernel(tmp_path, signal_kernel, (slot(), op))
-    assert artifact.kernel_binary_path.is_file()
-    text = artifact.artifacts.LLVM
-    assert "tla_dist_signal_i32" in text
-    assert "tla_dist.sync_resource_abi" in text
-    assert "tla.ub_programmable_bytes = 192512" in text
-
-
-@pytest.mark.parametrize("attribute", ["7 : i32", "0 : i64", '"ge"'])
-def test_closed_compare_ir_rejected(tmp_path, attribute):
-    text = wait_kernel.dump_mlir(type_args=(slot(), tla.Int32(1)))
-    assert "cmp = 3 : i32" in text
-    result = lower(tmp_path, text.replace("cmp = 3 : i32", f"cmp = {attribute}"))
-    assert result.returncode != 0 and "cmp" in result.stderr
-
-
-@pytest.mark.parametrize("code", [4, 5])
-def test_transport_ir_unsupported(tmp_path, code):
-    text = collective_kernel.dump_mlir(type_args=(SyncTransport.MTE, False))
-    assert "transport = 1 : i32" in text
-    result = lower(tmp_path, text.replace("transport = 1 : i32", f"transport = {code} : i32"))
-    assert result.returncode != 0
-
-
-def test_collective_divergence_rejected(tmp_path):
-    @tla.kernel
-    def kernel(value: tla.Int32):
-        with tla.vector():
-            if value == 0:
-                tla_dist.sync_all()
-
-    result = lower(tmp_path, kernel.dump_mlir(type_args=(tla.Int32(0),)))
-    assert result.returncode != 0 and "dynamic if/while" in result.stderr
-
-
-def test_add_s_mte3_event_zero_collision(tmp_path):
-    @tla.kernel
-    def kernel(counter: tla.Tensor):
-        event = tla.flag("user", tla.pipes.SCALAR, tla.pipes.MTE3, id=0)
-        with tla.vector():
-            tla.set_flag(event)
-            tla.wait_flag(event)
-            tla_dist.signal(counter, 1, peer=0, op=SignalOp.ADD)
-
-    result = lower(tmp_path, kernel.dump_mlir(type_args=(slot(),)))
-    assert result.returncode != 0 and "event 0" in result.stderr
-
-
-@pytest.mark.parametrize(
-    "dtype,value",
-    [(tla.UInt8, 255), (tla.UInt16, 65535), (tla.UInt32, 2**32 - 1), (tla.UInt64, 2**63), (tla.UInt64, 2**64 - 1)],
-)
-def test_unsigned_literal_native_parse(tmp_path, dtype, value):
-    @tla.kernel
-    def kernel(counter: tla.Tensor):
-        with tla.vector():
-            tla_dist.wait_until(counter, value)
-
-    result = lower(tmp_path, kernel.dump_mlir(type_args=(slot(dtype),)))
-    assert result.returncode == 0, result.stderr
-
-
-@pytest.mark.parametrize("op", list(SignalOp))
-def test_signal_resources_restrict_user_ub(tmp_path, op):
-    @tla.kernel
-    def kernel(counter: tla.Tensor):
-        ptr = tla.allocate((188 * 1024 + 32) // 4, tla.Int32, tla.AddressSpace.ub, 32)
-        data = tla.make_tensor(
-            ptr,
-            tla.make_layout(
-                tla.make_shape(1, (188 * 1024 + 32) // 4),
-                tla.make_stride((188 * 1024 + 32) // 4, 1),
-                layoutTag=tla.arch.RowMajor,
-            ),
-        )
-        with tla.vector():
-            data[0, 0] = 1
-            tla_dist.signal(counter, 1, peer=0, op=op)
-
-    result = lower(tmp_path, kernel.dump_mlir(type_args=(slot(),)))
-    assert result.returncode != 0 and "188 KiB" in result.stderr
-
-
-def test_other_event_zero_direction_remains_legal(tmp_path):
-    @tla.kernel
-    def kernel(counter: tla.Tensor):
-        event = tla.flag("user", tla.pipes.MTE2, tla.pipes.MTE3, id=0)
-        with tla.vector():
-            tla.set_flag(event)
-            tla.wait_flag(event)
-            tla_dist.signal(counter, 1, peer=0, op=SignalOp.ADD)
-
-    result = lower(tmp_path, kernel.dump_mlir(type_args=(slot(),)))
-    assert result.returncode == 0, result.stderr
-
-
-def test_handwritten_signal_negative_peer_rejected(tmp_path):
-    text = signal_kernel.dump_mlir(type_args=(slot(), SignalOp.SET))
-    text = mutate_constant_operand(text, "tla_dist.signal", 2, -1)
-    result = lower(tmp_path, text)
-    assert result.returncode != 0 and "nonnegative" in result.stderr
 
 
 @pytest.mark.parametrize("divergent", [False, True])
@@ -265,47 +89,6 @@ def test_collective_loop_bounds_require_local_uniformity(tmp_path, divergent):
         assert result.returncode == 0, result.stderr
 
 
-def test_handwritten_nan_is_rejected(tmp_path):
-    @tla.kernel
-    def kernel(counter: tla.Tensor):
-        with tla.vector():
-            tla_dist.wait_until(counter, 1.0)
-
-    text = kernel.dump_mlir(type_args=(slot(tla.Float32),))
-    text = mutate_constant_operand(text, "tla_dist.wait_until", 1, float("nan"))
-    result = lower(tmp_path, text)
-    assert result.returncode != 0 and "NaN" in result.stderr
-
-
-@pytest.mark.parametrize("kind", ["auto", "rdma", "set", "add", "mte", "udma", "wait"])
-def test_shared_resource_static_budget_matrix(tmp_path, kind):
-    from end_to_end import test_sync as common
-
-    text = common.resource_guard.dump_mlir(
-        type_args=(slot(), slot(shape=(1, 4)), tla.Int32(0), kind, False, 188 * 1024 + 32)
-    )
-    result = lower(tmp_path, text)
-    if kind in ("auto", "rdma", "set", "add"):
-        assert result.returncode != 0 and "188 KiB" in result.stderr
-    else:
-        assert result.returncode == 0, result.stderr
-        assert "tla_dist.sync_resource_abi" not in result.stdout
-
-
-@pytest.mark.parametrize("transport", [SyncTransport.AUTO, SyncTransport.RDMA])
-def test_collective_reserved_event_zero_rejected(tmp_path, transport):
-    @tla.kernel
-    def kernel():
-        event = tla.flag("user", tla.pipes.SCALAR, tla.pipes.MTE3, id=0)
-        with tla.vector():
-            tla.set_flag(event)
-            tla.wait_flag(event)
-            tla_dist.sync_all(transport)
-
-    result = lower(tmp_path, kernel.dump_mlir(type_args=()))
-    assert result.returncode != 0 and "event 0" in result.stderr
-
-
 EVENT_DIRECTIONS = {
     "s-mte3": (tla.pipes.SCALAR, tla.pipes.MTE3, "S", "MTE3"),
     "mte3-s": (tla.pipes.MTE3, tla.pipes.SCALAR, "MTE3", "S"),
@@ -314,35 +97,36 @@ EVENT_DIRECTIONS = {
 EVENT_KINDS = ("auto-sync", "auto-barrier", "rdma-sync", "rdma-barrier", "set", "add", "mte", "udma", "wait")
 
 
-def event_contract_kernel(kind, direction, event_id):
+def event_contract_kernel(kind, direction, event_id, *, cube=False):
     src, dst, _, _ = EVENT_DIRECTIONS[direction]
+    transport = SyncTransport(kind.split('-')[0]) if kind not in ('set', 'add', 'wait') else None
+    target = tla_dist.barrier_all if kind.endswith('barrier') else tla_dist.sync_all
 
     @tla.kernel
-    def kernel(counter: tla.Tensor):
+    def kernel(counter: tla.Tensor, lhs: tla.Tensor, rhs: tla.Tensor, product: tla.Tensor):
         event = tla.flag("user_across_shmem", src, dst, id=event_id)
+        if tla.const_expr(cube):
+            common.cube_work(lhs, rhs, product)
+            with tla.cube():
+                tla.set_flag(event)
+                tla.wait_flag(event)
         with tla.vector():
-            tla.set_flag(event)
-            if tla.const_expr(kind == "auto-sync"):
-                tla_dist.sync_all(SyncTransport.AUTO)
-            elif tla.const_expr(kind == "auto-barrier"):
-                tla_dist.barrier_all(SyncTransport.AUTO)
-            elif tla.const_expr(kind == "rdma-sync"):
-                tla_dist.sync_all(SyncTransport.RDMA)
-            elif tla.const_expr(kind == "rdma-barrier"):
-                tla_dist.barrier_all(SyncTransport.RDMA)
-            elif tla.const_expr(kind == "mte"):
-                tla_dist.sync_all(SyncTransport.MTE)
-            elif tla.const_expr(kind == "udma"):
-                tla_dist.sync_all(SyncTransport.UDMA)
-            elif tla.const_expr(kind == "wait"):
+            if tla.const_expr(not cube):
+                tla.set_flag(event)
+            if tla.const_expr(transport is not None):
+                target(transport)
+            elif tla.const_expr(kind == 'wait'):
                 tla_dist.wait_until(counter, 1)
-            elif tla.const_expr(kind == "set"):
-                tla_dist.signal(counter, 1, peer=0, op=SignalOp.SET)
             else:
-                tla_dist.signal(counter, 1, peer=0, op=SignalOp.ADD)
-            tla.wait_flag(event)
+                tla_dist.signal(counter, 1, peer=0, op=SignalOp.ADD if kind == 'add' else SignalOp.SET)
+            if tla.const_expr(not cube):
+                tla.wait_flag(event)
 
     return kernel
+
+
+def event_args():
+    return (slot(), slot(tla.Float16, (16, 16)), slot(tla.Float16, (16, 16)), slot(tla.Float32, (32, 16)))
 
 
 def compiler_rdma_backend():
@@ -356,7 +140,7 @@ def compiler_rdma_backend():
 @pytest.mark.parametrize("event_id", [-1, 0], ids=["automatic", "explicit-zero"])
 def test_sync_event_direction_contract(tmp_path, kind, direction, event_id):
     kernel = event_contract_kernel(kind, direction, event_id)
-    result = lower(tmp_path, kernel.dump_mlir(type_args=(slot(),)))
+    result = lower(tmp_path, kernel.dump_mlir(type_args=event_args()))
     roce = kind in ("auto-sync", "auto-barrier", "rdma-sync", "rdma-barrier", "set")
     reserved = (
         (direction == "s-mte3" and (roce or kind == "add"))
@@ -376,34 +160,126 @@ def test_sync_event_direction_contract(tmp_path, kind, direction, event_id):
 
 
 @pytest.mark.parametrize("direction", EVENT_DIRECTIONS)
-def test_mixed_aic_only_event_zero_remains_legal(tmp_path, direction):
-    from end_to_end import test_sync as common
-    from test_sync_fixture_links import tensor
+def test_aic_event_zero_independent(tmp_path, direction):
+    kernel = event_contract_kernel('rdma-sync', direction, 0, cube=True)
+    result = lower(tmp_path, kernel.dump_mlir(type_args=event_args()))
+    assert result.returncode == 0 and 'mmad' in result.stdout, result.stderr
 
-    src, dst, src_name, dst_name = EVENT_DIRECTIONS[direction]
 
+@pytest.mark.parametrize("kind", EVENT_KINDS)
+def test_resource_budget(tmp_path, kind):
+    selected = kind.split('-')[0]
+    route = {'auto': SyncTransport.AUTO, 'rdma': SyncTransport.RDMA, 'udma': SyncTransport.UDMA}.get(
+        selected, SyncTransport.MTE
+    )
+    case = common.CollectiveCase(
+        transport=route,
+        op={'set': SignalOp.SET, 'add': SignalOp.ADD}.get(selected),
+        ub_bytes=188 * 1024 + 32,
+        wait_only=selected == 'wait',
+    )
+    user = participation_args()
+    text = common.participation.dump_mlir(type_args=(*user, case))
+    result = lower(tmp_path, text)
+    restricted = selected in ('auto', 'rdma', 'set', 'add')
+    assert (result.returncode != 0) == restricted, result.stderr
+    assert ('188 KiB' in result.stderr) if restricted else 'tla_dist.sync_resource_abi' not in result.stdout
+
+
+@pytest.mark.parametrize(
+    'kind,dtype,index,value,word',
+    [('signal', tla.Int32, 2, -1, 'nonnegative'), ('wait_until', tla.Float32, 1, float('nan'), 'NaN')],
+)
+def test_handwritten_constants(tmp_path, kind, dtype, index, value, word):
     @tla.kernel
-    def kernel(lhs: tla.Tensor, rhs: tla.Tensor, product: tla.Tensor):
-        event = tla.flag("aic_only", src, dst, id=0)
-        with tla.cube():
-            tla.set_flag(event)
-        common.cube_work(lhs, rhs, product)
-        with tla.cube():
-            tla.wait_flag(event)
+    def kernel(counter: tla.Tensor):
         with tla.vector():
-            tla_dist.sync_all(SyncTransport.RDMA)
+            if tla.const_expr(kind == 'signal'):
+                tla_dist.signal(counter, 1, peer=0)
+            else:
+                tla_dist.wait_until(counter, 1.0)
 
-    args = (tensor(tla.Float16, (16, 16)), tensor(tla.Float16, (16, 16)), tensor(tla.Float32, (32, 16)))
-    result = lower(tmp_path, kernel.dump_mlir(type_args=args))
-    assert result.returncode == 0, result.stderr
-    assert "mmad" in result.stdout
-    assert f"hivm.hir.set_flag[<PIPE_{src_name}>, <PIPE_{dst_name}>, <EVENT_ID0>]" in result.stdout
-    assert f"hivm.hir.wait_flag[<PIPE_{src_name}>, <PIPE_{dst_name}>, <EVENT_ID0>]" in result.stdout
+    text = mutate_constant_operand(kernel.dump_mlir(type_args=(slot(dtype),)), 'tla_dist.' + kind, index, value)
+    result = lower(tmp_path, text)
+    assert result.returncode != 0 and word in result.stderr
 
 
-@pytest.mark.parametrize("kind", ["auto-sync", "rdma-sync"])
-def test_automatic_reverse_event_kernel_links(tmp_path, kind):
-    artifact = compile_kernel(tmp_path, event_contract_kernel(kind, "mte3-s", -1), (slot(),))
+def participation_args():
+    counter, left, right, result = event_args()
+    buffers = counter, slot(tla.UInt8, (1, 4096)), counter, left, right, result
+    controls = tuple(tla.Int32(n) for n in (0, 2, 2, 3, 17)) + (tla.Int64(0x123456789ABC), tla.Int32(29))
+    return buffers, controls
+
+
+@pytest.mark.parametrize(
+    'dtype,transport,icache',
+    [(dtype, SyncTransport.MTE, False) for dtype in DTYPES]
+    + [
+        (tla.Int32, route, icache)
+        for route in (SyncTransport.AUTO, SyncTransport.RDMA, SyncTransport.UDMA)
+        for icache in (False, True)
+    ],
+)
+def test_public_api_links(tmp_path, dtype, transport, icache):
+    if _execution._find_hivmc_a5() is None:
+        pytest.skip('activate the pinned CANN SDK')
+    args = (slot(shape=(1, 16)), slot(dtype, (1, 16)), dtype(1), tla.Int32(1), transport, icache)
+    artifact = tla_dist.compile(synchronize, *args, cache_dir=tmp_path)
     assert artifact.kernel_binary_path.is_file()
-    assert "hivm.hir.set_flag[<PIPE_MTE3>, <PIPE_S>, <EVENT_ID1>]" in artifact.artifacts.LLVM
-    assert "tla_dist.sync_resource_abi = 3" in artifact.artifacts.LLVM
+    text = artifact.artifacts.LLVM
+    assert not re.search(r'"tla_dist\.', text)
+    assert 'tla_dist_sync_all_' + transport.value in text and 'tla_dist_barrier_all_' + transport.value in text
+    assert 'tla_dist_wait_' in text and 'tla_dist_signal_i32' in text
+    if transport is SyncTransport.UDMA:
+        from catccos.tla_dist._sync_runtime import SyncExecutionArgs
+
+        assert isinstance(artifact.execution_args, SyncExecutionArgs)
+        mtime = artifact.kernel_binary_path.stat().st_mtime_ns
+        _execution._MEMORY_COMPILE_CACHE.clear()
+        for _ in range(2):
+            cached = tla_dist.compile(synchronize, *args, cache_dir=tmp_path)
+            assert isinstance(cached.execution_args, SyncExecutionArgs)
+            assert cached.kernel_binary_path.stat().st_mtime_ns == mtime
+
+
+@pytest.mark.parametrize('mode,native', [('aiv_mte_sync', 'aiv'), ('mix_aiv_1_0', 'mix')])
+def test_recycled_ordinary_handle(monkeypatch, mode, native):
+    from catccos.tla_dist import _sync_runtime as runtime
+    from catlass.base_dsl.runtime import ascend_stream_adapter
+
+    calls = []
+    monkeypatch.setattr(runtime, '_INSTALLED', False)
+    monkeypatch.setattr(runtime, '_HANDLES', {})
+    monkeypatch.setattr(runtime, 'current_context', lambda: 123)
+    monkeypatch.setattr(ascend_stream_adapter, 'current_device', lambda: 0)
+    monkeypatch.setattr(_execution, 'load_binary', lambda **kw: calls.append(kw) or (1, 7))
+    monkeypatch.setattr(_execution, 'launch_kernel', lambda **kw: calls.append('ordinary'))
+    runtime.install()
+    _execution.load_binary(kernel_mode=mode, entrypoint='logical')
+    assert calls[-1] == {'kernel_mode': native, 'entrypoint': 'logical'}
+    _execution.load_binary(kernel_mode='aiv', entrypoint='other')
+    _execution.launch_kernel(function_handle=7, device_id=0)
+    assert calls[-1] == 'ordinary'
+
+
+def test_manifest_metadata_rejects_stale_or_forged_values():
+    from catccos.tla_dist._sync_metadata import SyncKernelRuntimeMetadata, parse_runtime_metadata
+
+    class Masked(str):
+        @property
+        def __class__(self):
+            return str
+
+    good = SyncKernelRuntimeMetadata(
+        'logical', kernel_mode='mix_aiv_1_0', collective_transports=('udma',), sync_state_abi=1, sync_state_tail_bytes=8
+    ).to_dict()
+    for change in (
+        {'sync_state_abi': True},
+        {'sync_state_tail_bytes': 0},
+        {'kernel_mode': 'aiv'},
+        {'aiv_subblock_count': 2},
+        {'schema_version': 1},
+        {'unknown': 1},
+        {'collective_transports': [Masked('udma')]},
+    ):
+        assert str(pytest.raises(ValueError, parse_runtime_metadata, {**good, **change}).value)

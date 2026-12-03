@@ -98,19 +98,15 @@ class ShmemRuntime:
             raise ShmemRuntimeError(f"ACLSHMEM UID initialization failed with status {result}")
         from ._shmem_contract import MTE_OFFSET, MTE_BYTES, MTE_EVENT
 
-        try:
-            result = shmem.aclshmemx_set_mte_config(MTE_OFFSET, MTE_BYTES, MTE_EVENT)
-            if result not in (None, 0):
-                raise ShmemRuntimeError(f"ACLSHMEM MTE resource configuration failed with status {result}")
-            result = shmem.aclshmemx_set_rdma_config(MTE_OFFSET, MTE_BYTES, MTE_EVENT)
-            if result not in (None, 0):
-                raise ShmemRuntimeError(f"ACLSHMEM RDMA resource configuration failed with status {result}")
-        except Exception:
-            shmem.aclshmem_finalize()
-            raise
         self._shmem = shmem
         self._initialized = True
         try:
+            for engine in ("mte", "rdma"):
+                result = getattr(shmem, f"aclshmemx_set_{engine}_config")(MTE_OFFSET, MTE_BYTES, MTE_EVENT)
+                if result not in (None, 0):
+                    raise ShmemRuntimeError(
+                        f"ACLSHMEM {engine.upper()} resource configuration failed with status {result}"
+                    )
             from ._sync_state import allocate
 
             self._sync_arena = allocate(self, shmem)

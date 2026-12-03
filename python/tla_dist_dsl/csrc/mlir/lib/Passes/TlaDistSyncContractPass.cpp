@@ -17,7 +17,6 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Matchers.h"
 #include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/STLExtras.h"
 using namespace mlir;
 namespace tla_dist {
@@ -44,36 +43,14 @@ bool locallyUniform(Value value, func::FuncOp function, llvm::SmallPtrSetImpl<Op
     if (!op || !visiting.insert(op).second)
         return false;
     StringRef name = op->getName().getStringRef();
-    bool arithmetic = llvm::StringSwitch<bool>(name)
-                          .Case("arith.constant", true)
-                          .Case("arith.addi", true)
-                          .Case("arith.subi", true)
-                          .Case("arith.muli", true)
-                          .Case("arith.divsi", true)
-                          .Case("arith.divui", true)
-                          .Case("arith.remsi", true)
-                          .Case("arith.remui", true)
-                          .Case("arith.minsi", true)
-                          .Case("arith.minui", true)
-                          .Case("arith.maxsi", true)
-                          .Case("arith.maxui", true)
-                          .Case("arith.cmpi", true)
-                          .Case("arith.select", true)
-                          .Case("arith.index_cast", true)
-                          .Case("arith.index_castui", true)
-                          .Case("arith.extsi", true)
-                          .Case("arith.extui", true)
-                          .Case("arith.trunci", true)
-                          .Case("arith.andi", true)
-                          .Case("arith.ori", true)
-                          .Case("arith.xori", true)
-                          .Case("arith.shli", true)
-                          .Case("arith.shrsi", true)
-                          .Case("arith.shrui", true)
-                          .Case("arith.ceildivsi", true)
-                          .Case("arith.ceildivui", true)
-                          .Case("arith.floordivsi", true)
-                          .Default(false);
+    bool arithmetic = llvm::is_contained(
+        ArrayRef<StringRef>{
+            "arith.constant", "arith.addi",      "arith.subi",       "arith.muli",         "arith.divsi", "arith.divui",
+            "arith.remsi",    "arith.remui",     "arith.minsi",      "arith.minui",        "arith.maxsi", "arith.maxui",
+            "arith.cmpi",     "arith.select",    "arith.index_cast", "arith.index_castui", "arith.extsi", "arith.extui",
+            "arith.trunci",   "arith.andi",      "arith.ori",        "arith.xori",         "arith.shli",  "arith.shrsi",
+            "arith.shrui",    "arith.ceildivsi", "arith.ceildivui",  "arith.floordivsi"},
+        name);
     bool allowed = arithmetic || name == "builtin.unrealized_conversion_cast" || name == "memref.dim" ||
                    name == "memref.extract_strided_metadata" || name == "tla.arch.block_num";
     bool result = allowed && op->getNumRegions() == 0 && llvm::all_of(op->getOperands(), [&](Value operand) {
@@ -90,9 +67,6 @@ public:
     {
         auto result = getOperation().walk([&](Operation* op) {
             bool collective = isa<SyncAllOp, BarrierAllOp>(op);
-            if (isa<SignalOp>(op)) {
-                getOperation()->setAttr("tla_dist.sync_resources", UnitAttr::get(&getContext()));
-            }
             if (!collective)
                 return WalkResult::advance();
             auto fail = [&](StringRef text) {
@@ -113,15 +87,8 @@ public:
             mask |= 1U << static_cast<unsigned>(transport);
             getOperation()->setAttr(
                 "tla_dist.collective_transports", IntegerAttr::get(IntegerType::get(&getContext(), 32), mask));
-            if (transport == SyncTransport::AUTO || transport == SyncTransport::RDMA)
-                getOperation()->setAttr("tla_dist.sync_resources", UnitAttr::get(&getContext()));
             if (transport == SyncTransport::UDMA)
                 function->setAttr("tla_dist.udma_state_abi", IntegerAttr::get(IntegerType::get(&getContext(), 32), 1));
-            if (transport != SyncTransport::AUTO) {
-                getOperation()->setAttr("tla_dist.mte_world_sync", UnitAttr::get(&getContext()));
-                if (core.getFuncCoreType() == hivm::TFuncCoreType::MIX)
-                    getOperation()->setAttr("tla_dist.mte_mixed_sync", UnitAttr::get(&getContext()));
-            }
             for (Operation* parent = op->getParentOp(); parent != function.getOperation();
                  parent = parent->getParentOp()) {
                 if (isa<scf::IfOp, scf::WhileOp>(parent))
@@ -141,16 +108,11 @@ public:
                 getOperation()->setAttr("tla_dist.single_mix_aiv", UnitAttr::get(&getContext()));
             return WalkResult::advance();
         });
-        if (result.wasInterrupted())
+        if (result.wasInterrupted()) {
             signalPassFailure();
-    }
-};
-class AppendSyncStatePass final : public PassWrapper<AppendSyncStatePass, OperationPass<ModuleOp>> {
-public:
-    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(AppendSyncStatePass)
-    StringRef getArgument() const override { return "tla_dist-append-sync-state"; }
-    void runOnOperation() override
-    {
+            return;
+        }
+        // The validated functions receive the physical tail before ABI lowering.
         for (auto function : getOperation().getOps<func::FuncOp>()) {
             if (!function->hasAttr("tla_dist.udma_state_abi") || function.isDeclaration())
                 continue;
@@ -218,6 +180,5 @@ public:
 };
 } // namespace
 std::unique_ptr<Pass> createValidateSyncContractPass() { return std::make_unique<ValidateSyncContractPass>(); }
-std::unique_ptr<Pass> createAppendSyncStatePass() { return std::make_unique<AppendSyncStatePass>(); }
 std::unique_ptr<Pass> createFinalizeSyncMetadataPass() { return std::make_unique<FinalizeSyncMetadataPass>(); }
 } // namespace tla_dist

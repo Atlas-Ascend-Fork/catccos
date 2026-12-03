@@ -20,6 +20,7 @@ from catlass._mlir import ir as mlir_ir  # type: ignore[import-not-found]
 from catlass.base_dsl.typing import Numeric
 from catlass.execution_lowering import TlaLoweringError
 from catlass.tla.typing import Tensor
+from ._shmem_contract import exact
 
 
 def _as_integer_value(value: Any, width: int, *, loc: mlir_ir.Location | None) -> mlir_ir.Value:
@@ -164,16 +165,14 @@ def _threshold(name: str, value: Any, dtype: str, loc: Any) -> mlir_ir.Value:
     scalar_type = Numeric.from_dtype_token(dtype)
     if isinstance(value, Numeric):
         # Matching dtype requires the concrete Numeric class, not a user subclass.
-        actual_class = type(value)
-        if not isinstance(value, scalar_type) or actual_class is not scalar_type:
+        if not exact(value, scalar_type):
             raise TlaLoweringError(f"{name}: runtime threshold must match counter dtype {dtype}")
         constant = value.value
         if not isinstance(constant, (int, float, bool)):
             return value.ir_value()
         value = constant
-    constant_class = type(value)
     if dtype == "f32":
-        if not isinstance(value, (int, float)) or constant_class not in (int, float):
+        if not (exact(value, int) or exact(value, float)):
             raise TlaLoweringError(f"{name}: Float32 threshold requires int or float")
         try:
             original_finite = math.isfinite(value)
@@ -185,7 +184,7 @@ def _threshold(name: str, value: Any, dtype: str, loc: Any) -> mlir_ir.Value:
         if math.isnan(value):
             raise TlaLoweringError(f"{name}: NaN thresholds are unsupported")
     else:
-        if not isinstance(value, int) or constant_class is not int:
+        if not exact(value, int):
             raise TlaLoweringError(f"{name}: integer threshold requires int (not bool)")
         bits = int(dtype[1:])
         low, high = (0, 2**bits - 1) if dtype.startswith("u") else (-(2 ** (bits - 1)), 2 ** (bits - 1) - 1)

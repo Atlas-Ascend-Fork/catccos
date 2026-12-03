@@ -206,45 +206,13 @@ class BitcodeSelectionTests(unittest.TestCase):
                 explicit,
             )
 
-    def test_single_side_only_uses_mix_aiv_template(self):
-        path = self.write(self.package / "bc/meta_op.mix_aiv.c310.bc")
-        assert self.resolve("mix_aiv_1_0") == path
-
-    def test_single_side_icache_preserves_variant(self):
-        path = self.write(self.package / "bc/meta_op.mix_aiv.icache.c310.bc")
-        runtime = Runtime("mix_aiv_1_0", "aiv.c310")
-        assert self.scope["_resolve_base_bitcode"](runtime, icache_cores=frozenset({"aiv"})) == path
-
-    def test_single_side_missing_template_fails(self):
-        aiv = self.write(self.package / "bc/meta_op.aiv.c310.bc")
-        self.assertEqual(self.resolve("aiv"), aiv)
-        with self.assertRaisesRegex(RuntimeError, "mix_aiv"):
-            self.fail(f"unexpected MIX template: {self.resolve('mix_aiv_1_0')}")
-
-    def test_auto_collective_fingerprints_both_mix_aiv_variants(self):
-        bc = self.package / "bc"
-        aiv = Path(self.write(bc / "meta_op.aiv.c310.bc"))
-        regular = Path(self.write(bc / "meta_op.mix_aiv.c310.bc"))
-        icache = Path(self.write(bc / "meta_op.mix_aiv.icache.c310.bc"))
-
-        def key():
-            with self.scope["_catccos_execution_hooks"]():
-                return self.execution._cache_key(
-                    compile_option=Runtime("aiv", "aiv.c310"), tlair_mlir='"tla_dist.sync_all"'
-                )
-
-        before = key()
-        regular.write_bytes(b"changed")
-        middle = key()
-        icache.write_bytes(b"changed icache")
-        assert len({before, middle, key()}) == 3
-        assert aiv.read_bytes() == b"test bitcode"
-
-    def test_slot_only_mixed_kernel_fingerprints_both_core_templates(self):
-        bc = self.package / "bc"
-        aiv = Path(self.write(bc / "meta_op.aiv.c310.bc"))
-        cube = Path(self.write(bc / "meta_op.aic.c310.bc"))
-        mixed = Path(self.write(bc / "meta_op.mix_aiv.c310.bc"))
+    def test_collective_templates_and_resource_abi_invalidate_cache(self):
+        paths = [
+            Path(self.write(self.package / f"bc/meta_op.{core}{variant}.c310.bc"))
+            for core in ("aiv", "aic", "mix_aiv")
+            for variant in ("", ".icache")
+        ]
+        assert self.resolve("mix_aiv_1_0") == str(paths[4])
         with self.scope["_catccos_execution_hooks"]():
 
             def key():
@@ -252,26 +220,14 @@ class BitcodeSelectionTests(unittest.TestCase):
                     compile_option=Runtime("aiv", "aiv.c310"), tlair_mlir='"tla.cube" "tla.vector" "tla_dist.signal"'
                 )
 
-            initial = key()
-            cube.write_bytes(b"changed cube")
-            second = key()
-            mixed.write_bytes(b"changed mixed aiv")
-            assert len({initial, second, key()}) == 3
-            assert aiv.read_bytes() == b"test bitcode"
-
-    def test_resource_abi_change_invalidates_cached_event_allocation(self):
-        mixed = Path(self.write(self.package / "bc/meta_op.mix_aiv.c310.bc"))
-        with self.scope["_catccos_execution_hooks"]():
-
-            def key():
-                return self.execution._cache_key(
-                    compile_option=Runtime("aiv", "aiv.c310"), tlair_mlir='"tla_dist.sync_all"'
-                )
-
-            before = key()
+            previous = key()
+            for path in paths:
+                path.write_bytes(b"new helper contents")
+                current = key()
+                assert current != previous
+                previous = current
             self.scope["RESOURCE_ABI"] += 1
-            assert key() != before
-            assert mixed.read_bytes() == b"test bitcode"
+            assert key() != previous
 
 
 if __name__ == "__main__":

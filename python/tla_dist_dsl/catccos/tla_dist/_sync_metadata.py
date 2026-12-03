@@ -11,7 +11,7 @@
 from dataclasses import dataclass, replace
 from catlass.compiler_metadata import KernelRuntimeMetadata
 
-from ._shmem_contract import STATE_ABI
+from ._shmem_contract import STATE_ABI, exact
 
 METADATA_ABI = 3
 
@@ -44,47 +44,37 @@ class SyncKernelRuntimeMetadata(KernelRuntimeMetadata):
         return self.kernel_mode in {"mix", *PAIRED_MTE}
 
     def validate(self) -> None:
-        state_class = type(self.sync_state_abi)
-        tail_class = type(self.sync_state_tail_bytes)
-        if (
-            not isinstance(self.sync_state_abi, int)
-            or state_class is not int
-            or self.sync_state_abi not in (0, STATE_ABI)
-            or not isinstance(self.sync_state_tail_bytes, int)
-            or tail_class is not int
-            or self.sync_state_tail_bytes != (8 if self.sync_state_abi else 0)
-        ):
-            raise ValueError("invalid internal synchronization state ABI")
         transports = self.collective_transports
-        if not isinstance(transports, tuple):
-            raise ValueError("invalid collective transport/state metadata")
-        for value in transports:
-            actual_class = type(value)
-            if not isinstance(value, str) or actual_class is not str or value not in ("auto", "mte", "rdma", "udma"):
-                raise ValueError("invalid collective transport/state metadata")
-        if tuple(value for value in ("auto", "mte", "rdma", "udma") if value in transports) != transports or (
-            "udma" in transports
-        ) != bool(self.sync_state_abi):
-            raise ValueError("invalid collective transport/state metadata")
-        if bool(transports) != (self.kernel_mode in SYNC_MODES):
-            raise ValueError("collective transports require an explicit collective launch carrier")
-        if "auto" in transports and self.kernel_mode != SINGLE_MIX_AIV:
-            raise ValueError("AUTO requires the single-side MIX_AIV_1_0 carrier")
-        if self.kernel_mode == AIV_MTE and transports != ("mte",):
-            raise ValueError("the pure AIV software carrier supports only MTE collectives")
-        if self.kernel_mode in {"aic", "aiv", "mix"}:
-            KernelRuntimeMetadata.validate(self)
-            return
-        if self.kernel_mode in PAIRED_MTE:
-            if self.aiv_subblock_count != PAIRED_MTE[self.kernel_mode]:
-                raise ValueError("MTE mixed launch ratio does not match its structured mode")
-            KernelRuntimeMetadata.validate(replace(self, kernel_mode="mix"))
-            return
-        if self.kernel_mode not in (SINGLE_MIX_AIV, AIV_MTE):
-            raise ValueError("expected the explicit MIX_AIV_1_0 metadata mode")
-        # Validate every upstream field, including exact schema and AIV ratio,
-        # while keeping is_mixed=False: no AIC function is launched.
-        KernelRuntimeMetadata.validate(replace(self, kernel_mode="aiv"))
+        routes = ("auto", "mte", "rdma", "udma")
+        if not isinstance(transports, tuple) or any(not exact(value, str) for value in transports):
+            raise ValueError("invalid collective transport metadata")
+        valid_state = (
+            exact(self.sync_state_abi, int)
+            and self.sync_state_abi in (0, STATE_ABI)
+            and exact(self.sync_state_tail_bytes, int)
+            and self.sync_state_tail_bytes == (8 if self.sync_state_abi else 0)
+            and ("udma" in transports) == bool(self.sync_state_abi)
+        )
+        carriers = {
+            SINGLE_MIX_AIV: ("aiv", 1),
+            AIV_MTE: ("aiv", 1),
+            **{mode: ("mix", ratio) for mode, ratio in PAIRED_MTE.items()},
+        }
+        native, ratio = carriers.get(self.kernel_mode, (self.kernel_mode, self.aiv_subblock_count))
+        valid_carrier = (
+            bool(transports) == (self.kernel_mode in carriers)
+            and ("auto" not in transports or self.kernel_mode == SINGLE_MIX_AIV)
+            and (self.kernel_mode != AIV_MTE or transports == ("mte",))
+            and self.aiv_subblock_count == ratio
+        )
+        if (
+            not valid_state
+            or not valid_carrier
+            or tuple(value for value in routes if value in transports) != transports
+        ):
+            raise ValueError("invalid collective carrier/transport/state ABI")
+        # Validate every upstream field against the corresponding real carrier.
+        KernelRuntimeMetadata.validate(replace(self, kernel_mode=native))
 
 
 def parse_runtime_metadata(data):

@@ -17,3 +17,9 @@ STATE_ABI = 1
 MTE_OFFSET = CONTRACT["mte_offset"]
 MTE_BYTES = CONTRACT["mte_bytes"]
 MTE_EVENT = CONTRACT["mte_event"]
+
+
+def exact(value, expected):
+    """Actual class identity, including objects which override __class__."""
+    actual = type(value)
+    return isinstance(value, expected) and actual is expected

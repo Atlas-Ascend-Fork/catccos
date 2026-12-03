@@ -75,6 +75,9 @@ static FailureOr<llvm::json::Object> collectRuntimeMetadata(ModuleOp module)
     if (entries.empty() || entries.size() > 2)
         return fail("expected one kernel entrypoint or one MIX pair");
 
+    unsigned transportMask = 0;
+    if (auto mask = module->getAttrOfType<IntegerAttr>("tla_dist.collective_transports"))
+        transportMask = mask.getInt();
     bool singleMix = module->hasAttr("tla_dist.single_mix_aiv");
     bool mixed = entries.size() == 2;
     if (singleMix && mixed)
@@ -135,9 +138,6 @@ static FailureOr<llvm::json::Object> collectRuntimeMetadata(ModuleOp module)
             return fail("missing or duplicate internal UDMA state argument");
     }
     llvm::json::Array transports;
-    unsigned transportMask = 0;
-    if (auto mask = module->getAttrOfType<IntegerAttr>("tla_dist.collective_transports"))
-        transportMask = mask.getInt();
     const char* transportNames[] = {"auto", "mte", "rdma", "udma"};
     for (unsigned index = 0; index < 4; ++index)
         if (transportMask & (1U << index))
@@ -153,9 +153,8 @@ static FailureOr<llvm::json::Object> collectRuntimeMetadata(ModuleOp module)
     if (singleMix)
         launchMode = "mix_aiv_1_0";
     else if (mixed)
-        launchMode =
-            module->hasAttr("tla_dist.mte_mixed_sync") ? (subblocks == 1 ? "mix_mte_1_1" : "mix_mte_1_2") : "mix";
-    else if (module->hasAttr("tla_dist.mte_world_sync"))
+        launchMode = transportMask ? (subblocks == 1 ? "mix_mte_1_1" : "mix_mte_1_2") : "mix";
+    else if (transportMask)
         launchMode = "aiv_mte_sync";
     return llvm::json::Object{
         {"schema_version", 2},

@@ -11,9 +11,13 @@
 from __future__ import annotations
 import ctypes
 import threading
+import struct
+from dataclasses import dataclass
+from catlass.base_dsl.jit_executor import ExecutionArgs
 from typing import Any
 from ._sync_metadata import AIV_MTE, PAIRED_MTE, SYNC_MODES
-from ._sync_state import current_context
+from ._sync_state import current_context, lookup
+from ._shmem_contract import STATE_ABI, exact
 
 _LOCK = threading.RLock()
 _INSTALLED = False
@@ -28,21 +32,20 @@ def resident_block_limit(device: int, *, ratio: int = 0) -> int:
         query = library.aclrtGetDeviceInfo
         query.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_int64)]
         query.restype = ctypes.c_int
-        count = ctypes.c_int64()
-        status = int(query(device, 201, ctypes.byref(count)))
+
+        def count(attribute):
+            value = ctypes.c_int64()
+            status = int(query(device, attribute, ctypes.byref(value)))
+            if status or value.value <= 0:
+                raise TlaRuntimeUnavailableError(
+                    f"cannot verify collective residency: attribute={attribute}, status={status}"
+                )
+            return int(value.value)
+
+        vectors = count(201)
+        return min(count(102), vectors // ratio) if ratio else vectors
     except (OSError, AttributeError) as error:
-        raise TlaRuntimeUnavailableError("cannot query collective vector core residency") from error
-    if status != 0 or count.value <= 0:
-        raise TlaRuntimeUnavailableError(
-            f"cannot verify collective residency: status={status}, vector cores={count.value}"
-        )
-    if ratio:
-        cubes = ctypes.c_int64()
-        cube_status = int(query(device, 102, ctypes.byref(cubes)))
-        if cube_status != 0 or cubes.value <= 0:
-            raise TlaRuntimeUnavailableError(f"cannot verify MTE mixed residency: status={cube_status}")
-        return min(int(cubes.value), int(count.value) // ratio)
-    return int(count.value)
+        raise TlaRuntimeUnavailableError("cannot query collective core residency") from error
 
 
 def launch_sync_kernel(**kwargs: Any) -> None:
@@ -51,10 +54,10 @@ def launch_sync_kernel(**kwargs: Any) -> None:
     from catlass.base_dsl.runtime.ascend import _launch_config, check_acl_errors
 
     blocks = kwargs["block_num"]
-    if type(blocks) is not int or blocks <= 0:
+    if not exact(blocks, int) or blocks <= 0:
         raise TlaUnsupportedAbiError("collective block_num must be a positive integer")
     device = kwargs.get("device_id")
-    if type(device) is not int:
+    if not exact(device, int):
         raise TlaUnsupportedAbiError("collective launch is missing the actual device identity")
     limit = resident_block_limit(device, ratio=kwargs.get("sync_ratio", 0))
     if blocks > limit:
@@ -132,3 +135,17 @@ def install() -> None:
         execution.load_binary = load_binary
         execution.launch_kernel = launch_kernel
         _INSTALLED = True
+
+
+@dataclass(frozen=True)
+class SyncExecutionArgs(ExecutionArgs):
+    sync_state_abi: int = STATE_ABI
+    sync_state_tail_bytes: int = 8
+
+    def generate_launch_payload(self, launch_args):
+        if self.sync_state_abi != STATE_ABI or self.sync_state_tail_bytes != 8:
+            raise ValueError("unsupported internal UDMA state payload ABI")
+        payload = super().generate_launch_payload(launch_args)
+        if len(payload) % 8:
+            raise ValueError("the user Host ABI payload is not aligned for its internal state tail")
+        return payload + struct.pack("<Q", lookup().address)

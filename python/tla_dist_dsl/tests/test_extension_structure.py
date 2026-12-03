@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import ast
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -33,32 +32,6 @@ def test_example_preserves_torch_owned_acl_lifecycle() -> None:
     cleanup = source[source.index("    finally:", source.index("def run(")) :]
     assert "\n        tla.initialize(" not in source
     assert cleanup.index("shmem_runtime.finalize()") < cleanup.index("dist.destroy_process_group()")
-
-
-def test_device_symbols_are_catccos_owned() -> None:
-    source = _text("csrc/mlir/bc/Vector/rma.cpp")
-    assert '#include "dma_common.h"' in source
-    assert '#include "catccos/comm/tile/tile_remote_copy.hpp"' in source
-    assert not (ROOT / "csrc/mlir/bc/device_common.h").exists()
-    assert "_mlir_ciface_shmem_remote_##Name##_gm_row_major_to_gm_row_major_##DType" in source
-    assert "shmemRemoteCopyGmRowMajorToGmRowMajor" in source
-    assert "Catccos::Comm::Tile::TileRemoteCopy<" in source
-    gm_to_gm = source[source.index("shmemRemoteCopyGmRowMajorToGmRowMajor") : source.index('extern "C"')]
-    assert "while (" not in gm_to_gm
-    assert re.search(r"memref_t<__ubuf__\s+T,\s*1>\s*\*\s*ub\b", gm_to_gm)
-    assert len(re.findall(r"const\s+TensorDesc\s*&\s*ubDesc\b", gm_to_gm)) == 1
-    assert "ubDesc.coord0" in gm_to_gm
-    assert "ubDesc.coord1" in gm_to_gm
-    assert "AscendC::LocalTensor<T> ubTensor" in gm_to_gm
-    assert "ACLSHMEM_INTERNAL_UB_BUF_START_ADDR" not in gm_to_gm
-    assert "DESC_ABI_PARAMS(ub)" in source
-    assert "TENSOR_DESC_12(ub)" in source
-    collective = _text("csrc/mlir/bc/Vector/collective.cpp")
-    assert "tla_dist_barrier_all_auto" in collective
-    assert "aclshmem_barrier_all();" in collective
-    assert "aclshmemx_barrier_all_vec();" not in collective
-    assert "shmem_set_sync_base_addr" not in source
-    assert "catccos_shmem" not in source
 
 
 def test_top_level_build_is_opt_in() -> None:

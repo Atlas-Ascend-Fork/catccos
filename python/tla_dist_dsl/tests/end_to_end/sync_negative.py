@@ -7,87 +7,64 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 
 
-"""Expected-hang sync cases. Supervisor must enforce an external process timeout.
-
-Exit 124 from a bounded timeout is the expected observation; these cases never
-print DEVICE_PASS and are excluded from the successful acceptance manifest.
-"""
+"""Isolated negative observations; require an external armed-phase timeout."""
 
 import argparse
-import os
-
-from catccos import tla_dist  # isort: skip
+import struct
 from catlass import tla
+from catccos import tla_dist
+import test_sync as common
 
 
 @tla.kernel
-def unsatisfied(counter: tla.Tensor):
-    slot = tla.tile_view(counter, tla.make_shape(1, 1), tla.make_coord(0, 0))
+def negative(counter: tla.Tensor, kind: tla.Constexpr[str]):
     with tla.vector():
-        tla_dist.wait_until(slot, 1)
-
-
-@tla.kernel
-def missing_participant():
-    with tla.vector():
-        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
-
-
-@tla.kernel
-def udma_point():
-    with tla.vector():
-        tla_dist.sync_all(tla_dist.params.SyncTransport.UDMA)
+        if tla.const_expr(kind == 'wait-never'):
+            slot = tla.tile_view(counter, tla.make_shape(1, 1), tla.make_coord(0, 0))
+            tla_dist.wait_until(slot, 1)
+        else:
+            tla_dist.sync_all(
+                tla_dist.params.SyncTransport.MTE if kind == 'missing-rank' else tla_dist.params.SyncTransport.UDMA
+            )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--case", required=True, choices=["wait-never", "missing-rank", "udma-missing-rank", "epoch-overflow"]
+        '--case', required=True, choices=('wait-never', 'missing-rank', 'udma-missing-rank', 'epoch-overflow')
     )
-    args = parser.parse_args()
-    if os.environ.get("WORLD_SIZE") != "2":
-        raise SystemExit("use two torchrun ranks with an external timeout")
-    from test_sync import _record
+    kind = parser.parse_args().case
+    from test_remote_copy_mte import initialized_runtime as mte
+    from test_remote_copy_udma import initialized_runtime as udma
 
-    if args.case in ("udma-missing-rank", "epoch-overflow"):
-        from test_remote_copy_udma import initialized_runtime
-    else:
-        from test_remote_copy_mte import initialized_runtime
-
-    with initialized_runtime() as runtime:
-        if args.case == "wait-never":
-            counter = runtime.shmem.symmetric_tensor((1, 16), runtime.torch.int32)
+    with mte() if kind in ('wait-never', 'missing-rank') else udma() as runtime:
+        with runtime.allocations() as allocate:
+            counter = allocate((1, 16), runtime.torch.int32)
             counter.zero_()
-            view = tla_dist.from_dlpack(counter, layout_tag=tla.arch.RowMajor)
-            artifact = tla_dist.compile(unsatisfied, view, cache_dir=runtime.cache_dir)
-            launch_args = (view,)
-        else:
-            kernel = udma_point if args.case in ("udma-missing-rank", "epoch-overflow") else missing_participant
-            artifact = tla_dist.compile(kernel, type_args=(), cache_dir=runtime.cache_dir)
-            launch_args = ()
-        if args.case == "epoch-overflow":
-            from test_sync_udma import _arena_copy
-
+            view = common._view(counter)
+            artifact = common._compile(runtime, negative, (view, kind))
+            if kind == 'epoch-overflow':
+                _, seeded, _ = common._arena_copy(runtime, write=2**64 - 1)
+                _, readback, _ = common._arena_copy(runtime)
+                assert seeded == readback
             runtime.torch.npu.synchronize()
-            _arena_copy(runtime, write=2**64 - 1)
-        runtime.torch.npu.synchronize()
-        runtime.shmem.barrier_all()
-        armed = "EXPECTED_REJECTION" if args.case == "epoch-overflow" else "EXPECTED_HANG"
-        _record(f"{armed} {args.case} rank={runtime.rank}")
-        if args.case in ("wait-never", "epoch-overflow") or runtime.rank == 0:
-            try:
-                artifact(*launch_args, block_num=1)
-                runtime.torch.npu.synchronize()
-            except Exception as error:
-                if args.case == "epoch-overflow":
-                    _record(
-                        f"NEGATIVE_REJECTED {args.case} rank={runtime.rank} error={type(error).__name__}: {str(error).splitlines()[0][:200]}"
-                    )
-                raise
-            _record(f"NEGATIVE_COMPLETED {args.case} rank={runtime.rank}")
-            raise RuntimeError("negative kernel returned unexpectedly")
-        runtime.dist.barrier()
+            runtime.shmem.barrier_all()
+            common._record(f'EXPECTED_{"REJECTION" if kind == "epoch-overflow" else "HANG"} {kind} rank={runtime.rank}')
+            if runtime.rank == 0 or kind in ('wait-never', 'epoch-overflow'):
+                try:
+                    artifact(view, block_num=1)
+                    common._record(f'NEGATIVE_LAUNCHED {kind} rank={runtime.rank}')
+                    runtime.torch.npu.synchronize()
+                except Exception as error:
+                    if kind == 'epoch-overflow':
+                        _, raw, offset = common._arena_copy(runtime)
+                        assert struct.unpack_from('<Q', raw, offset)[0] == 2**64 - 1
+                        common._record(f'NEGATIVE_REJECTED {kind} rank={runtime.rank} error={error}')
+                    raise
+                common._record(f'NEGATIVE_COMPLETED {kind} rank={runtime.rank}')
+                raise AssertionError('negative kernel returned')
+            runtime.dist.barrier()
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

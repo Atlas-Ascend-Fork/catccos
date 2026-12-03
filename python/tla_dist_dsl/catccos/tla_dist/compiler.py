@@ -145,15 +145,14 @@ def _catccos_execution_hooks() -> Iterator[None]:
         artifact = original_maker(**kwargs)
         if getattr(metadata, "sync_state_abi", 0):
             from dataclasses import fields
-            from ._sync_binding import SyncExecutionArgs
+            from ._sync_runtime import SyncExecutionArgs
             from catlass.base_dsl.jit_executor import ExecutionArgs
 
             original_args = artifact.execution_args
             if not isinstance(original_args, SyncExecutionArgs):
-                values = {}
-                for field in fields(ExecutionArgs):
-                    if field.init:
-                        values[field.name] = getattr(original_args, field.name)
+                values = {
+                    field.name: getattr(original_args, field.name) for field in fields(ExecutionArgs) if field.init
+                }
                 binder = SyncExecutionArgs(
                     **values,
                     sync_state_abi=metadata.sync_state_abi,

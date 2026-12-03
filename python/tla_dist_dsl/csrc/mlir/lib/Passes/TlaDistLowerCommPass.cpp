@@ -510,24 +510,12 @@ public:
         std::string name;
         if (isa<SyncAllOp, BarrierAllOp>(op)) {
             auto transport = cast<SyncTransportAttr>(op->getAttr("transport")).getValue();
-            StringRef suffix;
-            switch (transport) {
-                case SyncTransport::AUTO:
-                    suffix = "auto";
-                    break;
-                case SyncTransport::MTE:
-                    suffix = "mte";
-                    break;
-                case SyncTransport::RDMA:
-                    suffix = "rdma";
-                    break;
-                case SyncTransport::UDMA:
-                    suffix = "udma";
-                    break;
-                default:
-                    return op->emitOpError("unsupported collective transport"), failure();
-            }
-            name = std::string(isa<SyncAllOp>(op) ? "tla_dist_sync_all_" : "tla_dist_barrier_all_") + suffix.str();
+            static constexpr StringLiteral routes[] = {"auto", "mte", "rdma", "udma"};
+            unsigned route = static_cast<unsigned>(transport);
+            if (route >= std::size(routes))
+                return op->emitOpError("unsupported collective transport"), failure();
+            name =
+                std::string(isa<SyncAllOp>(op) ? "tla_dist_sync_all_" : "tla_dist_barrier_all_") + routes[route].str();
             if (transport == SyncTransport::UDMA) {
                 auto function = op->getParentOfType<func::FuncOp>();
                 Value state;
@@ -546,15 +534,7 @@ public:
             auto address = materializeSlotAddress(op, signal.getFlag(), rewriter, cache);
             if (failed(address))
                 return failure();
-            int32_t code;
-            switch (signal.getOp()) {
-                case SignalKind::SET:
-                    code = 0;
-                    break;
-                case SignalKind::ADD:
-                    code = 1;
-                    break;
-            }
+            int32_t code = static_cast<int32_t>(signal.getOp());
             args = {
                 *address, signal.getValue(), rewriter.create<arith::ConstantIntOp>(op->getLoc(), code, 32),
                 signal.getPeer()};
@@ -584,27 +564,7 @@ public:
                         threshold = rewriter.create<arith::ExtSIOp>(op->getLoc(), rewriter.getI64Type(), threshold);
                 }
             }
-            int32_t code;
-            switch (wait.getCmp()) {
-                case CompareKind::EQ:
-                    code = 0;
-                    break;
-                case CompareKind::NE:
-                    code = 1;
-                    break;
-                case CompareKind::GT:
-                    code = 2;
-                    break;
-                case CompareKind::GE:
-                    code = 3;
-                    break;
-                case CompareKind::LT:
-                    code = 4;
-                    break;
-                case CompareKind::LE:
-                    code = 5;
-                    break;
-            }
+            int32_t code = static_cast<int32_t>(wait.getCmp());
             args = {*address, threshold, rewriter.create<arith::ConstantIntOp>(op->getLoc(), code, 32)};
         }
         SmallVector<Type> types;
@@ -685,6 +645,8 @@ public:
         Directions syncDirections;
         for (auto& entry : functionDirections)
             syncDirections.insert(entry.second.begin(), entry.second.end());
+        if (!syncDirections.empty())
+            getOperation()->setAttr("tla_dist.sync_resources", UnitAttr::get(&getContext()));
         auto directionsFor = [&](Operation* op) -> const Directions& {
             static const Directions empty;
             auto function = op->getParentOfType<func::FuncOp>();
@@ -739,6 +701,18 @@ public:
         // Match CATLASS's module-wide allocation scope, deduplicating by pipe pair and id.
         std::set<std::tuple<::Pipe, ::Pipe, int64_t>> reserved;
         unsigned nextName = 0;
+        auto reserve = [&](Operation* anchor, ::Pipe src, ::Pipe dst, int64_t id) {
+            if (!reserved.emplace(src, dst, id).second)
+                return;
+            std::string name;
+            do {
+                name = "__tla_dist_comm_flag_" + std::to_string(nextName++);
+            } while (!names.insert(name).second);
+            OpBuilder builder(anchor);
+            builder.create<::tla::FlagOp>(
+                anchor->getLoc(), ::tla::FlagType::get(&getContext()), name, ::tla::PipeAttr::get(&getContext(), src),
+                ::tla::PipeAttr::get(&getContext(), dst), id);
+        };
         if (!syncDirections.empty()) {
             Operation* anchor = nullptr;
             getOperation().walk([&](Operation* op) {
@@ -748,17 +722,8 @@ public:
             // ROCE helpers also consume completion tokens on reverse pipe pairs.
             // Reserve exactly the reachable directions before CATLASS allocates
             // automatic flags; otherwise an opaque helper can steal a user token.
-            for (auto [src, dst] : syncDirections) {
-                std::string name;
-                do {
-                    name = "__tla_dist_sync_flag_" + std::to_string(nextName++);
-                } while (!names.insert(name).second);
-                OpBuilder builder(anchor);
-                builder.create<::tla::FlagOp>(
-                    anchor->getLoc(), ::tla::FlagType::get(&getContext()), name,
-                    ::tla::PipeAttr::get(&getContext(), src), ::tla::PipeAttr::get(&getContext(), dst), 0);
-                reserved.emplace(src, dst, 0);
-            }
+            for (auto [src, dst] : syncDirections)
+                reserve(anchor, src, dst, 0);
         }
 
         getOperation().walk([&](Operation* op) {
@@ -770,31 +735,20 @@ public:
             if (!eventId)
                 return;
             StringRef transport = copy ? copy.getTransport() : quiet.getTransport();
-            auto reserve = [&](::Pipe src, ::Pipe dst) {
-                if (!reserved.emplace(src, dst, eventId.getInt()).second)
-                    return;
-                std::string name;
-                do {
-                    name = "__tla_dist_comm_flag_" + std::to_string(nextName++);
-                } while (!names.insert(name).second);
-                OpBuilder builder(op);
-                builder.create<::tla::FlagOp>(
-                    op->getLoc(), ::tla::FlagType::get(&getContext()), name, ::tla::PipeAttr::get(&getContext(), src),
-                    ::tla::PipeAttr::get(&getContext(), dst), eventId.getInt());
-            };
+            auto communication = [&](::Pipe src, ::Pipe dst) { reserve(op, src, dst, eventId.getInt()); };
             if (copy && transport == "mte") {
-                reserve(::Pipe::mte2, ::Pipe::mte3);
+                communication(::Pipe::mte2, ::Pipe::mte3);
             } else if (transport == "rdma") {
-                reserve(::Pipe::scalar, ::Pipe::mte3);
-                reserve(::Pipe::mte3, ::Pipe::scalar);
+                communication(::Pipe::scalar, ::Pipe::mte3);
+                communication(::Pipe::mte3, ::Pipe::scalar);
 #if TLA_DIST_RDMA_BACKEND_HNS_1825
-                reserve(::Pipe::mte2, ::Pipe::scalar);
+                communication(::Pipe::mte2, ::Pipe::scalar);
 #endif
             } else if (copy && transport == "udma") {
                 auto pipe = copy->getAttrOfType<StringAttr>("wqe_pipe");
                 if (!pipe || pipe.getValue() == "mte3") {
-                    reserve(::Pipe::scalar, ::Pipe::mte3);
-                    reserve(::Pipe::mte3, ::Pipe::scalar);
+                    communication(::Pipe::scalar, ::Pipe::mte3);
+                    communication(::Pipe::mte3, ::Pipe::scalar);
                 }
             }
             // CATLASS reserves explicit ids before allocating automatic flags,

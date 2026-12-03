@@ -10,8 +10,32 @@
 
 #include "dma_common.h"
 #include "catlass/arch/arch.hpp"
-#include "sync_policy.h"
 #include "shmem.h"
+
+namespace tla_dist_sync {
+enum class Route { Standard, Mte, Roce, Udma };
+CATLASS_DEVICE constexpr bool routeAllowed(bool mte, bool base, bool roce, bool udma, Route route)
+{
+    switch (route) {
+        case Route::Mte:
+            return mte && base;
+        case Route::Roce:
+            return roce;
+        case Route::Udma:
+            return udma;
+        default:
+            return (!mte || base) && ((mte && base) || roce);
+    }
+}
+CATLASS_DEVICE constexpr bool signalAllowed(bool mte, bool base, bool roce, bool add, bool owner)
+{
+    return (!mte || base) && ((mte && base) || (!add && roce && owner));
+}
+CATLASS_DEVICE constexpr bool resourcesAllowed(int64_t offset, uint32_t size, uint32_t event)
+{
+    return offset == 192 * 1024 && size == 16 * 1024 && event == 0;
+}
+} // namespace tla_dist_sync
 
 // The mixed helper template selects MIX header implementations without running
 // ccec's mixed-kernel transformation on these plain C ABI exports.

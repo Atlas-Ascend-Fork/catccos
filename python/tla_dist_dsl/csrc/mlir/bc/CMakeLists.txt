@@ -67,16 +67,9 @@ if(BISHENGIR_BUILD_TEMPLATE)
       COMMAND_EXPAND_LISTS
       DEPENDS
         "${source}"
-        "${TLA_DIST_DSL_ROOT}/csrc/mlir/bc/Vector/sync_policy.h"
         "${TLA_DIST_DSL_ROOT}/csrc/mlir/bc/Vector/sync_common.h"
         "${TLA_DIST_DSL_ROOT}/catccos/tla_dist/_shmem_contract.json"
-        "${TLA_DIST_DSL_SHMEM_ROOT}/include/host_device/shmem_common_types.h"
-        "${TLA_DIST_DSL_SHMEM_ROOT}/src/device/shmemi_device_common.h"
-        "${TLA_DIST_DSL_SHMEM_ROOT}/src/device/shmemi_device_common.hpp"
-        "${TLA_DIST_DSL_SHMEM_ROOT}/src/device/gm2gm/shmem_device_so.hpp"
-        "${TLA_DIST_DSL_SHMEM_ROOT}/src/device/gm2gm/shmemi_device_cc.h"
-        "${TLA_DIST_DSL_SHMEM_ROOT}/src/device/gm2gm/shmem_device_mo.hpp"
-        "${TLA_DIST_DSL_SHMEM_ROOT}/include/host/shmem_host_def.h"
+        ${TLA_DIST_SYNC_HEADERS}
 
         "${CATLASS_TLA_DSL_ROOT}/csrc/mlir/bc/common.h"
         "${CATLASS_TLA_DSL_ROOT}/csrc/mlir/bc/dma_common.h"

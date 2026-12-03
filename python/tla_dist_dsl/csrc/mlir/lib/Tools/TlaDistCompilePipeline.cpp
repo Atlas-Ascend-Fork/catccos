@@ -36,7 +36,6 @@ void buildTlaDistPipeline(mlir::OpPassManager& manager)
     manager.addPass(createValidateCommAutoSyncPass());
     manager.addPass(::tla::createTlaLowerFuncPass());
     manager.addPass(createValidateSyncContractPass());
-    manager.addPass(createAppendSyncStatePass());
     manager.addPass(::tla::createTlaInsertAutoMutexPass());
     manager.addPass(::tla::createTlaLowerExternCallPass());
     // Expose the SHMEM address ABI to the shared pointer lowering.

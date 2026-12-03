@@ -8,97 +8,88 @@
 
 #include "sync_common.h"
 
-extern "C" {
-[aicore] __attribute__((always_inline, convergent)) void tla_dist_sync_all_auto()
+namespace {
+template <bool Barrier>
+CATLASS_DEVICE void udmaOwner(uint64_t address, __gm__ aclshmem_device_host_state_t* state)
 {
-    auto* state = tlaDistCheckedState();
-    if (tlaDistCheckWorld(state, TlaDistRoute::Standard) && tlaDistResources(state, false))
-        aclshmem_sync_all();
-}
-[aicore] __attribute__((always_inline, convergent)) void tla_dist_sync_all_mte()
-{
-    if (tlaDistCheckWorld(tlaDistCheckedState(), TlaDistRoute::Mte))
-        aclshmemx_sync_vec_all();
-}
-[aicore] __attribute__((always_inline, convergent)) void tla_dist_barrier_all_auto()
-{
-    auto* state = tlaDistCheckedState();
-    if (!tlaDistCheckWorld(state, TlaDistRoute::Standard) || !tlaDistResources(state, false))
-        return;
-    tlaDistCompleteLocal();
-    aclshmem_barrier_all();
-}
-[aicore] __attribute__((always_inline, convergent)) void tla_dist_barrier_all_mte()
-{
-    if (!tlaDistCheckWorld(tlaDistCheckedState(), TlaDistRoute::Mte))
-        return;
-    tlaDistCompleteLocal();
-    aclshmemx_sync_vec_all();
-}
-CATLASS_DEVICE void tlaDistRoce(bool barrier)
-{
-    auto* state = tlaDistCheckedState();
-    if (!tlaDistCheckWorld(state, TlaDistRoute::Roce) || !tlaDistResources(state, false))
-        return;
-    tlaDistCompleteLocal();
-    tlaDistLocalSync();
-    if (AscendC::GetBlockIdx() == 0) {
-        auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(state->rdma_config.aclshmem_ub);
-        if (barrier)
-            aclshmemx_roce_barrier_all(scratch, state->rdma_config.sync_id);
-        else
-            aclshmemx_roce_sync_all(scratch, state->rdma_config.sync_id);
-    }
-    tlaDistLocalSync();
-    dcci_entire_cache();
-}
-[aicore] __attribute__((always_inline, convergent)) void tla_dist_sync_all_rdma() { tlaDistRoce(false); }
-[aicore] __attribute__((always_inline, convergent)) void tla_dist_barrier_all_rdma() { tlaDistRoce(true); }
-CATLASS_DEVICE void tlaDistUdma(uint64_t address, bool barrier)
-{
-    auto* state = tlaDistCheckedState();
-    if (!tlaDistCheckWorld(state, TlaDistRoute::Udma))
-        return;
-    if (!address || address % 64) {
+    auto* arena = reinterpret_cast<__gm__ uint64_t*>(address);
+    uint64_t epoch = *reinterpret_cast<__gm__ volatile uint64_t*>(arena);
+    if (epoch == UINT64_MAX) {
         trap();
         return;
     }
-    tlaDistCompleteLocal();
-    tlaDistLocalSync();
-    if (AscendC::GetBlockIdx() == 0) {
-        auto* arena = reinterpret_cast<__gm__ uint64_t*>(address);
-        uint64_t epoch = *reinterpret_cast<__gm__ volatile uint64_t*>(arena);
-        if (epoch == UINT64_MAX) {
+    ++epoch;
+    AscendC::GlobalTensor<uint64_t> epochWord;
+    epochWord.SetGlobalBuffer(arena);
+    epochWord.SetValue(0, epoch);
+    AscendC::DataCacheCleanAndInvalid<uint64_t, AscendC::CacheLine::SINGLE_CACHE_LINE, AscendC::DcciDst::CACHELINE_OUT>(
+        epochWord);
+    if constexpr (Barrier)
+        for (int peer = 0; peer < state->npes; ++peer)
+            if (peer != state->mype)
+                aclshmemx_udma_quiet(peer);
+    unsigned round = 0;
+    for (uint32_t distance = 1; distance < static_cast<uint32_t>(state->npes); distance <<= 1, ++round) {
+        auto* slot = arena + 8 * (1 + round);
+        int peer = (static_cast<uint32_t>(state->mype) + distance) % state->npes;
+        aclshmemx_udma_atomic_set<uint64_t>(slot, epoch, peer);
+        aclshmem_uint64_wait_until(slot, ACLSHMEM_CMP_GE, epoch);
+    }
+}
+// Route and operation are compile-time policies; the exported ABI stays stable.
+template <TlaDistRoute Route, bool Barrier>
+CATLASS_DEVICE void collective(uint64_t address = 0)
+{
+    auto* state = tlaDistCheckedState();
+    if (!tlaDistCheckWorld(state, Route))
+        return;
+    if constexpr (Route == TlaDistRoute::Standard || Route == TlaDistRoute::Roce)
+        if (!tlaDistResources(state, false))
+            return;
+    if constexpr (Route == TlaDistRoute::Udma)
+        if (!address || address % 64) {
             trap();
             return;
         }
-        ++epoch;
-        AscendC::GlobalTensor<uint64_t> epochWord;
-        epochWord.SetGlobalBuffer(arena);
-        epochWord.SetValue(0, epoch);
-        AscendC::DataCacheCleanAndInvalid<
-            uint64_t, AscendC::CacheLine::SINGLE_CACHE_LINE, AscendC::DcciDst::CACHELINE_OUT>(epochWord);
-        if (barrier)
-            for (int peer = 0; peer < state->npes; ++peer)
-                if (peer != state->mype)
-                    aclshmemx_udma_quiet(peer);
-        unsigned round = 0;
-        for (uint32_t distance = 1; distance < static_cast<uint32_t>(state->npes); distance <<= 1, ++round) {
-            auto* slot = arena + 8 * (1 + round);
-            int peer = (static_cast<uint32_t>(state->mype) + distance) % state->npes;
-            aclshmemx_udma_atomic_set<uint64_t>(slot, epoch, peer);
-            aclshmem_uint64_wait_until(slot, ACLSHMEM_CMP_GE, epoch);
+    if constexpr (Barrier || Route == TlaDistRoute::Roce || Route == TlaDistRoute::Udma)
+        tlaDistCompleteLocal();
+    if constexpr (Route == TlaDistRoute::Standard) {
+        if constexpr (Barrier)
+            aclshmem_barrier_all();
+        else
+            aclshmem_sync_all();
+    } else if constexpr (Route == TlaDistRoute::Mte) {
+        aclshmemx_sync_vec_all();
+    } else {
+        tlaDistLocalSync();
+        if (AscendC::GetBlockIdx() == 0) {
+            if constexpr (Route == TlaDistRoute::Udma)
+                udmaOwner<Barrier>(address, state);
+            else {
+                auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(state->rdma_config.aclshmem_ub);
+                if constexpr (Barrier)
+                    aclshmemx_roce_barrier_all(scratch, state->rdma_config.sync_id);
+                else
+                    aclshmemx_roce_sync_all(scratch, state->rdma_config.sync_id);
+            }
         }
+        tlaDistLocalSync();
+        dcci_entire_cache();
     }
-    tlaDistLocalSync();
-    dcci_entire_cache();
 }
-[aicore] __attribute__((always_inline, convergent)) void tla_dist_sync_all_udma(uint64_t state)
-{
-    tlaDistUdma(state, false);
-}
-[aicore] __attribute__((always_inline, convergent)) void tla_dist_barrier_all_udma(uint64_t state)
-{
-    tlaDistUdma(state, true);
-}
-}
+} // namespace
+// ABI adapters specialize the same algorithm, with no runtime route dispatch.
+#define TLA_DIST_COLLECTIVES(Name, Route, Parameters, State)                                                  \
+    extern "C"[aicore] __attribute__((always_inline, convergent)) void tla_dist_sync_all_##Name Parameters    \
+    {                                                                                                         \
+        collective<TlaDistRoute::Route, false>(State);                                                        \
+    }                                                                                                         \
+    extern "C"[aicore] __attribute__((always_inline, convergent)) void tla_dist_barrier_all_##Name Parameters \
+    {                                                                                                         \
+        collective<TlaDistRoute::Route, true>(State);                                                         \
+    }
+TLA_DIST_COLLECTIVES(auto, Standard, (), 0)
+TLA_DIST_COLLECTIVES(mte, Mte, (), 0)
+TLA_DIST_COLLECTIVES(rdma, Roce, (), 0)
+TLA_DIST_COLLECTIVES(udma, Udma, (uint64_t state), state)
+#undef TLA_DIST_COLLECTIVES

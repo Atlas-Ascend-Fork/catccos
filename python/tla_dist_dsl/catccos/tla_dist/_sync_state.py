@@ -14,7 +14,7 @@ import threading
 import weakref
 from dataclasses import dataclass
 from typing import Any
-from ._shmem_contract import CONTRACT, STATE_ABI
+from ._shmem_contract import CONTRACT, STATE_ABI, exact
 
 _LOCK = threading.RLock()
 _GENERATIONS = itertools.count(1)
@@ -42,7 +42,7 @@ def current_identity():
 
 
 def arena_layout(world_size):
-    if type(world_size) is not int or not 1 <= world_size <= CONTRACT["max_pes"]:
+    if not exact(world_size, int) or not 1 <= world_size <= CONTRACT["max_pes"]:
         raise ValueError("UDMA WORLD size is outside the pinned SHMEM range")
     rounds = (world_size - 1).bit_length()
     return rounds, 64 * (1 + rounds)
@@ -52,19 +52,19 @@ def arena_layout(world_size):
 class Arena:
     owner: Any
     runtime: Any
-    device: int
-    context: int
-    instance: int
+    key: tuple[int, int, int]
     generation: int
     address: int
-    usable_bytes: int
-    rounds: int
     world_size: int
     state_abi: int = STATE_ABI
 
     @property
-    def key(self):
-        return self.device, self.context, self.instance
+    def rounds(self):
+        return arena_layout(self.world_size)[0]
+
+    @property
+    def usable_bytes(self):
+        return arena_layout(self.world_size)[1]
 
 
 def ensure_available(device):
@@ -80,7 +80,7 @@ def allocate(runtime, shmem):
     key = current_identity()
     if key[0] != int(runtime.device_id):
         raise RuntimeError("SHMEM runtime device differs from the current device")
-    rounds, size = arena_layout(int(runtime.world_size))
+    _, size = arena_layout(int(runtime.world_size))
     base = int(shmem.aclshmemx_get_heap_base())
     if base <= 0 or base % 64:
         raise RuntimeError("SHMEM symmetric heap must have a 64-byte aligned base")
@@ -98,9 +98,7 @@ def allocate(runtime, shmem):
             or address + size > base + int(runtime.heap_size)
         ):
             raise RuntimeError("SHMEM synchronization arena lies outside its symmetric allocation")
-        arena = Arena(
-            owner, weakref.ref(runtime), *key, next(_GENERATIONS), address, size, rounds, int(runtime.world_size)
-        )
+        arena = Arena(owner, weakref.ref(runtime), key, next(_GENERATIONS), address, int(runtime.world_size))
         with _LOCK:
             if key in _ARENAS:
                 raise RuntimeError("duplicate synchronization arena registration")
@@ -137,27 +135,19 @@ def lookup():
                 and arena.key == identity
                 and arena.owner.release_called is False
                 and arena.owner.owned is True
-                and arena.owner.instance_id == arena.instance
+                and arena.owner.instance_id == arena.key[2]
                 and isinstance(arena.owner.mem_type, shmem.core.MemType)
                 and arena.owner.mem_type == shmem.core.MemType.DEVICE_SIDE
-                and type(arena.state_abi) is int
+                and exact(arena.state_abi, int)
                 and arena.state_abi == STATE_ABI
-                and type(arena.generation) is int
-                and arena.generation > 0
-                and type(arena.address) is int
-                and arena.address > 0
+                and all(exact(value, int) and value > 0 for value in (arena.generation, arena.address, raw, length))
                 and arena.address % 64 == 0
-                and type(raw) is int
-                and 0 < raw <= 2**64 - 1
-                and type(length) is int
-                and 0 < length <= 2**64 - 1
                 and raw + length <= 2**64 - 1
                 and length >= arena.usable_bytes
                 and arena.address == (raw + 63) & ~63
                 and arena.address + arena.usable_bytes <= raw + length
-                and int(runtime.device_id) == arena.device
+                and int(runtime.device_id) == arena.key[0]
                 and int(runtime.world_size) == arena.world_size
-                and arena_layout(arena.world_size) == (arena.rounds, arena.usable_bytes)
             )
         except (AttributeError, TypeError, ValueError):
             valid = False

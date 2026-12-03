@@ -187,7 +187,7 @@ def quiet_observe(
     if tla.const_expr(case.wqe_pipe == "mte3"):
         control = make_control()
     padded = ((case.columns + 7) // 8) * 8
-    local_ptr = tla.allocate(case.rows * padded, tla.Float32, tla.AddressSpace.ub, 32)
+    local_ptr = tla.allocate(case.rows * padded, getattr(tla, case.dtype), tla.AddressSpace.ub, 32)
     local = tla.make_tensor(
         local_ptr,
         tla.make_layout(
@@ -300,86 +300,31 @@ def repeated_quiet(dst: tla.Tensor, src: tla.Tensor, peer: tla.Int32, case: tla.
         tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
 
 
-@tla.kernel
-def bf16_quiet_observe(
-    dst: tla.Tensor, src: tla.Tensor, observed: tla.Tensor, peer: tla.Int32, case: tla.Constexpr[RemoteCase]
-):
-    layout = tla.make_layout(tla.make_shape(5, 13), tla.make_stride(32, 1), layoutTag=tla.arch.RowMajor)
-    source = tla.make_tensor(src.ptr + 32, layout)
-    target = tla.make_tensor(dst.ptr + 32, layout)
-    out = tla.make_tensor(observed.ptr + 32, layout)
-    scratch = tla.make_tensor(
-        tla.allocate(5 * 16, tla.BFloat16, tla.AddressSpace.ub, 32),
-        tla.make_layout(
-            tla.make_shape(5, 16),
-            tla.make_stride(16, 1),
-            origin_shape=tla.make_shape(5, 13),
-            layoutTag=tla.arch.RowMajor,
-        ),
-    )
-    loaded = tla.flag("bf16_read", tla.pipes.MTE2, tla.pipes.MTE3, id=2)
-    stored = tla.flag("bf16_stored", tla.pipes.MTE3, tla.pipes.MTE2, id=2)
-    params = tla_dist.params.CopyParams(mode=case.mode, transport="udma", wqe_pipe="s")
-    with tla.vector():
-        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
-        if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
-            tla_dist.remote_copy(target, source, params, peer=peer)
-            tla_dist.quiet(params, peer=peer)
-        tla_dist.sync_all(tla_dist.params.SyncTransport.MTE)
-        if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
-            tla.copy(scratch, target)
-            tla.set_flag(loaded)
-            tla.wait_flag(loaded)
-            tla.copy(out, scratch)
-            tla.set_flag(stored)
-            tla.wait_flag(stored)
-
-
-def _run_typed_bits(runtime, allocate, test):
-    from test_sync import _padded_view
-
-    torch = runtime.torch
-    patterns = [0, 0x8000, 1, 0x3F80, 0x7F80, 0xFF80, 0x7FC1, 0x7FA5, 0xFFFF]
-
-    def values(rank):
-        raw = [patterns[(index + rank) % len(patterns)] for index in range(65)]
-        return torch.tensor([value if value < 32768 else value - 65536 for value in raw], dtype=torch.int16).reshape(
-            5, 13
-        )
-
-    roots = [allocate((8, 32), torch.bfloat16) for _ in range(3)]
-    dst, src, seen = roots
-    sentinel = 0x4321
-    expected_source = torch.full((8, 32), sentinel, dtype=torch.int16)
-    expected_source[1:6, 8:21] = values(runtime.rank)
-    source_bits = expected_source.to(src.device)
-    src.copy_(source_bits.view(torch.bfloat16))
-    dst.copy_(torch.full((8, 32), sentinel, dtype=torch.int16).view(torch.bfloat16))
-    seen.copy_(torch.full((8, 32), sentinel, dtype=torch.int16).view(torch.bfloat16))
-    args = tuple(_padded_view(t) for t in (dst, src, seen)) + (tla.Int32(1 - runtime.rank), test.case)
-    artifact = runtime.compile(bf16_quiet_observe, *args, arch_scope="aiv.c310")
-    runtime.launch(artifact, *args[:-1])
-    expected = torch.full((8, 32), sentinel, dtype=torch.int16)
-    expected[1:6, 8:21] = values(1 - runtime.rank)
-    runtime.assert_equal(src.view(torch.int16), expected_source)
-    runtime.assert_equal(dst.view(torch.int16), expected)
-    runtime.assert_equal(seen.view(torch.int16), expected)
-
-
 def _tensor(runtime, tensor, dynamic):
     result = runtime.dsl.from_dlpack(tensor, layout_tag=runtime.dsl.arch.RowMajor)
     return result.mark_layout_dynamic() if dynamic else result
 
 
-def _source(runtime, rank, rows, columns):
+def _source(runtime, rank, rows, columns, dtype="Float32"):
+    if dtype == "BFloat16":
+        patterns = runtime.torch.tensor(
+            [0, -32768, 1, 0x3F80, 0x7F80, -128, 0x7FC1, 0x7FA5, -1], dtype=runtime.torch.int16
+        )
+        indices = (runtime.torch.arange(rows * columns) + rank) % len(patterns)
+        return patterns[indices].reshape(rows, columns).view(runtime.torch.bfloat16)
     # Exact integer FP32 values distinguish rank, row and column permutations.
     return runtime.torch.arange(rows * columns, dtype=runtime.torch.float32).reshape(rows, columns) + 256 * rank
 
 
 def _run(runtime, allocate, test):
-    if test.case.dtype == "BFloat16":
-        return _run_typed_bits(runtime, allocate, test)
     case = test.case
+    dtype = getattr(runtime.torch, 'bfloat16' if case.dtype == 'BFloat16' else 'float32')
+
+    def compare(actual, expected):
+        if case.dtype == 'BFloat16':
+            actual, expected = actual.view(runtime.torch.int16), expected.view(runtime.torch.int16)
+        runtime.assert_equal(actual, expected)
+
     rows, columns = case.rows, case.columns
     total_rows = test.total_rows
     prefix = 1 if test.offset else 0
@@ -388,12 +333,12 @@ def _run(runtime, allocate, test):
     error = None
     observed, temporary = None, None
     try:
-        source_root = allocate((total_rows + prefix, test.src_stride))
-        destination_root = allocate((total_rows + prefix, test.dst_stride))
+        source_root = allocate((total_rows + prefix, test.src_stride), dtype)
+        destination_root = allocate((total_rows + prefix, test.dst_stride), dtype)
         source_root.fill_(SENTINEL)
         destination_root.fill_(SENTINEL)
         source, destination = source_root[prefix:], destination_root[prefix:]
-        values = _source(runtime, runtime.rank, total_rows, columns)
+        values = _source(runtime, runtime.rank, total_rows, columns, case.dtype)
         source[:, :columns].copy_(values)
         args = [_tensor(runtime, destination, test.dynamic), _tensor(runtime, source, test.dynamic)]
         if test.kernel is quiet_observe:
@@ -413,28 +358,30 @@ def _run(runtime, allocate, test):
     artifact = runtime.compile(test.kernel, *args, arch_scope="aic.c310" if case.mixed_kernel else "aiv.c310")
     runtime.launch(artifact, *args[:-1])
 
-    expected = runtime.torch.full((total_rows, test.dst_stride), SENTINEL)
+    expected = runtime.torch.full((total_rows, test.dst_stride), SENTINEL, dtype=dtype)
     if test.kernel is mixed_get_put:
-        expected[:rows, :columns] = _source(runtime, peer, total_rows, columns)[:rows]
-        expected[rows:, :columns] = _source(runtime, previous, total_rows, columns)[rows:]
+        expected[:rows, :columns] = _source(runtime, peer, total_rows, columns, case.dtype)[:rows]
+        expected[rows:, :columns] = _source(runtime, previous, total_rows, columns, case.dtype)[rows:]
     elif test.kernel is get_then_put:
         # The peer sends our own data back after completing its GET.
         expected[:, :columns] = values
     elif test.kernel is not empty_copy:
         source_rank = peer if case.mode == "get" else previous
-        expected[:, :columns] = _source(runtime, source_rank, total_rows, columns)
-    runtime.assert_equal(destination, expected)
+        expected[:, :columns] = _source(runtime, source_rank, total_rows, columns, case.dtype)
+    compare(destination, expected)
     if observed is not None:
-        runtime.assert_equal(observed, expected)
+        compare(observed, expected)
     if temporary is not None:
-        expected_tmp = runtime.torch.full((total_rows, test.dst_stride), SENTINEL)
-        expected_tmp[:, :columns] = _source(runtime, peer, total_rows, columns)
+        expected_tmp = runtime.torch.full((total_rows, test.dst_stride), SENTINEL, dtype=dtype)
+        expected_tmp[:, :columns] = _source(runtime, peer, total_rows, columns, case.dtype)
         runtime.assert_equal(temporary, expected_tmp)
-    expected_source = runtime.torch.full((total_rows + prefix, test.src_stride), SENTINEL)
+    expected_source = runtime.torch.full((total_rows + prefix, test.src_stride), SENTINEL, dtype=dtype)
     expected_source[prefix:, :columns] = values
-    runtime.assert_equal(source_root, expected_source)
+    compare(source_root, expected_source)
     if prefix:
-        runtime.assert_equal(destination_root[:prefix], runtime.torch.full((prefix, test.dst_stride), SENTINEL))
+        runtime.assert_equal(
+            destination_root[:prefix], runtime.torch.full((prefix, test.dst_stride), SENTINEL, dtype=dtype)
+        )
 
 
 class Runtime:
@@ -587,8 +534,8 @@ def iter_cases():
     for mode in ("get", "put"):
         yield RunCase(
             f"bf16/raw-bits/{mode}",
-            bf16_quiet_observe,
-            RemoteCase(5, 13, mode, "s", dtype="BFloat16"),
+            quiet_observe,
+            MultiSubmitRemoteCase(5, 13, mode, "s", dtype="BFloat16", count=1, rounds=1),
             32,
             32,
             offset=True,

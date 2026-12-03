@@ -61,141 +61,34 @@ The device functions are available in operation modules and directly at package 
   Call `shmem_ptr` in the scalar body of `tla.vector()` with a directly
   accessible peer mapping and arrange synchronization for subsequent accesses.
 
-The synchronization enums are ordinary `Enum` classes in `tla_dist.params`:
-`SyncTransport.AUTO/MTE/RDMA/UDMA/SDMA`, `SignalOp.SET/ADD`, and
-`CompareOp.EQ/NE/GT/GE/LT/LE`. These APIs require exact members; strings,
-integers and `CopyTransport` members are rejected. Existing `CopyParams`
-string compatibility remains available. AUTO, MTE, RDMA and UDMA select
-independent collective routes. SDMA is reserved and raises a compile-time
-diagnostic; an explicit transport never falls back to AUTO or changes SHMEM
-topology.
+Synchronization uses ordinary `SyncTransport`, `SignalOp`, `CompareOp` Enum
+members only; CopyParams keeps its separate string compatibility. SDMA is reserved.
+AUTO calls standard SHMEM on single-side MIX_AIV_1_0; explicit MTE uses vector
+sync, RDMA uses public ROCE, and UDMA uses uint64 SET/GE dissemination. Explicit
+routes never fall back or alter topology. MTE barrier completes local AIV work;
+RDMA barrier drains configured QPs; UDMA barrier drains default-QP/shared-jetty
+work. Nondefault UDMA queues require matching quiet. All WORLD PEs/AIVs enter in
+the same order; loops must be locally uniform. Explicit routes support real MIX
+AIV sides independently of AIC completion. Actual core ratios determine resident
+block limits; hardware AIV rendezvous requires batch scheduling.
 
-AUTO calls standard `aclshmem_sync_all` / `aclshmem_barrier_all` on one real
-AIV side of `MIX_AIV_1_0`, with no AIC entry. MTE calls public vector sync;
-its barrier completes each participating AIV's local PIPE_ALL/cache work,
-then vector sync, without completing another engine's requests. RDMA uses
-public ROCE sync/barrier with local AIV rendezvous; its barrier drains all
-configured RDMA QPs. UDMA uses public uint64 atomic SET and typed GE wait in
-a dissemination protocol. Its barrier first quiets the default UDMA QP/shared
-jetty group; nondefault UDMA QPs require their matching quiet. The public UDMA
-SET may incidentally drain QP0, which is not a general sync completion promise.
+Signal/wait require linear symmetric GM slots `(1,)` or `(1,1)` and independent
+cacheline ownership. Wait refreshes its counter, not unrelated payload. Callers
+must explicitly complete/acquire payload before publication/consumption. Signal
+SET prefers MTE or owner-only ROCE; ADD requires MTE. The pinned read-only topology
+adapter rejects incompatible state/header versions. AUTO/RDMA/SET reserve
+S→MTE3/MTE3→S event0 (HNS also MTE2→S); ADD reserves S→MTE3 event0.
+These operations leave188KiB user UB; runtime scratch is192KiB/16KiB/event0.
 
-All WORLD PEs and actual AIVs enter in the same order. Dynamic if/while and
-loop bounds not provably uniform among local AIVs are rejected; matching WORLD
-trip counts remain the caller's contract. Explicit transports also work in
-the AIV region of a real MIX kernel, without waiting for AIC work. Every
-collective launch checks physical residency; hardware AIV rendezvous uses
-batch scheduling and the actual ratio. Pure MTE retains VECTOR loading and
-ordinary scheduling. Shared WORLD and QP/CQ access must not overlap illegally;
-same-stream order or explicit events may enforce the existing SHMEM contract.
-
-`ShmemRuntime` owns an independent symmetric UDMA arena with a persistent
-uint64 epoch and one 64-byte slot per dissemination round. Initialization
-collectively allocates and zeroes it before user allocations. An internal i64
-physical tail passes its current address; public signatures and descriptor
-packing stay unchanged. Fresh, disk and memory cache retain only the state
-ABI, never an arena address. Every UDMA launch resolves the live context and
-SHMEM instance; unregistered external initialization is rejected. The caller
-must finish related asynchronous work before finalize. Loaded collective
-handles are rejected after an ACL context switch; create a new compiled
-function in the current context. No per-launch Host wait is introduced.
-
-The bounded read-only capability adapter checks peer topology, the pinned
-SHMEM state version and build-time header hashes. Explicit arrival traffic
-uses the selected engine. Signal SET uses MTE when available, or owner-only
-RoCE; ADD requires MTE. RDMA compilation is supported independently of this
-machine's optional copy-backend configuration. RDMA/cross-server device
-validation remains deferred.
-
-Signal/wait accept only linear symmetric GM slots of shape `(1,)` or `(1,1)`;
-base, storage offset and tile coordinates are retained. AUTO, explicit RDMA,
-and signal SET/ADD share the fixed UB offset192 KiB/size16 KiB/event0 resource
-ABI. Initialization uses the public MTE and RDMA setters. AUTO, explicit RDMA,
-and signal SET reserve event0 on S→MTE3 and MTE3→S; HNS_1825 additionally reserves
-MTE2→S for CQ polling. Signal ADD reserves only S→MTE3 event0. These kernels
-limit user UB to188 KiB; explicit conflicts in the resource-bearing AIV function
-and static/dynamic overflows are rejected. AIC-only explicit flags in a real MIX
-kernel remain independent. Automatic flags use CATLASS's module-wide allocation
-pool and conservatively skip the reserved IDs across both cores.
-Pure MTE/UDMA collectives and wait-only kernels do not
-acquire that cap. External initialization must configure the shared scratch
-for the public standard/ROCE signal paths.
-
-`barrier_all()` keeps its old call syntax with corrected completion semantics.
-Code needing the previous arrival-only behavior should call
-`sync_all(SyncTransport.MTE)`. New local/team synchronization, fence and
-argument-free quiet APIs are not included; explicit peer/QP quiet is unchanged.
-
-RDMA and UDMA support BF16 and FP32 GM→GM GET/PUT on AIV and mixed-AIV kernels with explicit
-synchronization. RDMA availability and backend settings are read from the selected
-SHMEM build configuration. SDMA device compilation reports `device lowering is not implemented`.
-
-RDMA/UDMA split large contiguous segments into NBI requests. RDMA requests
-contain at most `UINT32_MAX / sizeof(T)` whole elements,
-matching the XSCALE/HNS_1825 WQE byte-length field; UDMA requests contain at
-most 256 MiB. Contiguous tiles are merged before splitting; padded tiles
-are split within each row without copying padding. The helper adds no quiet;
-the caller waits for all submitted chunks through `quiet`.
-
-| Route / submission | UB scratch | Reserved directions for `event_id` |
-| --- | --- | --- |
-| MTE GM→GM | Matching dtype; rows padded to 32 B | MTE2→MTE3 |
-| MTE GM↔UB | None | None |
-| RDMA GM→GM / quiet, XSCALE | 128 B control workspace | SCALAR→MTE3, MTE3→SCALAR |
-| RDMA GM→GM / quiet, HNS_1825 | 128 B control workspace | SCALAR→MTE3, MTE3→SCALAR, MTE2→SCALAR |
-| UDMA GM→GM, `wqe_pipe="mte3"` (default) | 256 B WQE workspace | SCALAR→MTE3, MTE3→SCALAR |
-| UDMA GM→GM, `wqe_pipe="s"`; UDMA quiet | None | None |
-
-`event_id` is a compile-time integer in `[0, 8)`. Supply it together with UB
-scratch on routes that require them; omit both on the other routes. Control
-workspaces may use UInt8. RDMA/UDMA lowering checks the scratch tile's 32 B
-alignment and contiguous capacity; the caller manages its lifetime.
-
-Immediately before CATLASS flag lowering, CATCCOS reserves the specified ID in
-every direction listed above by inserting unused `tla.flag` declarations.
-CATLASS's existing allocator skips these IDs for automatic flags, then removes
-the declarations without emitting set/wait instructions. Communication lowering
-passes the integer ID directly to the device helper. Explicit reuse of the same
-direction and ID remains the caller's responsibility; CATCCOS does not check it.
-
-For MTE GM→GM copies, the helper uses the ID to synchronize MTE2→MTE3 staging
-through UB. The caller chooses separate IDs for double-buffered UB slots and
-uses ordinary MTE3→MTE2 flags to wait before reusing each slot. RDMA/UDMA
-submissions on the same AIV may reuse one ID: submission completes its local
-pipeline synchronization before returning, while the GM data transfer may
-remain in flight until `quiet` completes.
-
-All communication operations require a `tla.vector()` region. For example:
-
-```python
-copy_done = tla.flag("copy_done", tla.pipes.MTE3, tla.pipes.MTE2)
-with tla.vector():
-    tla_dist.remote_copy(
-        dst, src,
-        tla_dist.params.CopyParams(mode="get", transport="mte",
-                                   atomic_mode=tla_dist.params.AtomicMode.ADD),
-        peer=peer, ub_tensor=scratch, event_id=0,
-    )
-    tla.set_flag(copy_done)
-    tla.wait_flag(copy_done)
-```
-
-Returning from `remote_copy` does not imply completion. The caller arranges
-completion waits, scratch reuse, remote readiness and cross-rank visibility.
-The MTE GM→GM helper only synchronizes its internal MTE2→MTE3 staging edge;
-it does not allocate another event for the reverse direction or wait for
-the final store. For an 8×13 FP32 tile, staging needs 8×16×4 = 512 B.
-RDMA/UDMA callers use `quiet` before consuming GET results, reusing payload
-buffers, or notifying a PUT receiver.
-
-Use `catccos.tla_dist.compile`
-to lower communication operations and launch with `block_num=<AIC count>`.
-Supply kernel arguments either positionally/by keyword or through explicit
-`type_args`, without mixing the two forms. Compile options such as `cache` and
-`options` can accompany either form.
-The example retains two-stage workspace and compute buffers, AIC/AIV
-handshakes, M/N/K tails, dynamic tensor arguments, and tiling/swizzle parameters
-from the reference branch. Parameters are in `examples/common/params.py`.
+`ShmemRuntime` allocates an aligned independent arena before user allocations.
+Persistent uint64 epochs may reach MAX but never wrap. A hidden i64 tail resolves
+the live arena at every launch, including fresh/disk/memory cache paths; user
+argument packing is unchanged. Ownership, context/instance, bounds and registration
+are checked. Loaded collective handles cannot cross ACL contexts. Finish related
+async work before finalize; there is no implicit per-launch Host wait. RDMA and
+cross-server device execution remain user-deferred. See
+[the runnable four-API sample](examples/comm/synchronization.py) and
+[standalone tests](tests/end_to_end/README.md).
 
 ## Dependencies and build
 
