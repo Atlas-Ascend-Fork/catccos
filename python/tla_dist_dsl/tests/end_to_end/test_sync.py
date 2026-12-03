@@ -245,7 +245,7 @@ def participation(buffers, controls, case: tla.Constexpr[CollectiveCase]):
             if tla.const_expr(case.wait_only):
                 local = tla.tile_view(flags, tla.make_shape(1, 1), tla.make_coord(0, flat * 16))
                 tla_dist.wait_until(local, tla.Int32(value))
-            else:
+            elif tla.const_expr(case.op is None):
                 tla_dist.sync_all(case.transport)
             if tla.const_expr(case.op is not None):
                 expected = tla.Int32(
@@ -254,6 +254,14 @@ def participation(buffers, controls, case: tla.Constexpr[CollectiveCase]):
                     else 3 + iteration + (flat if case.multi_set else 0)
                 )
                 tla_dist.wait_until(slot, expected)
+                # Word4 records this local wait before any WORLD rendezvous.
+                offset = ((iteration * world + rank) * writers + flat) * 64 + 32
+                backend_observe(
+                    _address(flags.ptr + (flat * 16 if case.multi_set else 0)),
+                    _address(observed.ptr + offset),
+                    2,
+                )
+                tla_dist.sync_all(case.transport)
             for peer in tla.range(world):
                 remote = tla_dist.shmem_ptr(flags.ptr + flat * 16, peer)
                 offset = ((iteration * world + peer) * writers + flat) * 64
@@ -685,6 +693,8 @@ def run_participation(runtime, case, lifecycle=False, seed=None, resident=False)
                     else:
                         mask = torch.ones(writers) if case.multi_set else (torch.arange(writers) == 0)
                         frame[..., 0] = signal + (epochs - 1) * mask
+                    local = frame[:, runtime.rank, :, 0] if case.multi_set else frame[:, runtime.rank, :1, 0]
+                    frame[:, runtime.rank, :, 4] = local.clone()
                 for column, value in ((1, 17), (2, 0x123456789ABC), (3, 29)):
                     frame[0, 0, :, column] = value
                 if case.ub_bytes:
@@ -796,7 +806,7 @@ def manifest(transport='mte'):
 
     if os.environ.get('WORLD_SIZE', '2') == '2':
         routes = (
-            (('mte', SyncTransport.MTE),)
+            (('mte', SyncTransport.MTE), ('mte', SyncTransport.AUTO))
             if transport == 'mte'
             else (('udma', SyncTransport.UDMA), ('udma', SyncTransport.AUTO))
         )
