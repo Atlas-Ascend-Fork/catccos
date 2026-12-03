@@ -20,8 +20,9 @@
 #error "MIX SHMEM bitcode requires __CCE_AICORE_ENABLE_MIX__ for hardware synchronization"
 #endif
 
+// CATLASS_DEVICE provides inline/always-inline/device attributes for header ODR.
 // Bounded private dependency: inspect the pinned state ABI, then call public APIs.
-static CATLASS_DEVICE __gm__ aclshmem_device_host_state_t* tlaDistCheckedState()
+CATLASS_DEVICE __gm__ aclshmem_device_host_state_t* tlaDistCheckedState()
 {
     auto* state = aclshmemi_get_state();
     if (state->version != (1U << 16) + sizeof(aclshmem_device_host_state_t)) {
@@ -35,7 +36,7 @@ static CATLASS_DEVICE __gm__ aclshmem_device_host_state_t* tlaDistCheckedState()
     return state;
 }
 using TlaDistRoute = tla_dist_sync::Route;
-static CATLASS_DEVICE bool tlaDistCheckWorld(__gm__ aclshmem_device_host_state_t* state, TlaDistRoute route)
+CATLASS_DEVICE bool tlaDistCheckWorld(__gm__ aclshmem_device_host_state_t* state, TlaDistRoute route)
 {
     if (!state)
         return false;
@@ -53,7 +54,7 @@ static CATLASS_DEVICE bool tlaDistCheckWorld(__gm__ aclshmem_device_host_state_t
     }
     return true;
 }
-static CATLASS_DEVICE bool tlaDistResources(__gm__ aclshmem_device_host_state_t* state, bool mte)
+CATLASS_DEVICE bool tlaDistResources(__gm__ aclshmem_device_host_state_t* state, bool mte)
 {
     uint64_t offset = mte ? state->mte_config.aclshmem_ub : state->rdma_config.aclshmem_ub;
     uint32_t bytes = mte ? state->mte_config.ub_size : state->rdma_config.ub_size;
@@ -64,12 +65,12 @@ static CATLASS_DEVICE bool tlaDistResources(__gm__ aclshmem_device_host_state_t*
     }
     return true;
 }
-static CATLASS_DEVICE void tlaDistCompleteLocal()
+CATLASS_DEVICE void tlaDistCompleteLocal()
 {
     AscendC::PipeBarrier<PIPE_ALL>();
     dcci_entire_cache();
 }
-static CATLASS_DEVICE void tlaDistLocalSync()
+CATLASS_DEVICE void tlaDistLocalSync()
 {
 #ifdef __CCE_AICORE_ENABLE_MIX__
     AscendC::SyncAll<true>();
