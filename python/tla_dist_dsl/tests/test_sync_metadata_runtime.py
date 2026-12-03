@@ -68,6 +68,19 @@ class TransportEnum(str, Enum):
     AUTO = "auto"
 
 
+class MetadataInt(int):
+    pass
+
+
+@pytest.mark.parametrize("field", ["sync_state_abi", "sync_state_tail_bytes"])
+@pytest.mark.parametrize("value", [False, MetadataInt(0)])
+def test_internal_state_metadata_requires_plain_int(metadata, field, value):
+    _, own = metadata
+    item = own.SyncKernelRuntimeMetadata("logical", **{field: value})
+    with pytest.raises(ValueError, match="invalid internal synchronization state ABI"):
+        item.validate()
+
+
 @pytest.mark.parametrize("value", [TransportText("auto"), MaskedTransportText("auto"), TransportEnum.AUTO])
 def test_collective_metadata_requires_plain_transport_strings(metadata, value):
     _, own = metadata

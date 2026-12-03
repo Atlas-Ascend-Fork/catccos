@@ -44,10 +44,14 @@ class SyncKernelRuntimeMetadata(KernelRuntimeMetadata):
         return self.kernel_mode in {"mix", *PAIRED_MTE}
 
     def validate(self) -> None:
+        state_class = type(self.sync_state_abi)
+        tail_class = type(self.sync_state_tail_bytes)
         if (
-            type(self.sync_state_abi) is not int
+            not isinstance(self.sync_state_abi, int)
+            or state_class is not int
             or self.sync_state_abi not in (0, STATE_ABI)
-            or type(self.sync_state_tail_bytes) is not int
+            or not isinstance(self.sync_state_tail_bytes, int)
+            or tail_class is not int
             or self.sync_state_tail_bytes != (8 if self.sync_state_abi else 0)
         ):
             raise ValueError("invalid internal synchronization state ABI")

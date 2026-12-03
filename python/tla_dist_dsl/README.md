@@ -12,10 +12,11 @@ weighted Unpermute into a single MIX kernel launch.
 
 Compute operations and types come from the pinned `catlass.tla` package.
 CATCCOS owns the `tla_dist` MLIR dialect, communication lowering, SHMEM device
-bitcode, compiler/launch adapter, and SHMEM host lifecycle. The communication
-surface consists of:
+bitcode, compiler/launch adapter, and SHMEM host lifecycle.
 
-- `remote_copy(dst, src, params=None, *, peer, ub_tensor=None, event_id=None)`:
+The device functions are available in operation modules and directly at package level.
+
+- `rma.remote_copy(dst, src, params=None, *, peer, ub_tensor=None, event_id=None)`:
   asynchronously copy matching RowMajor tensors. MTE supports BF16, FP32, Int32 and UInt32. GET resolves `src` on
   the peer; PUT resolves `dst` on the peer. Source and destination column
   strides must be provably 1; row padding, dynamic shapes and dynamic row
@@ -31,26 +32,26 @@ surface consists of:
   `wqe_pipe`, and `qp_idx` to upstream compute parameters. `qp_idx` defaults
   to 0 and selects the RDMA/UDMA queue. It accepts a constant or runtime DSL
   integer; MTE ignores it.
-- `sync_all(transport=SyncTransport.AUTO)`: WORLD arrival of all actual AIVs;
+- `collective.sync_all(transport=SyncTransport.AUTO)`: WORLD arrival of all actual AIVs;
   it does not complete outstanding NBI requests.
-- `barrier_all(transport=SyncTransport.AUTO)`: complete each AIV's local work
+- `collective.barrier_all(transport=SyncTransport.AUTO)`: complete each AIV's local work
   and SHMEM's default device communication domain, then synchronize WORLD.
   Nondefault QP work still requires the matching explicit `quiet`.
-- `signal(flag, value, *, peer, op=SignalOp.SET)`: publish an Int32 value to the
+- `direct.signal(flag, value, *, peer, op=SignalOp.SET)`: publish an Int32 value to the
   peer's symmetric GM slot using MTE SET or ADD. It does not complete earlier
   payload transfers. Independent SET writers need separate cache lines; SET
   does not promise atomic publication by multiple writers to one slot.
-- `wait_until(counter, value, *, cmp=CompareOp.EQ)`: wait on the local GM slot,
+- `direct.wait_until(counter, value, *, cmp=CompareOp.EQ)`: wait on the local GM slot,
   returning `None`. The supported types are Float32 and Int/UInt8/16/32/64.
   Dynamic thresholds must match the counter dtype; integer literals are range
   checked. Float32 excludes NaN and finite values that overflow Float32.
   The wait refreshes its counter only, without acquiring other payload lines.
-- `quiet(params, *, peer, ub_tensor=None, event_id=None)`: wait for earlier
+- `direct.quiet(params, *, peer, ub_tensor=None, event_id=None)`: wait for earlier
   RDMA/UDMA GET/PUT requests to the peer on `params.transport` and
   `params.qp_idx`. `params` must be a `CopyParams` object; only these two
   fields are used. `mode`, `atomic_mode`, and `wqe_pipe` do not affect the wait.
   RDMA requires UB scratch and a compile-time integer `event_id`; UDMA accepts neither.
-- `shmem_ptr(ptr, peer)`: translate a pointer into the local SHMEM symmetric
+- `mem.shmem_ptr(ptr, peer)`: translate a pointer into the local SHMEM symmetric
   device heap to the corresponding GM pointer on a world PE. The result
   retains the input pointer's pointee dtype and declared byte alignment, and
   can back a tensor view.
@@ -226,7 +227,8 @@ The visibility patch removes `-fvisibility=hidden` so Catlass's native Python
 bridge can resolve LLVM/MLIR symbols. Existing AscendNPU-IR builds configured
 with that flag must be reconfigured, rebuilt and installed after patching.
 
-From `python/tla_dist_dsl`, with the CANN environment activated:
+The `ascend-catccos` distribution provides `catccos.tla_dist` and depends on
+`ascend-catlass`. From `python/tla_dist_dsl`, with the CANN environment activated:
 
 ```bash
 python -m pip install "pybind11==2.13.6"

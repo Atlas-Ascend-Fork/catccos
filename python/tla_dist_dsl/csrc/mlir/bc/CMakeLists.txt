@@ -68,6 +68,7 @@ if(BISHENGIR_BUILD_TEMPLATE)
       DEPENDS
         "${source}"
         "${TLA_DIST_DSL_ROOT}/csrc/mlir/bc/Vector/sync_policy.h"
+        "${TLA_DIST_DSL_ROOT}/csrc/mlir/bc/Vector/sync_common.h"
         "${TLA_DIST_DSL_ROOT}/catccos/tla_dist/_shmem_contract.json"
         "${TLA_DIST_DSL_SHMEM_ROOT}/include/host_device/shmem_common_types.h"
         "${TLA_DIST_DSL_SHMEM_ROOT}/src/device/shmemi_device_common.h"

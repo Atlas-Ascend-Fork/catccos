@@ -14,18 +14,16 @@ from __future__ import annotations
 
 import inspect
 
+import catccos  # noqa: F401
 import pytest
 
-import catccos  # noqa: F401
-
 pytest.importorskip("catlass._mlir.ir")
+from catccos import tla_dist
+from catccos.tla_dist import _comm
 from catlass import _tla_type_bridge, tla
 from catlass._mlir import ir as mlir_ir
 from catlass.execution_lowering import TlaLoweringError
 from catlass.runtime import TlaCoreAPIError
-
-from catccos import tla_dist
-from catccos.tla_dist import _comm
 
 
 def _tensor(dtype=tla.Float32, space=tla.AddressSpace.gm, layout=tla.arch.RowMajor, stride=None):
@@ -56,7 +54,7 @@ def _ir(
     def kernel(dst: tla.Tensor, src: tla.Tensor, workspace: tla.Tensor, peer_arg):
         if in_vector:
             with tla.vector():
-                tla_dist.remote_copy(
+                tla_dist.rma.remote_copy(
                     dst, src, params, peer=peer_arg, ub_tensor=workspace if scratch else None, event_id=event_id
                 )
         else:
@@ -79,7 +77,13 @@ def _copy_line(text):
 
 
 def test_public_communication_exports():
-    for op in (tla_dist.remote_copy, tla_dist.barrier_all, tla_dist.quiet, tla_dist.shmem_ptr):
+    assert {"amo", "collective", "direct", "mem", "rma"} <= set(tla_dist.__all__)
+    for op in (
+        tla_dist.rma.remote_copy,
+        tla_dist.collective.barrier_all,
+        tla_dist.direct.quiet,
+        tla_dist.mem.shmem_ptr,
+    ):
         assert op.__name__ in tla_dist.__all__
         assert getattr(tla_dist, op.__name__) is op
     assert "arch" in tla_dist.__all__

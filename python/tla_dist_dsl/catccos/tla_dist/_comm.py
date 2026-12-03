@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""Internal builders for communication operations in the ``tla_dist`` dialect."""
+"""Shared operand and attribute builders for device communication."""
 
 from __future__ import annotations
 
@@ -17,15 +17,9 @@ from typing import Any
 from catlass import core_api as _core
 from catlass import runtime as _runtime
 from catlass._mlir import ir as mlir_ir  # type: ignore[import-not-found]
-from catlass.base_dsl.op import dsl_user_op
-from catlass.base_dsl.typing import Int32, Numeric
-from catlass.core_api import IndexLike
+from catlass.base_dsl.typing import Numeric
 from catlass.execution_lowering import TlaLoweringError
-from catlass.params import AtomicMode
-from catlass.tla import Pointer
 from catlass.tla.typing import Tensor
-
-from .params import CopyMode, CopyParams, CopyTransport, CopyWqePipe, SyncTransport, SignalOp, CompareOp
 
 
 def _as_integer_value(value: Any, width: int, *, loc: mlir_ir.Location | None) -> mlir_ir.Value:
@@ -69,29 +63,6 @@ def _as_integer_value(value: Any, width: int, *, loc: mlir_ir.Location | None) -
                 cast_name = "arith.extsi" if signed else "arith.extui"
             return mlir_ir.Operation.create(cast_name, operands=[resolved], results=[result_type], loc=loc).results[0]
     raise TlaLoweringError(f"expected an i{width}-like communication operand, got {type(value).__name__}")
-
-
-@dsl_user_op
-def shmem_ptr(ptr: Pointer, peer: IndexLike, *, loc: mlir_ir.Location | None = None) -> Pointer:
-    """Translate a symmetric GM pointer into a GM pointer on a world PE.
-
-    Call in the scalar body of ``tla.vector()``. The caller supplies a valid PE
-    with a directly accessible mapping and arranges synchronization for later
-    accesses. The result uses the input pointer's type and declared byte alignment.
-    """
-    name = "tla_dist.shmem_ptr"
-    _core._require_frontend_state(name)
-    _runtime._require_enclosing_region(name, "vector")
-    if _runtime._has_enclosing_region("vec.func"):
-        raise TlaLoweringError(f"{name} requires the scalar body of tla.vector()")
-
-    _core._require_category(name, "ptr", ptr, "pointer", 0)
-    source = _core._coerce_pointer_arg(ptr)
-    if source.memspace != _core.AddressSpace.gm:
-        raise TlaLoweringError(f"{name} requires a symmetric GM pointer")
-    pe = _as_integer_value(peer, 32, loc=loc)
-    op = mlir_ir.Operation.create(name, operands=[source.value, pe], results=[source.value.type], loc=loc)
-    return _core._Pointer(op.results[0])
 
 
 def _tensor_descriptor(value: mlir_ir.Value) -> Any | None:
@@ -140,211 +111,6 @@ def _event_id_attr(operation_name: str, event_id: int) -> mlir_ir.IntegerAttr:
     return mlir_ir.IntegerAttr.get(mlir_ir.IntegerType.get_signless(32), value)
 
 
-def _build_remote_copy(
-    dst: Tensor,
-    src: Tensor,
-    ub_tensor: Tensor | None,
-    event_id: int | None,
-    peer: IndexLike,
-    params: CopyParams,
-    loc: mlir_ir.Location | None,
-) -> None:
-    operation_name = "tla_dist.remote_copy"
-    if not isinstance(params, CopyParams):
-        raise TlaLoweringError(f"{operation_name} requires tla_dist.params.CopyParams")
-    try:
-        params._validate()
-    except (TypeError, ValueError) as error:
-        raise TlaLoweringError(f"{operation_name}: {error}") from error
-    _core._require_category(operation_name, "dst", dst, "tensor", 0)
-    _core._require_category(operation_name, "src", src, "tensor", 1)
-    _core._require_frontend_state(operation_name)
-    _runtime._require_enclosing_region(operation_name, "vector")
-    dst_value, src_value = map(_core._as_value, (dst, src))
-    dst_desc, src_desc = map(_tensor_descriptor, (dst_value, src_value))
-    if dst_desc is None or src_desc is None:
-        raise TlaLoweringError(f"{operation_name} requires tensor descriptors")
-    route = (src_desc.addrspace.lower(), dst_desc.addrspace.lower())
-    transport = CopyTransport(params.transport)
-    mode = None if params.mode is None else CopyMode(params.mode)
-    wqe_pipe = CopyWqePipe(params.wqe_pipe or CopyWqePipe.MTE3) if transport == CopyTransport.UDMA else None
-    if route not in (("gm", "gm"), ("gm", "ub"), ("ub", "gm")):
-        raise TlaLoweringError(f"{operation_name} requires GM -> GM, GM -> UB, or UB -> GM")
-    if route == ("gm", "gm"):
-        if mode is None:
-            raise TlaLoweringError(f"{operation_name}: GM -> GM requires an explicit mode ('get' or 'put')")
-    else:
-        if transport != CopyTransport.MTE:
-            raise TlaLoweringError(f"{operation_name}: GM <-> UB is only supported for MTE")
-        required_mode = CopyMode.GET if route == ("gm", "ub") else CopyMode.PUT
-        if mode is not None and mode != required_mode:
-            route_name = "GM -> UB" if route == ("gm", "ub") else "UB -> GM"
-            raise TlaLoweringError(f"{operation_name}: {route_name} requires mode='{required_mode.value}'")
-        mode = required_mode
-    if str(src_desc.element_type) != str(dst_desc.element_type):
-        raise TlaLoweringError(f"{operation_name} requires identical src/dst dtypes")
-    if (
-        src_desc.layout_tag.replace("_", "").lower() != "rowmajor"
-        or dst_desc.layout_tag.replace("_", "").lower() != "rowmajor"
-    ):
-        raise TlaLoweringError(f"{operation_name} currently requires row-major tensors")
-    for name, desc in (("src", src_desc), ("dst", dst_desc)):
-        column_stride = _core._flatten_tla_tuple(desc.stride)[-1]
-        # Dynamic metadata is checked against the materialized SSA descriptor
-        # by communication lowering; a RowMajor tag alone is insufficient.
-        if column_stride is not None and column_stride != 1:
-            raise TlaLoweringError(f"{operation_name} requires {name} column stride of 1")
-    if str(src_desc.element_type) not in ("bf16", "f32", "i32", "u32", "ui32"):
-        raise TlaLoweringError(f"{operation_name} supports only bf16, f32, i32 and ui32 tensors")
-    if transport in (CopyTransport.RDMA, CopyTransport.UDMA) and str(src_desc.element_type) not in ("bf16", "f32"):
-        raise TlaLoweringError(f"{operation_name}: RDMA/UDMA support only bf16 and f32 tensors")
-    if params.compact and route != ("ub", "gm"):
-        raise TlaLoweringError(f"{operation_name}: compact requires UB -> GM")
-    if params.atomic_mode == AtomicMode.ADD and str(src_desc.element_type) != "f32":
-        raise TlaLoweringError(f"{operation_name}: atomic ADD currently requires f32 tensors")
-    if params.atomic_mode == AtomicMode.ADD and route[1] != "gm":
-        raise TlaLoweringError(f"{operation_name}: atomic ADD requires a GM destination")
-
-    needs_scratch = route == ("gm", "gm") and not (transport == CopyTransport.UDMA and wqe_pipe == CopyWqePipe.S)
-    qp_idx = params.qp_idx if transport in (CopyTransport.RDMA, CopyTransport.UDMA) else 0
-    operands = [
-        dst_value,
-        src_value,
-        _as_integer_value(peer, 32, loc=loc),
-        _as_integer_value(qp_idx, 32, loc=loc),
-    ]
-    operands.extend(
-        _build_scratch_operands(
-            operation_name,
-            needs_scratch,
-            ub_tensor,
-            event_id,
-            src_desc.element_type if transport == CopyTransport.MTE else None,
-        )
-    )
-
-    attributes: dict[str, mlir_ir.Attribute] = {
-        "mode": mlir_ir.StringAttr.get(mode.value),
-        "transport": mlir_ir.StringAttr.get(transport.value),
-    }
-    if event_id is not None:
-        attributes["event_id"] = _event_id_attr(operation_name, event_id)
-    if params.atomic_mode == AtomicMode.ADD:
-        attributes["atomic_add"] = mlir_ir.UnitAttr.get()
-    if params.compact:
-        attributes["compact"] = mlir_ir.UnitAttr.get()
-    if wqe_pipe is not None:
-        attributes["wqe_pipe"] = mlir_ir.StringAttr.get(wqe_pipe.value)
-    mlir_ir.Operation.create(
-        operation_name,
-        operands=operands,
-        attributes=attributes,
-        loc=loc,
-    )
-
-
-@dsl_user_op
-def remote_copy(
-    dst: Tensor,
-    src: Tensor,
-    params: CopyParams | None = None,
-    *,
-    peer: IndexLike,
-    ub_tensor: Tensor | None = None,
-    event_id: int | None = None,
-    loc: mlir_ir.Location | None = None,
-) -> None:
-    """Asynchronously copy a RowMajor BF16/FP32/Int32/UInt32 tile to/from a peer.
-
-    The third argument contains copy parameters. ``qp_idx`` can be a runtime
-    DSL integer for RDMA/UDMA and is ignored by MTE.
-    The defaults are MTE transport and no atomic accumulation. GET resolves
-    ``src`` on ``peer``; PUT resolves ``dst`` on ``peer``. GM->GM requires an
-    explicit ``CopyParams(mode="get")`` or ``CopyParams(mode="put")``.
-
-    GM->UB requires GET and UB->GM requires PUT, without scratch or an event
-    ID inside. For GM<->UB, an unspecified mode (``None``) is inferred from
-    the route; an explicit mode that conflicts with the route raises an error.
-    GM->GM requires caller-owned UB scratch and a compile-time ``event_id``
-    in 0..7. The compiler reserves this ID in every pipe direction used by
-    the operation. UDMA scalar publication uses neither scratch nor an event
-    ID. RDMA/UDMA require quiet before consuming results.
-
-    Source and destination column strides must be provably 1. Row padding,
-    dynamic shapes and dynamic row strides are supported. A dynamic column
-    stride that cannot be proven to be 1 is rejected during device lowering.
-    RDMA/UDMA split contiguous segments into NBI requests: at most
-    UINT32_MAX // element_size elements for RDMA and 256 MiB // element_size
-    for UDMA. Contiguous tiles are merged before splitting; padded tiles
-    are split within each row. The caller waits for all requests with quiet.
-
-    Return does not imply completion. The caller arranges completion waits,
-    remote readiness and scratch reuse. MTE staging rows are padded to 32 B;
-    control scratch capacity/alignment for other transports is caller-owned.
-    ``compact=True`` selects compact UB rows for MTE UB->GM PUT, with row
-    strides in elements instead of the normal 32-byte padding. Atomic ADD
-    remains FP32-only and cannot be combined with compact mode.
-    """
-    _build_remote_copy(
-        dst,
-        src,
-        ub_tensor,
-        event_id,
-        peer,
-        CopyParams() if params is None else params,
-        loc,
-    )
-
-
-@dsl_user_op
-def quiet(
-    params: CopyParams,
-    *,
-    peer: IndexLike,
-    ub_tensor: Tensor | None = None,
-    event_id: int | None = None,
-    loc: mlir_ir.Location | None = None,
-) -> None:
-    """Wait for earlier GET/PUT requests to peer on params.transport and params.qp_idx.
-
-    RDMA requires UB scratch and a compile-time event_id in 0..7. The compiler
-    reserves the ID in all synchronization directions used by the backend.
-    UDMA quiet accepts neither scratch nor event_id.
-    """
-    name = "tla_dist.quiet"
-    _core._require_frontend_state(name)
-    _runtime._require_enclosing_region(name, "vector")
-    if not isinstance(params, CopyParams):
-        raise TlaLoweringError(f"{name} requires tla_dist.params.CopyParams")
-    transport = params.transport
-    if transport not in (CopyTransport.RDMA, CopyTransport.UDMA):
-        raise TlaLoweringError(f"{name} requires rdma or udma transport")
-    transport = CopyTransport(transport)
-    operands = [_as_integer_value(peer, 32, loc=loc), _as_integer_value(params.qp_idx, 32, loc=loc)]
-    operands.extend(_build_scratch_operands(name, transport == CopyTransport.RDMA, ub_tensor, event_id))
-    attributes = {"transport": mlir_ir.StringAttr.get(transport.value)}
-    if event_id is not None:
-        attributes["event_id"] = _event_id_attr(name, event_id)
-    mlir_ir.Operation.create(
-        name,
-        operands=operands,
-        attributes=attributes,
-        loc=loc,
-    )
-
-
-_TRANSPORT = {
-    SyncTransport.AUTO: 0,
-    SyncTransport.MTE: 1,
-    SyncTransport.RDMA: 2,
-    SyncTransport.UDMA: 3,
-    SyncTransport.SDMA: 4,
-}
-_SIGNAL = {SignalOp.SET: 0, SignalOp.ADD: 1}
-_COMPARE = {CompareOp.EQ: 0, CompareOp.NE: 1, CompareOp.GT: 2, CompareOp.GE: 3, CompareOp.LT: 4, CompareOp.LE: 5}
-_WAIT_DTYPES = ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32")
-
-
 def _enum_attr(name: str, value: Any, enum: type, mapping: dict) -> mlir_ir.IntegerAttr:
     value = _core._resolve_bound_value(value)
     if not isinstance(value, enum) or not any(value is member for member in mapping):
@@ -379,34 +145,6 @@ def _index32(name: str, value: Any, *, minimum: int, loc: Any, maximum: int = 2*
     return _as_integer_value(original, 32, loc=loc)
 
 
-def _collective(name: str, transport: SyncTransport, loc: Any) -> None:
-    _core._require_frontend_state(name)
-    _require_simd(name)
-    attr = _enum_attr("transport", transport, SyncTransport, _TRANSPORT)
-    transport = _core._resolve_bound_value(transport)
-    if transport == SyncTransport.SDMA:
-        raise TlaLoweringError(f"{name}: sdma collective transport is reserved and not implemented")
-    mlir_ir.Operation.create(name, attributes={"transport": attr}, loc=loc)
-
-
-@dsl_user_op
-def sync_all(transport: SyncTransport = SyncTransport.AUTO, *, loc: mlir_ir.Location | None = None) -> None:
-    """WORLD arrival of all AIVs; outstanding NBI requests are not completed."""
-    _collective("tla_dist.sync_all", transport, loc)
-
-
-@dsl_user_op
-def barrier_all(transport: SyncTransport = SyncTransport.AUTO, *, loc: mlir_ir.Location | None = None) -> None:
-    """Complete the selected transport domain, then synchronize WORLD AIVs.
-
-    AUTO preserves standard SHMEM completion; MTE completes local MTE work,
-    RDMA drains its configured QPs, and UDMA completes the default QP/shared
-    jetty group. Nondefault UDMA QPs require their matching quiet. All actual
-    AIVs and WORLD PEs must participate in the same order.
-    """
-    _collective("tla_dist.barrier_all", transport, loc)
-
-
 def _slot(name: str, tensor: Tensor) -> tuple[Any, Any, str]:
     _core._require_category(name, "counter", tensor, "tensor", 0)
     result = _core._as_value(tensor)
@@ -433,8 +171,9 @@ def _threshold(name: str, value: Any, dtype: str, loc: Any) -> mlir_ir.Value:
         if not isinstance(constant, (int, float, bool)):
             return value.ir_value()
         value = constant
+    constant_class = type(value)
     if dtype == "f32":
-        if type(value) not in (int, float):
+        if not isinstance(value, (int, float)) or constant_class not in (int, float):
             raise TlaLoweringError(f"{name}: Float32 threshold requires int or float")
         try:
             original_finite = math.isfinite(value)
@@ -446,7 +185,7 @@ def _threshold(name: str, value: Any, dtype: str, loc: Any) -> mlir_ir.Value:
         if math.isnan(value):
             raise TlaLoweringError(f"{name}: NaN thresholds are unsupported")
     else:
-        if type(value) is not int:
+        if not isinstance(value, int) or constant_class is not int:
             raise TlaLoweringError(f"{name}: integer threshold requires int (not bool)")
         bits = int(dtype[1:])
         low, high = (0, 2**bits - 1) if dtype.startswith("u") else (-(2 ** (bits - 1)), 2 ** (bits - 1) - 1)
@@ -473,62 +212,3 @@ def _threshold(name: str, value: Any, dtype: str, loc: Any) -> mlir_ir.Value:
             loc=loc,
         ).results[0]
     return scalar_type(value).ir_value()
-
-
-@dsl_user_op
-def signal(
-    flag: Tensor,
-    value: int | Int32,
-    *,
-    peer: IndexLike,
-    op: SignalOp = SignalOp.SET,
-    loc: mlir_ir.Location | None = None,
-) -> None:
-    """Publish Int32 SET or MTE ADD to the peer's corresponding symmetric slot."""
-    name = "tla_dist.signal"
-    _core._require_frontend_state(name)
-    _require_simd(name)
-    attr = _enum_attr("op", op, SignalOp, _SIGNAL)
-    slot, _, dtype = _slot(name, flag)
-    if dtype != "i32":
-        raise TlaLoweringError(f"{name} requires Int32 flag")
-    mlir_ir.Operation.create(
-        name,
-        operands=[
-            slot,
-            _threshold(name, value, dtype, loc),
-            _index32("peer", peer, minimum=0, loc=loc),
-        ],
-        attributes={"op": attr},
-        loc=loc,
-    )
-
-
-@dsl_user_op
-def wait_until(
-    counter: Tensor,
-    value: Numeric | int | float,  # noqa: PYI041 - explicit public threshold contract
-    *,
-    cmp: CompareOp = CompareOp.EQ,
-    loc: mlir_ir.Location | None = None,
-) -> None:
-    """Wait on the local typed slot; counter/value must be non-NaN for Float32.
-
-    This operation refreshes the counter, and does not acquire arbitrary payload cachelines.
-    """
-    name = "tla_dist.wait_until"
-    _core._require_frontend_state(name)
-    _require_simd(name)
-    attr = _enum_attr("cmp", cmp, CompareOp, _COMPARE)
-    slot, _, dtype = _slot(name, counter)
-    if dtype not in _WAIT_DTYPES:
-        raise TlaLoweringError(f"{name}: unsupported counter dtype {dtype}")
-    mlir_ir.Operation.create(
-        name,
-        operands=[slot, _threshold(name, value, dtype, loc)],
-        attributes={"cmp": attr},
-        loc=loc,
-    )
-
-
-__all__ = ["barrier_all", "sync_all", "signal", "wait_until", "quiet", "remote_copy", "shmem_ptr"]

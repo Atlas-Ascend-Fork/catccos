@@ -36,7 +36,7 @@ def test_example_preserves_torch_owned_acl_lifecycle() -> None:
 
 
 def test_device_symbols_are_catccos_owned() -> None:
-    source = _text("csrc/mlir/bc/Vector/shmem.cpp")
+    source = _text("csrc/mlir/bc/Vector/rma.cpp")
     assert '#include "dma_common.h"' in source
     assert '#include "catccos/comm/tile/tile_remote_copy.hpp"' in source
     assert not (ROOT / "csrc/mlir/bc/device_common.h").exists()
@@ -53,9 +53,10 @@ def test_device_symbols_are_catccos_owned() -> None:
     assert "ACLSHMEM_INTERNAL_UB_BUF_START_ADDR" not in gm_to_gm
     assert "DESC_ABI_PARAMS(ub)" in source
     assert "TENSOR_DESC_12(ub)" in source
-    assert "tla_dist_barrier_all_auto" in source
-    assert "aclshmem_barrier_all();" in source
-    assert "aclshmemx_barrier_all_vec();" not in source
+    collective = _text("csrc/mlir/bc/Vector/collective.cpp")
+    assert "tla_dist_barrier_all_auto" in collective
+    assert "aclshmem_barrier_all();" in collective
+    assert "aclshmemx_barrier_all_vec();" not in collective
     assert "shmem_set_sync_base_addr" not in source
     assert "catccos_shmem" not in source
 
@@ -142,7 +143,7 @@ def test_catlass_native_bridge_and_tla_dist_compiler_are_separate() -> None:
 def test_catlass_v210_descriptor_and_environment_contracts() -> None:
     root_cmake = _text("csrc/mlir/CMakeLists.txt")
     lowering = _text("csrc/mlir/lib/Passes/TlaDistLowerCommPass.cpp")
-    bitcode = _text("csrc/mlir/bc/Vector/shmem.cpp")
+    bitcode = _text("csrc/mlir/bc/Vector/rma.cpp")
     build = _text("build.sh")
 
     assert "CATLASS_DSL_PREBUILT_ASCENDNPU_IR" in root_cmake

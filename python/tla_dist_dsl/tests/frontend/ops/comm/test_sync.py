@@ -36,6 +36,14 @@ DTYPES = (
 )
 
 
+class IntLiteral(int):
+    pass
+
+
+class FloatLiteral(float):
+    pass
+
+
 def slot(dtype=tla.Int32, shape=(1, 1), *, space=tla.AddressSpace.gm):
     return tla.make_fake_tensor(
         dtype,
@@ -102,6 +110,8 @@ def test_wait_boundaries(dtype, value):
         (tla.Float32, 10**1000),
         (tla.Int32, True),
         (tla.Float32, False),
+        (tla.Int32, IntLiteral(1)),
+        (tla.Float32, FloatLiteral(1.0)),
         (tla.Int32, tla.UInt32(1)),
     ],
 )
@@ -205,6 +215,14 @@ def test_transport_unsupported(transport):
 def test_exports(name):
     assert name in tla_dist.__all__
     assert inspect.signature(getattr(tla_dist, name)).return_annotation in (None, "None")
+
+
+@pytest.mark.parametrize(
+    "module,name",
+    [("collective", "sync_all"), ("collective", "barrier_all"), ("direct", "signal"), ("direct", "wait_until")],
+)
+def test_operation_group_and_package_exports_are_identical(module, name):
+    assert getattr(getattr(tla_dist, module), name) is getattr(tla_dist, name)
 
 
 @pytest.mark.parametrize("name", ["local_sync", "sync", "barrier", "fence", "CoreScope"])
