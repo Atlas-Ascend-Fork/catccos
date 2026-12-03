@@ -638,10 +638,13 @@ def run_participation(runtime, case, lifecycle=False, seed=None, resident=False)
                 if phase == 'rebind':
                     import shmem
 
-                    try:
-                        _, inactive, _ = _arena_copy(runtime)
-                    except RuntimeError as error:
-                        raise RuntimeError('cannot snapshot inactive arena before rebind') from error
+                    inactive_arena, inactive, inactive_padding = _arena_copy(runtime)
+                    if (
+                        inactive_arena is not original
+                        or len(inactive) != int(original.owner.length)
+                        or inactive_padding != original.address - int(original.owner.addr)
+                    ):
+                        raise RuntimeError('inactive arena snapshot identity/length/padding mismatch')
                     _sync_state.withdraw(original)
                     replacement = _sync_state.allocate(runtime.shmem, shmem)
                     runtime.shmem._sync_arena = replacement
@@ -660,10 +663,13 @@ def run_participation(runtime, case, lifecycle=False, seed=None, resident=False)
                 first = first or artifact
                 if lifecycle and phase == 'fresh':
                     reject_inactive_state(runtime, artifact, user)
-                try:
-                    arena, before, padding = _arena_copy(runtime)
-                except RuntimeError as error:
-                    raise RuntimeError(f'cannot snapshot arena before phase {phase}') from error
+                arena, before, padding = _arena_copy(runtime)
+                if (
+                    arena is not runtime.shmem._sync_arena
+                    or len(before) != int(arena.owner.length)
+                    or padding != arena.address - int(arena.owner.addr)
+                ):
+                    raise RuntimeError(f'arena snapshot identity/length/padding mismatch before phase {phase}')
                 flag.fill_(-17)
                 flag[:, 16 : (writers + 1) * 16 : 16] = 0
                 root.fill_(0x5A)
