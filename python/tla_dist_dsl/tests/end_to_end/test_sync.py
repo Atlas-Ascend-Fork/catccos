@@ -255,10 +255,10 @@ def participation(buffers, controls, case: tla.Constexpr[CollectiveCase]):
                 )
                 tla_dist.wait_until(slot, expected)
                 # Word4 records this local wait before any WORLD rendezvous.
-                offset = ((iteration * world + rank) * writers + flat) * 64 + 32
+                snapshot_offset = ((iteration * world + rank) * writers + flat) * 64 + 32
                 backend_observe(
                     _address(flags.ptr + (flat * 16 if case.multi_set else 0)),
-                    _address(observed.ptr + offset),
+                    _address(observed.ptr + snapshot_offset),
                     2,
                 )
                 tla_dist.sync_all(case.transport)
