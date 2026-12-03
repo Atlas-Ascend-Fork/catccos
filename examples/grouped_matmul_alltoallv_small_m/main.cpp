@@ -1,8 +1,11 @@
 /*
  * Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
  * This file is a part of the CANN Open Software.
- * Licensed under CANN Open Software License Agreement Version 2.0 (the
- * "License"). See LICENSE in the root of the software repository for details.
+ * Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
  */
 #include <sstream>
 
@@ -71,17 +74,22 @@ int main(int argc, char** argv)
         &attributes, &uid);
     if (!status)
         status = aclshmemx_init_attr(ACLSHMEMX_INIT_WITH_DEFAULT, &attributes);
-    if (status)
+    if (status) {
+        ACL_CHECK(aclrtDestroyStream(stream));
+        ACL_CHECK(aclrtResetDevice(device));
+        ACL_CHECK(aclFinalize());
         return status;
+    }
     int result = 0;
+    KernelParams params;
+    uint8_t* workspace = nullptr;
+    uint8_t* symmetric = nullptr;
     try {
-        KernelParams params;
         op->AllocateDeviceSpace(params, t, options.rankId, options.dataPath);
-        uint8_t* workspace = nullptr;
         size_t workspaceBytes = op->GetWorkspaceSize(t);
         if (workspaceBytes)
             ACL_CHECK(aclrtMalloc(reinterpret_cast<void**>(&workspace), workspaceBytes, ACL_MEM_MALLOC_HUGE_FIRST));
-        auto* symmetric = static_cast<uint8_t*>(aclshmem_calloc(1, op->GetSymmetricSize(t)));
+        symmetric = static_cast<uint8_t*>(aclshmem_calloc(1, op->GetSymmetricSize(t)));
         if (!symmetric)
             throw std::runtime_error("aclshmem_calloc symmetric workspace failed");
         auto cores = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
@@ -91,14 +99,15 @@ int main(int argc, char** argv)
             stream, cores, ffts, params, workspace, symmetric, t, t.transA, t.transB);
         ACL_CHECK(aclrtSynchronizeStream(stream));
         op->WriteResultFile(params, t, options.rankId, options.dataPath);
-        aclshmem_free(symmetric);
-        if (workspace)
-            ACL_CHECK(aclrtFree(workspace));
-        FreeDeviceSpace(params);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         result = 1;
     }
+    if (workspace)
+        ACL_CHECK(aclrtFree(workspace));
+    FreeDeviceSpace(params);
+    if (symmetric)
+        aclshmem_free(symmetric);
     aclshmem_finalize();
     ACL_CHECK(aclrtDestroyStream(stream));
     ACL_CHECK(aclrtResetDevice(device));
