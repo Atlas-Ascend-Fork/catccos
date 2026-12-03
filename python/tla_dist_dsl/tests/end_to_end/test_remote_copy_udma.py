@@ -39,7 +39,7 @@ class RemoteCase:
     mode: str
     wqe_pipe: str = "mte3"
     mixed_kernel: bool = False
-    dtype: str = "Float32"
+    dtype: type = tla.Float32
 
 
 @dataclass(frozen=True)
@@ -187,7 +187,7 @@ def quiet_observe(
     if tla.const_expr(case.wqe_pipe == "mte3"):
         control = make_control()
     padded = ((case.columns + 7) // 8) * 8
-    local_ptr = tla.allocate(case.rows * padded, getattr(tla, case.dtype), tla.AddressSpace.ub, 32)
+    local_ptr = tla.allocate(case.rows * padded, case.dtype, tla.AddressSpace.ub, 32)
     local = tla.make_tensor(
         local_ptr,
         tla.make_layout(
@@ -305,8 +305,8 @@ def _tensor(runtime, tensor, dynamic):
     return result.mark_layout_dynamic() if dynamic else result
 
 
-def _source(runtime, rank, rows, columns, dtype="Float32"):
-    if dtype == "BFloat16":
+def _source(runtime, rank, rows, columns, dtype=tla.Float32):
+    if dtype is tla.BFloat16:
         patterns = runtime.torch.tensor(
             [0, -32768, 1, 0x3F80, 0x7F80, -128, 0x7FC1, 0x7FA5, -1], dtype=runtime.torch.int16
         )
@@ -318,10 +318,10 @@ def _source(runtime, rank, rows, columns, dtype="Float32"):
 
 def _run(runtime, allocate, test):
     case = test.case
-    dtype = getattr(runtime.torch, 'bfloat16' if case.dtype == 'BFloat16' else 'float32')
+    dtype = runtime.torch.bfloat16 if case.dtype is tla.BFloat16 else runtime.torch.float32
 
     def compare(actual, expected):
-        if case.dtype == 'BFloat16':
+        if case.dtype is tla.BFloat16:
             actual, expected = actual.view(runtime.torch.int16), expected.view(runtime.torch.int16)
         runtime.assert_equal(actual, expected)
 
@@ -535,7 +535,7 @@ def iter_cases():
         yield RunCase(
             f"bf16/raw-bits/{mode}",
             quiet_observe,
-            MultiSubmitRemoteCase(5, 13, mode, "s", dtype="BFloat16", count=1, rounds=1),
+            MultiSubmitRemoteCase(5, 13, mode, "s", dtype=tla.BFloat16, count=1, rounds=1),
             32,
             32,
             offset=True,
