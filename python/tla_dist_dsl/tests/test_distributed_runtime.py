@@ -12,7 +12,6 @@ import importlib
 import importlib.util
 import sys
 from pathlib import Path
-from enum import Enum
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -30,9 +29,10 @@ def _load_distributed() -> ModuleType:
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     state = importlib.import_module("tla_dist_distributed_test._sync_state")
-    state.current_context = lambda: 123
-    state.current_identity = lambda: (0, 123, 0)
-    state._ARENAS.clear()
+    # This suite owns the host wrapper; D5 exercises actual device-arena lifetime.
+    state.allocate = lambda runtime, shmem: SimpleNamespace(owner=SimpleNamespace(release_called=False))
+    state.withdraw = lambda arena: None
+    state.ensure_available = lambda device: None
     module._test_state = state
     return module
 
@@ -51,30 +51,12 @@ class FakeShmem(ModuleType):
         self.mte_status = 0
         self.rdma_status = 0
 
-        class MemType(Enum):
-            DEVICE_SIDE = 0
-            HOST_SIDE = 1
-
-        self.core = SimpleNamespace(
-            current_instance=lambda: 0,
-            MemType=MemType,
-            calloc=self.calloc,
-            free=self.free_arena,
-        )
-
-    def calloc(self, count, size, mem_type):
-        self.events.append(("arena_calloc", count, size, mem_type))
-        return SimpleNamespace(
-            addr=65552, length=count * size, release_called=False, owned=True, instance_id=0, mem_type=mem_type
-        )
+        self.core = SimpleNamespace(free=self.free_arena)
 
     def free_arena(self, owner):
         assert not owner.release_called
         owner.release_called = True
         self.events.append(("arena_free", owner))
-
-    def aclshmemx_get_heap_base(self):
-        return 65536
 
     def aclshmemx_set_rdma_config(self, offset, size, event):
         self.events.append(("rdma_config", offset, size, event))
@@ -152,12 +134,10 @@ def test_uid_initialization_selects_transport(monkeypatch, transport, engine, qp
             ("init", 1, 3, 8192, uid),
             ("mte_config", 192 * 1024, 16 * 1024, 0),
             ("rdma_config", 192 * 1024, 16 * 1024, 0),
-            ("arena_calloc", 1, 255, fake.core.MemType.DEVICE_SIDE),
         ]
     else:
-        setup, qp_config, init, mte, rdma, arena = fake.events
+        setup, qp_config, init, mte, rdma = fake.events
         assert rdma == ("rdma_config", 192 * 1024, 16 * 1024, 0)
-        assert arena == ("arena_calloc", 1, 255, fake.core.MemType.DEVICE_SIDE)
         assert mte == ("mte_config", 192 * 1024, 16 * 1024, 0)
         assert qp_config == ("set_qp_num", engine, qp_num)
         assert setup[:4] == ("set_attr", 1, 3, 8192)

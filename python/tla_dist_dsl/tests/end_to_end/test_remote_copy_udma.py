@@ -178,17 +178,11 @@ def observe_batch(dst, observed, local, load, store, iteration, case: tla.Conste
         tla.wait_flag(store)
 
 
-@tla.kernel
-def quiet_observe(
-    dst: tla.Tensor, src: tla.Tensor, observed: tla.Tensor, peer: tla.Int32, case: tla.Constexpr[MultiSubmitRemoteCase]
-):
-    event_id = 0
-    control = None
-    if tla.const_expr(case.wqe_pipe == "mte3"):
-        control = make_control()
+@tla.jit
+def observation_buffer(case: tla.Constexpr[MultiSubmitRemoteCase]):
     padded = ((case.columns + 7) // 8) * 8
     local_ptr = tla.allocate(case.rows * padded, case.dtype, tla.AddressSpace.ub, 32)
-    local = tla.make_tensor(
+    return tla.make_tensor(
         local_ptr,
         tla.make_layout(
             tla.make_shape(case.rows, padded),
@@ -197,6 +191,17 @@ def quiet_observe(
             layoutTag=tla.arch.RowMajor,
         ),
     )
+
+
+@tla.kernel
+def quiet_observe(
+    dst: tla.Tensor, src: tla.Tensor, observed: tla.Tensor, peer: tla.Int32, case: tla.Constexpr[MultiSubmitRemoteCase]
+):
+    event_id = 0
+    control = None
+    if tla.const_expr(case.wqe_pipe == "mte3"):
+        control = make_control()
+    local = observation_buffer(case)
     # Observation uses separate scratch and event IDs from UDMA submission.
     load = tla.flag("observe_load", tla.pipes.MTE2, tla.pipes.MTE3, id=1)
     store = tla.flag("observe_store", tla.pipes.MTE3, tla.pipes.MTE2, id=1)

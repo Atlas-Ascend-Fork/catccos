@@ -43,6 +43,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--transport', choices=('auto', 'mte', 'udma', 'rdma'), default='mte')
     args = parser.parse_args()
+    print(f"rank={os.environ.get('RANK', '0')} starting", flush=True)
     torch.distributed.init_process_group('gloo')
     device, rank, world = (
         int(os.environ['LOCAL_RANK']),
@@ -62,17 +63,21 @@ def main():
             device_id=device,
             transport='mte' if args.transport == 'auto' else args.transport,
         ) as runtime:
+            print(f"rank={rank} SHMEM initialized", flush=True)
             flag, counter = (runtime.symmetric_tensor((1, 16), torch.int32) for _ in range(2))
             flag.zero_()
             counter.fill_(7)
             views = tuple(tla_dist.from_dlpack(t, layout_tag=tla.arch.RowMajor) for t in (flag, counter))
             user = (*views, tla.Int32(7), tla.Int32((rank + 1) % world))
             kernel = tla_dist.compile(synchronize, *user, SyncTransport(args.transport), False)
+            print(f"rank={rank} compiled", flush=True)
             torch.npu.synchronize()
             runtime.barrier_all()
+            print(f"rank={rank} launching", flush=True)
             kernel(*user, block_num=1)
             torch.npu.synchronize()
             assert flag.cpu()[0, 0].item() == 1
+            print(f"rank={rank} passed", flush=True)
     finally:
         torch.distributed.destroy_process_group()
 

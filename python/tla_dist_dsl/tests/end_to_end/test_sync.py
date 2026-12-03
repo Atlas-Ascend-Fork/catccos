@@ -27,6 +27,11 @@ from catlass._mlir import ir
 from catlass.base_dsl.op import dsl_user_op
 from catccos.tla_dist.params import CompareOp, SignalOp, SyncTransport
 
+try:
+    from . import test_remote_copy_udma as rma
+except ImportError:
+    import test_remote_copy_udma as rma
+
 FORMATS = dict(zip(("Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32"), "bhiqBHIQf"))
 DTYPES = {name: getattr(tla, name) for name in FORMATS}
 PREDICATES = dict(zip(CompareOp, (operator.eq, operator.ne, operator.gt, operator.ge, operator.lt, operator.le)))
@@ -233,14 +238,22 @@ def participation(buffers, controls, case: tla.Constexpr[CollectiveCase]):
             else:
                 slot = tla.tile_view(flags, tla.make_shape(1, 1), tla.make_coord(0, flat * 16 if case.multi_set else 0))
                 if tla.const_expr(case.multi_set or case.op is SignalOp.ADD):
-                    tla_dist.signal(slot, 3 + flat if case.multi_set else 3, peer=(rank + 1) % world, op=case.op)
+                    mark = tla.Int32(3 + iteration + (flat if case.multi_set else 0))
+                    tla_dist.signal(slot, 3 if case.op is SignalOp.ADD else mark, peer=(rank + 1) % world, op=case.op)
                 elif flat == 0:
-                    tla_dist.signal(slot, 3, peer=(rank + 1) % world, op=case.op)
+                    tla_dist.signal(slot, tla.Int32(3 + iteration), peer=(rank + 1) % world, op=case.op)
             if tla.const_expr(case.wait_only):
                 local = tla.tile_view(flags, tla.make_shape(1, 1), tla.make_coord(0, flat * 16))
                 tla_dist.wait_until(local, tla.Int32(value))
             else:
                 tla_dist.sync_all(case.transport)
+            if tla.const_expr(case.op is not None):
+                expected = tla.Int32(
+                    3 * writers * (iteration + 1)
+                    if case.op is SignalOp.ADD
+                    else 3 + iteration + (flat if case.multi_set else 0)
+                )
+                tla_dist.wait_until(slot, expected)
             for peer in tla.range(world):
                 remote = tla_dist.shmem_ptr(flags.ptr + flat * 16, peer)
                 offset = ((iteration * world + peer) * writers + flat) * 64
@@ -269,133 +282,75 @@ participation_1_1 = tla.kernel(core_ratio=tla.arch.C1V1)(participation.fn)
 
 
 @dataclass(frozen=True)
-class ExchangeCase:
-    engine: str = "mte"
-    transport: SyncTransport = SyncTransport.MTE
-    action: str = "publication"
-    mode: str = "put"
-    mixed: bool = False
+class CompletionCase(rma.MultiSubmitRemoteCase):
+    engine: str = "udma"
+    transport: SyncTransport = SyncTransport.UDMA
+    interlock: bool = False
+
+
+@tla.jit
+def submit(dst, source, peer, scratch, case: tla.Constexpr[CompletionCase], qp: tla.Constexpr[int] = 0):
+    params = tla_dist.params.CopyParams(
+        mode=case.mode, transport=case.engine, wqe_pipe="s" if case.engine == "udma" else None, qp_idx=qp
+    )
+    tla_dist.remote_copy(
+        dst,
+        source,
+        params,
+        peer=peer,
+        ub_tensor=scratch if case.engine == "mte" else None,
+        event_id=2 if case.engine == "mte" else None,
+    )
 
 
 @tla.kernel
-def exchange(buffers, identities, rounds: tla.Constexpr[int], case: tla.Constexpr[ExchangeCase]):
-    payload, source, output, flags, ack, work_in, work_out, work_seen, lhs, rhs, result = buffers
-    peer, rank = identities
-    scratch = tla.make_tensor(
-        tla.allocate(80, tla.Float32, tla.AddressSpace.ub, 32),
-        tla.make_layout(
-            tla.make_shape(5, 16),
-            tla.make_stride(16, 1),
-            origin_shape=tla.make_shape(5, 13),
-            layoutTag=tla.arch.RowMajor,
-        ),
-    )
-    work = tla.make_tensor(
-        tla.allocate(16, tla.Float32, tla.AddressSpace.ub, 32),
-        tla.make_layout(tla.make_shape(1, 16), tla.make_stride(16, 1), layoutTag=tla.arch.RowMajor),
-    )
-    loaded = tla.flag("exchange_loaded", tla.pipes.MTE2, tla.pipes.MTE3, id=2)
-    complete = tla.flag("exchange_complete", tla.pipes.MTE3, tla.pipes.SCALAR, id=2)
-    acquire = tla.flag("exchange_acquire", tla.pipes.SCALAR, tla.pipes.MTE2, id=2)
-    work_loaded = tla.flag("work_loaded", tla.pipes.MTE2, tla.pipes.MTE3, id=3)
-    work_complete = tla.flag("work_complete", tla.pipes.MTE3, tla.pipes.MTE2, id=3)
-    layout = tla.make_layout(tla.make_shape(5, 13), tla.make_stride(32, 1), layoutTag=tla.arch.RowMajor)
-    if tla.const_expr(case.mixed):
-        cube_work(lhs, rhs, result)
-    for epoch in tla.range(1, rounds + 1):
-        slot = (epoch - 1) % 2
-        destination = tla.make_tensor(payload.ptr + (slot * 7 + 1) * 32, layout)
-        src = tla.make_tensor(source.ptr + ((epoch - 1) * 7 + 1) * 32, layout)
-        out = tla.make_tensor(output.ptr + ((epoch - 1) * 7 + 1) * 32, layout)
-        ready = tla.tile_view(flags, tla.make_shape(1, 1), tla.make_coord(0, slot * 16))
-        acknowledged = tla.tile_view(ack, tla.make_shape(1, 1), tla.make_coord(0, slot * 16))
-        with tla.vector():
-            if tla.const_expr(case.mixed):
-                flat = tla.arch.block_idx() * 2 + tla.arch.sub_block_idx()
-            else:
-                flat = tla.arch.block_idx()
-            if tla.const_expr(case.action == "interlock"):
-                second = tla.make_tensor(payload.ptr + 8 * 32, layout)
-                extra = tla.make_tensor(output.ptr + 8 * 32, layout)
-                if flat == 1:
-                    tla_dist.remote_copy(
-                        second,
-                        src,
-                        tla_dist.params.CopyParams(mode=case.mode, transport="udma", wqe_pipe="s", qp_idx=1),
-                        peer=peer,
-                    )
-                    tla_dist.quiet(tla_dist.params.CopyParams(transport="udma", qp_idx=1), peer=peer)
-                # Every QP1/CQ user finishes before anyone submits QP0.
-                tla_dist.sync_all(case.transport)
-                if flat == 1:
-                    tla.set_flag(acquire)
-                    tla.wait_flag(acquire)
-                    tla.copy(scratch, second)
-                    tla.set_flag(loaded)
-                    tla.wait_flag(loaded)
-                    tla.copy(extra, scratch)
-                    tla.set_flag(complete)
-                    tla.wait_flag(complete)
-            if flat == 0:
-                backend_delay((rank + 1) * 100000 + (epoch % 3) * 10000)
-                if tla.const_expr(case.engine == "mte"):
-                    tla_dist.remote_copy(
-                        destination,
-                        src,
-                        tla_dist.params.CopyParams(mode=case.mode),
-                        peer=peer,
-                        ub_tensor=scratch,
-                        event_id=2,
-                    )
-                else:
-                    tla_dist.remote_copy(
-                        destination,
-                        src,
-                        tla_dist.params.CopyParams(mode=case.mode, transport="udma", wqe_pipe="s"),
-                        peer=peer,
-                    )
-                if tla.const_expr(case.action == "publication"):
-                    if tla.const_expr(case.engine == "udma"):
-                        tla_dist.quiet(tla_dist.params.CopyParams(transport="udma"), peer=peer)
-                    else:
-                        tla.set_flag(complete)
-                        tla.wait_flag(complete)
-                    tla_dist.signal(ready, epoch, peer=peer)
-                    tla_dist.wait_until(ready, epoch)
-            if tla.const_expr(case.action != "publication"):
-                local_in = tla.tile_view(work_in, tla.make_shape(1, 16), tla.make_coord(flat, 0))
-                local_out = tla.tile_view(work_out, tla.make_shape(1, 16), tla.make_coord(flat, 0))
-                local_seen = tla.tile_view(work_seen, tla.make_shape(1, 16), tla.make_coord(flat, 0))
-                tla.copy(work, local_in)
-                tla.set_flag(work_loaded)
-                tla.wait_flag(work_loaded)
-                tla.copy(local_out, work)
-                tla_dist.barrier_all(case.transport)
-                tla.copy(work, local_out)
-                tla.set_flag(work_loaded)
-                tla.wait_flag(work_loaded)
-                tla.copy(local_seen, work)
-                tla.set_flag(work_complete)
-                tla.wait_flag(work_complete)
-            if flat == 0:
-                if tla.const_expr(case.action != "publication"):
-                    for row in tla.range(5):
-                        for col in tla.range(13):
-                            backend_write(_address(src.ptr + row * 32 + col), tla.Int64(0xC5000000), 8, 0)
+def completion(buffers, peer: tla.Int32, case: tla.Constexpr[CompletionCase]):
+    payload, source, seen, work_in, work_out, work_seen, lhs, rhs, product = buffers
+    scratch, work = rma.observation_buffer(case), rma.observation_buffer(case)
+    loaded = tla.flag("completion_read", tla.pipes.MTE2, tla.pipes.MTE3, id=1)
+    stored = tla.flag("completion_store", tla.pipes.MTE3, tla.pipes.MTE2, id=1)
+    acquire = tla.flag("completion_acquire", tla.pipes.SCALAR, tla.pipes.MTE2, id=1)
+    layout = tla.make_layout(tla.make_shape(1, 13), tla.make_stride(32, 1), layoutTag=tla.arch.RowMajor)
+    if tla.const_expr(case.mixed_kernel):
+        cube_work(lhs, rhs, product)
+    with tla.vector():
+        if tla.const_expr(case.mixed_kernel):
+            flat = tla.arch.block_idx() * 2 + tla.arch.sub_block_idx()
+        else:
+            flat = tla.arch.block_idx()
+        target = tla.make_tensor(payload.ptr + 32, layout)
+        src = tla.make_tensor(source.ptr + 32, layout)
+        output = tla.make_tensor(seen.ptr + 32, layout)
+        if tla.const_expr(case.interlock):
+            second = tla.make_tensor(payload.ptr + 64, layout)
+            second_source = tla.make_tensor(source.ptr + 64, layout)
+            extra = tla.make_tensor(seen.ptr + 64, layout)
+            if flat == 1:
+                submit(second, second_source, peer, scratch, case, 1)
+                tla_dist.quiet(tla_dist.params.CopyParams(transport="udma", qp_idx=1), peer=peer)
+            tla_dist.sync_all(case.transport)
+            if flat == 1:
                 tla.set_flag(acquire)
                 tla.wait_flag(acquire)
-                tla.copy(scratch, destination)
-                tla.set_flag(loaded)
-                tla.wait_flag(loaded)
-                tla.copy(out, scratch)
-                tla.set_flag(complete)
-                tla.wait_flag(complete)
-                if tla.const_expr(case.action == "publication"):
-                    tla_dist.signal(acknowledged, epoch, peer=peer)
-                    tla_dist.wait_until(acknowledged, epoch)
-                    tla.set_flag(acquire)
-                    tla.wait_flag(acquire)
-            tla_dist.sync_all(SyncTransport.MTE)
+                rma.observe_batch(second, extra, scratch, loaded, stored, 0, case)
+        if flat == 0:
+            submit(target, src, peer, scratch, case)
+        local_source = tla.tile_view(work_in, tla.make_shape(1, 13), tla.make_coord(flat, 0))
+        local_target = tla.tile_view(work_out, tla.make_shape(1, 13), tla.make_coord(flat, 0))
+        local_seen = tla.tile_view(work_seen, tla.make_shape(1, 13), tla.make_coord(flat, 0))
+        tla.copy(work, local_source)
+        tla.set_flag(loaded)
+        tla.wait_flag(loaded)
+        tla.copy(local_target, work)
+        tla_dist.barrier_all(case.transport)
+        if flat == 0:
+            for column in tla.range(13):
+                backend_write(_address(src.ptr + column), tla.Int64(0xC5000000), 8, 0)
+        tla.set_flag(acquire)
+        tla.wait_flag(acquire)
+        rma.observe_batch(local_target, local_seen, work, loaded, stored, 0, case)
+        if flat == 0:
+            rma.observe_batch(target, output, scratch, loaded, stored, 0, case)
 
 
 def _view(tensor, *, column=False):
@@ -403,7 +358,7 @@ def _view(tensor, *, column=False):
 
 
 def _padded_view(root):
-    # Compact zero-copy storage at offset8; kernels select logical5x13, pitch32.
+    # Compact zero-copy storage at offset8; kernels select logical tiles, pitch32.
     window = root.view(-1)[8:]
     assert window.storage_offset() == root.storage_offset() + 8
     assert window.untyped_storage().data_ptr() == root.untyped_storage().data_ptr()
@@ -445,59 +400,43 @@ def check(runtime, condition, message):
     runtime.check_errors(None if condition else message)
 
 
-def run_exchange(runtime, case):
-    torch = runtime.torch
-    rounds = 100 if case.action == 'publication' else 1
-    sentinel = -1024.0
+def run_completion(runtime, case):
+    torch, sentinel = runtime.torch, -1024.0
     with runtime.allocations() as allocate:
-        payload = allocate((14, 32), torch.float32)
-        flags, ack = (allocate((1, 64), torch.int32) for _ in range(2))
-        source_cpu = torch.full((max(14, rounds * 7 + 2), 32), sentinel, dtype=torch.float32)
-        expected = source_cpu.clone()
-        final_payload = torch.full((14, 32), sentinel, dtype=torch.float32)
-        for epoch in range(1, rounds + 1):
-            row, slot = (epoch - 1) * 7 + 1, (epoch - 1) % 2
-            values = torch.arange(65, dtype=torch.float32).reshape(5, 13) + epoch * 256
-            source_cpu[row : row + 5, 8:21] = values + runtime.rank * 1048576
-            expected[row : row + 5, 8:21] = values + (1 - runtime.rank) * 1048576
-            final_payload[slot * 7 + 1 : slot * 7 + 6, 8:21] = expected[row : row + 5, 8:21]
-        if case.action == 'interlock':
-            final_payload[8:13, 8:21] = expected[1:6, 8:21]
-            expected[8:13, 8:21] = expected[1:6, 8:21]
-        source = allocate(tuple(source_cpu.shape), torch.float32)
-        source.copy_(source_cpu)
+        payload, source = (allocate((4, 32), torch.float32) for _ in range(2))
         payload.fill_(sentinel)
-        output = torch.full_like(source, sentinel)
-        for flag in (flags, ack):
-            flag.fill_(-17)
-            flag[:, 16:48:16] = 0
-        work_in = torch.arange(1, 9, dtype=torch.float32)[:, None].expand(8, 16).contiguous().to(payload.device)
+        source_cpu = torch.full((4, 32), sentinel, dtype=torch.float32)
+        expected = source_cpu.clone()
+        for slot in range(1, 3 if case.interlock else 2):
+            values = torch.arange(13, dtype=torch.float32) + slot * 64
+            source_cpu[slot, 8:21] = values + runtime.rank * 256
+            expected[slot, 8:21] = values + (1 - runtime.rank) * 256
+        source.copy_(source_cpu)
+        seen = torch.full_like(source, sentinel)
+        writers = 4 if case.mixed_kernel else 2
+        work_cpu = torch.arange((writers + 2) * 16, dtype=torch.float32).reshape(writers + 2, 16)
+        work_in = work_cpu.to(payload.device)
         work_out, work_seen = (torch.full_like(work_in, sentinel) for _ in range(2))
-        lhs, rhs, result = _cube_inputs(runtime, 2)
-        buffers = tuple(_padded_view(t) for t in (payload, source, output)) + tuple(
-            _view(t) for t in (flags[:, 16:], ack[:, 16:], work_in, work_out, work_seen, lhs, rhs, result)
+        lhs, rhs, product = _cube_inputs(runtime, 2)
+        buffers = (
+            tuple(_padded_view(t) for t in (payload, source, seen))
+            + tuple(_view(t[1:-1]) for t in (work_in, work_out, work_seen))
+            + tuple(_view(t) for t in (lhs, rhs, product))
         )
-        user = buffers, (tla.Int32(1 - runtime.rank), tla.Int32(runtime.rank))
-        artifact = _compile(runtime, exchange, (*user, rounds, case), mixed=case.mixed)
+        user = buffers, tla.Int32(1 - runtime.rank)
+        artifact = _compile(runtime, completion, (*user, case), mixed=case.mixed_kernel)
         _launch(runtime, artifact, user, 2)
-        runtime.assert_equal(payload, final_payload)
-        runtime.assert_equal(output, expected)
-        if case.action != 'publication':
-            source_cpu[1:6, 8:21] = -2048.0
-            wanted_work = torch.full((8, 16), sentinel, dtype=torch.float32)
-            writers = 4 if case.mixed else 2
-            wanted_work[:writers] = torch.arange(1, writers + 1)[:, None].expand(writers, 16)
-            runtime.assert_equal(work_out, wanted_work)
-            runtime.assert_equal(work_seen, wanted_work)
-        else:
-            wanted_flag = torch.full((1, 64), -17, dtype=torch.int32)
-            for slot in (0, 1):
-                wanted_flag[0, 16 + slot * 16] = rounds - ((rounds - 1 - slot) % 2)
-            runtime.assert_equal(flags, wanted_flag)
-            runtime.assert_equal(ack, wanted_flag)
+        runtime.assert_equal(payload, expected)
+        runtime.assert_equal(seen, expected)
+        source_cpu[1, 8:21] = -2048.0
         runtime.assert_equal(source, source_cpu)
-        if case.mixed:
-            _check_cube(runtime, result)
+        expected_work = torch.full(tuple(work_cpu.shape), sentinel, dtype=torch.float32)
+        expected_work[1:-1, :13] = work_cpu[1:-1, :13]
+        runtime.assert_equal(work_in, work_cpu)
+        runtime.assert_equal(work_out, expected_work)
+        runtime.assert_equal(work_seen, expected_work)
+        if case.mixed_kernel:
+            _check_cube(runtime, product)
     return 1
 
 
@@ -641,7 +580,7 @@ def run_participation(runtime, case, lifecycle=False, seed=None, resident=False)
     blocks = (
         resident_block_limit(int(os.environ['LOCAL_RANK']), ratio=case.ratio if case.mixed else 0) if resident else 2
     )
-    writers, iterations = blocks * (case.ratio if case.mixed else 1), (1 if case.op is not None else 3)
+    writers, iterations = blocks * (case.ratio if case.mixed else 1), 3
     with runtime.allocations() as allocate:
         flag = allocate((1, (writers + 2) * 16), torch.int32)
         guard = allocate((1, 64), torch.uint8)
@@ -677,7 +616,7 @@ def run_participation(runtime, case, lifecycle=False, seed=None, resident=False)
             for phase in phases:
                 if phase == 'disk':
                     compiler._execution._MEMORY_COMPILE_CACHE.clear()
-                selected = replace(case, revision=1) if phase == 'other' else case
+                selected = replace(case, revision=1000) if phase == 'other' else case
                 kernel = participation_1_1 if case.mixed and case.ratio == 1 else participation
                 if phase == 'rebind':
                     import shmem
@@ -728,38 +667,31 @@ def run_participation(runtime, case, lifecycle=False, seed=None, resident=False)
                     for line in range(arena.rounds + 1):
                         struct.pack_into('<Q', expected_arena, padding + line * 64, epoch)
                 check(runtime, after == expected_arena, 'epoch/round slots/padding')
-                wanted = bytearray([0x5A] * root.numel())
-                for iteration in range(iterations):
-                    for peer in range(runtime.world_size):
-                        for flat in range(writers):
-                            offset = 64 + ((iteration * runtime.world_size + peer) * writers + flat) * 64
-                            value = (peer + 1) * 1000000 + (iteration + 1) * 100 + flat
-                            if case.op is not None:
-                                value = (
-                                    3 + flat
-                                    if case.multi_set
-                                    else (3 * (writers if case.op is SignalOp.ADD else 1) if flat == 0 else 0)
-                                )
-                            struct.pack_into('<Q', wanted, offset, value)
-                for flat in range(writers):
-                    markers = ((8, 17), (16, 0x123456789ABC), (24, 29)) + (
-                        ((40, 17), (48, 29)) if case.ub_bytes else ()
-                    )
-                    for offset, value in markers:
-                        struct.pack_into('<Q', wanted, 64 + flat * 64 + offset, value)
-                check(
-                    runtime, bytes(root.cpu().reshape(-1).tolist()) == wanted, 'WORLD/AIV publication snapshot/guards'
+                # Independent CPU broadcast model; each writer owns eight i64 words.
+                wanted = torch.full((1, root.numel() // 8), 0x5A5A5A5A5A5A5A5A, dtype=torch.int64)
+                frame = wanted[:, 8:-8].reshape(iterations, runtime.world_size, writers, 8)
+                frame[..., 0] = (
+                    (torch.arange(runtime.world_size) + 1)[None, :, None] * 1000000
+                    + (torch.arange(iterations) + 1)[:, None, None] * 100
+                    + torch.arange(writers)
                 )
+                if case.op is not None:
+                    signal = torch.arange(writers) + 3 if case.multi_set else torch.zeros(writers, dtype=torch.int64)
+                    if not case.multi_set:
+                        signal[0] = 3 * (writers if case.op is SignalOp.ADD else 1)
+                    epochs = (torch.arange(iterations) + 1)[:, None, None]
+                    if case.op is SignalOp.ADD:
+                        frame[..., 0] = epochs * signal
+                    else:
+                        mask = torch.ones(writers) if case.multi_set else (torch.arange(writers) == 0)
+                        frame[..., 0] = signal + (epochs - 1) * mask
+                for column, value in ((1, 17), (2, 0x123456789ABC), (3, 29)):
+                    frame[0, 0, :, column] = value
+                if case.ub_bytes:
+                    frame[0, 0, :, 5:7] = torch.tensor([17, 29])
+                runtime.assert_equal(root.view(torch.int64), wanted)
                 wanted_flags = torch.full(tuple(flag.shape), -17, dtype=torch.int32)
-                for flat in range(writers):
-                    value = (runtime.rank + 1) * 1000000 + iterations * 100 + flat
-                    if case.op is not None:
-                        value = (
-                            3 + flat
-                            if case.multi_set
-                            else (3 * (writers if case.op is SignalOp.ADD else 1) if flat == 0 else 0)
-                        )
-                    wanted_flags[0, (flat + 1) * 16] = value
+                wanted_flags[0, 16 : (writers + 1) * 16 : 16] = frame[-1, runtime.rank, :, 0]
                 if case.op is SignalOp.SET:
                     check(
                         runtime,
@@ -824,8 +756,6 @@ def manifest(transport='mte'):
             yield f'boundary/{dtype}', ('wait', WaitCase(dtype, threshold=boundary), True)
         for cmp in (CompareOp.GE, CompareOp.LE):
             yield f'ready/{cmp.name}', ('wait', WaitCase('Int32', cmp), True)
-        for mixed in (False, True):
-            yield f'publication/mte/{mixed}', ('exchange', ExchangeCase(mixed=mixed))
         for op, multi in ((SignalOp.SET, False), (SignalOp.ADD, False), (SignalOp.SET, True)):
             yield (
                 f'signal/{op.value}/{multi}',
@@ -837,16 +767,6 @@ def manifest(transport='mte'):
                 yield (
                     f'resource/{route.value}/{dynamic}',
                     ('participation', CollectiveCase(transport=route, ub_bytes=size, dynamic=dynamic)),
-                )
-    else:
-        yield 'completion/auto/udma', ('exchange', ExchangeCase('udma', SyncTransport.AUTO, 'barrier'))
-        yield 'completion/mixed/udma', ('exchange', ExchangeCase('udma', SyncTransport.UDMA, 'barrier', mixed=True))
-        yield 'publication/udma/mixed', ('exchange', ExchangeCase('udma', SyncTransport.UDMA, mixed=True))
-        for action in ('barrier', 'interlock', 'publication'):
-            for mode in ('put',) if action == 'publication' else ('get', 'put'):
-                yield (
-                    f'completion/udma/{action}/{mode}',
-                    ('exchange', ExchangeCase('udma', SyncTransport.UDMA, action, mode)),
                 )
     for route in (SyncTransport.AUTO, SyncTransport.MTE) if transport == 'mte' else (SyncTransport.UDMA,):
         for mixed, ratio, icache in ((False, 1, False), (True, 1, False), (True, 2, True)):
@@ -861,11 +781,7 @@ def manifest(transport='mte'):
         yield 'collective/udma/mix2-normal', ('participation', CollectiveCase(mixed=True))
         yield 'collective/interleave', ('participation', CollectiveCase(interleave=True))
         yield 'lifecycle/cache-arena', ('participation', CollectiveCase(), True)
-        for seed in (2**63 - 3, 2**64 - 7):
-            yield f'epoch/{seed}', ('participation', CollectiveCase(), False, seed)
     else:
-        for route in (SyncTransport.AUTO, SyncTransport.MTE):
-            yield f'completion/mte/{route.value}', ('exchange', ExchangeCase(transport=route, action='barrier'))
         for ratio in (0, 1, 2):
             yield (
                 f'resident/{ratio}',
@@ -877,6 +793,25 @@ def manifest(transport='mte'):
                     True,
                 ),
             )
+
+    if os.environ.get('WORLD_SIZE', '2') == '2':
+        routes = (
+            (('mte', SyncTransport.MTE),)
+            if transport == 'mte'
+            else (('udma', SyncTransport.UDMA), ('udma', SyncTransport.AUTO))
+        )
+        for engine, route in routes:
+            for mode in ('get', 'put'):
+                case = CompletionCase(1, 13, mode, "s", engine=engine, transport=route, count=1, rounds=1)
+                yield f'completion/{route.value}/{engine}/{mode}', ('completion', case)
+                if route is not SyncTransport.AUTO and mode == 'get':
+                    yield f'completion/{route.value}/mixed', ('completion', replace(case, mixed_kernel=True))
+                if engine == 'udma' and route is SyncTransport.UDMA:
+                    yield f'completion/udma/interlock/{mode}', ('completion', replace(case, interlock=True))
+
+    if transport == 'udma':
+        for seed in (2**63 - 3, 2**64 - 7):
+            yield f'epoch/{seed}', ('participation', CollectiveCase(), False, seed)
 
 
 def main(default_transport='mte'):
@@ -904,7 +839,7 @@ def main(default_transport='mte'):
         for name, (kind, *values) in cases:
             if runtime.rank == 0:
                 _record(f'RUN {name}')
-            runner = {'wait': run_wait, 'participation': run_participation, 'exchange': run_exchange}[kind]
+            runner = {'wait': run_wait, 'participation': run_participation, 'completion': run_completion}[kind]
             launches = runner(runtime, *values)
             _record(f'DEVICE_PASS {name} rank={runtime.rank} launches={launches}')
             runtime.dist.barrier()

@@ -168,7 +168,7 @@ Frontend tests check that MTE ignores both nonzero constant and runtime QP value
 Synchronization shares one catalog and its actual kernels with native link tests:
 `torchrun --standalone --nproc-per-node=2 tests/end_to_end/test_sync.py --transport mte`.
 Use `--transport udma` for1/2/3PE collective coverage; `--list` and glob `--case`
-select cases. Two-PE payload, wait and completion cases are excluded on other WORLD
+select cases. Two-PE wait and completion cases are excluded on other WORLD
 sizes. Keep each job bounded and serialized. Set `VQR_SYNC_EVIDENCE_DIR` to a unique
 cache directory to retain real ELF, MLIR and manifests. Records are one-write
 RUN/DEVICE_PASS/PASS lines. Repeat the lifecycle case in a new process with that
