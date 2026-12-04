@@ -18,12 +18,12 @@
 
      - `ep_size`: 指定专家并行数，需与用于运行的设备(NPU)数量保持一致，未显示指定时默认值为2。
 
-     - `expert_num`: 指定专家数，未显示指定时默认值为8。
+     - `expert_num`: 指定专家数，未显示指定时默认值为4。
 
         示例：使用第6和第7个NPU设备运行 `ascend950_alltoallv_grouped_matmul` 双卡示例，专家并行数为2，专家数为8：
        ```bash
        # 修改运行参数配置时可能需要同步shape文件
-       bash scripts/run.sh 6,7 2 4
+       bash scripts/run.sh 6,7 2 8
        ```
 
    - **配置计算规模**：
