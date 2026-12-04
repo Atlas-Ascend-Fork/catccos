@@ -39,7 +39,7 @@ catccos
 
 - 软件版本:
   - `gcc >= 7.5, < 13`（已测试`7.5`，`8.3`，`9.3`，`11.4`，建议使用9.3以上版本。）
-  - `cmake >= 3.10`
+  - 使用默认的 Unix Makefiles 生成器构建样例时，要求 `CMake >= 3.20`（内核编译规则使用 `DEPFILE`）。
   - `python >= 3.10, < 3.13`（当前 `requirements.txt` 约束的 NumPy 和 SciPy 版本不支持 Python 3.13。）
 
 - CANN版本:

@@ -7,6 +7,9 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 
 cmake_minimum_required(VERSION 3.10)
+if(CMAKE_GENERATOR MATCHES "Makefiles" AND CMAKE_VERSION VERSION_LESS "3.20")
+    message(FATAL_ERROR "CATCCOS example builds with Makefile generators require CMake 3.20 or newer (DEPFILE support).")
+endif()
 project(CATCCOS)
 
 set(CMAKE_CXX_STANDARD 17)
