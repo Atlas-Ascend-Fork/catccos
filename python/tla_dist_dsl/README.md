@@ -368,6 +368,148 @@ CPU reference. All ranks must allocate symmetric memory in the same order and
 with identical sizes, and participating AIVs must execute matching barriers.
 Torch owns the ACL lifecycle; SHMEM is finalized before the process group.
 
+## QuantMatmul-AllToAll
+
+`examples/fusion_ops/quant_matmul_alltoall.py` computes each rank's `A @ B`,
+then sends the N-axis shard to its destination. Rank `r` receives one shard
+from each source, in source rank order, as a BF16 tensor of shape
+`(rank_size * M, N / rank_size)`. The sample verifies this layout against
+a CPU reference using the decoded quantized inputs. MXFP8 E4M3, MXFP4 E2M1
+and unquantized BF16 are available via `--format`.
+QuantMatmul-AllToAll and Matmul-ReduceScatter use the same `TilingParams` in
+`examples/common/params.py`. The quantized example sets `use_mx` and `group_size`.
+The compute tiles match the C++ QuantMatmul-AllToAll example (M × N × K):
+
+| Input | L1 tile | L0 tile |
+| --- | --- | --- |
+| MXFP8 | 128 × 256 × 256 | 128 × 256 × 128 |
+| MXFP4 | 128 × 256 × 512 | 128 × 256 × 128 |
+| BF16 | 128 × 256 × 256 | 128 × 256 × 64 |
+
+The test shapes below give each peer whole 256-column tiles, matching the C++
+MXFP8 and MXFP4 configurations. The DSL also supports a 128-column tail per peer.
+An L1 K tile feeds successive L0 K slices (including the corresponding MX scales);
+only the first slice initializes the accumulator.
+
+The AIC writes its local shard directly to the output. Remote BF16 results
+use two alternating TX stages laid out as `[stage, peer, row, shard column]`.
+The AIC writes directly into each peer's contiguous window, which the AIV can send
+as one PUT per peer per round when it fits the transport request limit. `--comm-interval` sets the number of M tiles
+in each stage (default `clamp(ceil(M / 256), 1, 32)`); the kernel derives the
+round height from the allocated TX shape. With single-node MTE (the default), each
+paired AIV copies its AIC's tiles. With hierarchical transport, AICs produce peer windows in remote-group-first order. After FIX
+writes its last tile for a peer, each contributing AIC increments that peer's local counter for
+the current TX stage. Both AIV sub-blocks participate in peer assignment. Each peer has one
+QP0 owner, which starts its UDMA or RDMA PUT as soon as its window is complete.
+Before the AIC overwrites a TX stage, each owner drains its peer's QP0 and all local AIVs
+release the stage together. At kernel exit, RDMA sends the epoch after the data on the
+same ordered QP0. UDMA drains the data before sending the epoch. Each owner drains the
+epoch PUT with `quiet(peer, params)`. One local AIV uses `wait_op(slot, CMP_GE, epoch)`
+to observe every remote source. Data and epochs use `put_nbi` on the same QP. Input quantization scales stay local.
+
+The example initializes SHMEM on the host through the native Python binding.
+Before launching the kernel, all ranks share the results of their local UDMA
+QP0 route checks.
+
+Ranks must be node-major with equal ranks per node. A multi-node torchrun
+infers the group size from `LOCAL_WORLD_SIZE`. On one node, set
+`--group-size` to the number of local ranks to select UDMA. `N / rank_size`
+and `K` must be multiples of 128. `M` can have a tail, and
+`--comm-interval` selects the number of 128-row tiles in a window. It
+defaults to `clamp(ceil(M / 256), 1, 32)`, the same round-height heuristic the
+C++ example applies to `commInterval`, so large `M` keeps the round count at two.
+
+For two ranks, source rank 0 computes both N shards. It writes its own shard
+to rows `[0:M)` on rank 0 and sends the other shard to rows `[0:M)` on rank 1.
+Source rank 1 fills rows `[M:2*M)` on both ranks in the same way.
+
+```mermaid
+flowchart LR
+    A["AIC: MatMul of this round's rows"] --> L["Local N shard: write output directly"]
+    A --> T["Remote N shards: write TX stage 0 or 1"]
+    T --> F["MTE: FIX signals paired AIV"]
+    T --> P["UDMA/RDMA: contributing AICs publish peer counter after FIX"]
+    P --> V["QP owner sends ready peer window"]
+    F --> V0["Paired AIV copies MTE tile"]
+    V0 --> Y
+    V0 --> Q
+    V --> Y["Peer output: rows for this source rank"]
+    V --> Q["Wait for store completion, then acknowledge TX stage"]
+    Q -. "reuse the same stage two rounds later" .-> T
+    Y --> B["MTE: device barrier. Hierarchical: wait for all remote Ready epochs."]
+```
+
+After rebuilding the DSL compiler and bitcode with the steps above:
+
+```bash
+cd python/tla_dist_dsl
+python examples/fusion_ops/quant_matmul_alltoall.py --dump-tlair --rank-size 2
+ASCEND_RT_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 \
+  examples/fusion_ops/quant_matmul_alltoall.py -- --format mxfp8 --force-recompile
+```
+
+For UDMA on two available local cards (set their physical IDs):
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES="${DEVICES:?set DEVICES to two free cards}" \
+  torchrun --standalone --nproc-per-node=2 examples/fusion_ops/quant_matmul_alltoall.py -- --group-size 2
+```
+
+For two 16-card nodes, use a SHMEM runtime and DSL bitcode built with the
+target's Ascend950 RDMA backend and direct UDMA (relay disabled). Run the
+following on **both** nodes from `python/tla_dist_dsl`. Set `MASTER_ADDR` to
+a reachable address on node 0 and `NODE_RANK` to 0 or 1 on the respective
+node. Expose the 16 local devices to each launcher in node-local rank order.
+Multi-node runs initialize SHMEM in DEFAULT mode with the same TCP endpoint on every rank:
+`tcp://MASTER_ADDR:8788`. Choose a free port reachable from both nodes with
+`--shmem-port`; torchrun's `MASTER_PORT` is reserved for its own store.
+Single-node runs use UNIQUEID unless an explicit SHMEM port is supplied.
+
+```bash
+torchrun --nnodes=2 --nproc-per-node=16 --node-rank="${NODE_RANK:?set 0 or 1}" \
+  --master-addr="${MASTER_ADDR:?set node 0 address}" --master-port="${MASTER_PORT:-29500}" \
+  examples/fusion_ops/quant_matmul_alltoall.py -- --group-size 16 --format mxfp8 \
+  --m 769 --n 8192 --k 256 --comm-interval 2
+```
+
+### Bandwidth benchmark
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 \
+  examples/fusion_ops/quant_matmul_alltoall.py -- --benchmark --format mxfp8 \
+  --warmup 5 --iterations 50 --m 512 --n 2048 --k 256
+```
+
+Add `--benchmark` to either launch. The benchmark reports a single summary on rank 0 after
+all ranks pass the CPU reference check. It records NPU events on the kernel
+stream around each launch, discards the warmup, and takes the maximum across
+ranks for each measured iteration before computing the mean and p95. The
+interval covers the fused Matmul, selected transfers and their device-side completion.
+The inter-node kernel includes final Ready delivery and waits. An additional host rendezvous uses
+Gloo after device synchronization, before any host reads the output. This
+host rendezvous is outside the timed interval.
+Compilation, warmup, the pre-launch host barrier, and CPU verification are
+outside the reported interval. For short kernels, gaps between host submissions
+on the stream can contribute to the measured interval.
+
+`peer_bytes = M * (N / rank_size) * 2` counts the BF16 output sent to one
+peer. `remote_bytes_per_rank = peer_bytes * (rank_size - 1)` counts only
+remote sends, excluding the local shard and receive bytes.
+`effective_GBps_per_rank = remote_bytes_per_rank / (fused_mean_us * 1000)`
+is the effective per-rank AllToAll bandwidth over the fused operation, in
+decimal GB/s.
+
+Use `K=256` for all sizes. For 32 ranks, launch on both nodes with the
+two-node command above and add `--benchmark --warmup 5 --iterations 50`.
+
+| Per-peer payload | M (2 ranks) | N (2 ranks) | M (32 ranks) | N (32 ranks) |
+| --- | ---: | ---: | ---: | ---: |
+| 4 KiB | 8 | 512 | 8 | 8192 |
+| 64 KiB | 128 | 512 | 128 | 8192 |
+| 1 MiB | 512 | 2048 | 1024 | 16384 |
+| 4 MiB | 1024 | 4096 | 2048 | 32768 |
+| 8 MiB | 2048 | 4096 | 4096 | 32768 |
+
 ## Tests
 
 With native MLIR Python bindings available:

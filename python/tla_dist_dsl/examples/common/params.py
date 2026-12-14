@@ -8,7 +8,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Shared parameters with defaults from examples/ascend950_matmul_reduce_scatter."""
+"""Shared tiling and swizzle parameters for fused matmul and communication."""
 
 from __future__ import annotations
 
@@ -17,9 +17,12 @@ from dataclasses import dataclass
 from catlass import tla
 
 
+WORKSPACE_STAGES = 2
+
+
 @dataclass(frozen=True)
 class TilingParams:
-    # Ascend950MatmulReduceScatterConfig_M0_128.
+    # Matmul tile sizes in L1 and L0.
     l1_tm: tla.Constexpr[int] = 128
     l1_tn: tla.Constexpr[int] = 256
     l1_tk: tla.Constexpr[int] = 256
@@ -40,6 +43,12 @@ class TilingParams:
     # commCoreSplit = (commDataSplit, commNpuSplit).
     comm_data_split: tla.Constexpr[int] = 20
     comm_npu_split: tla.Constexpr[int] = 1
+
+    # Use MX instructions for matmul.
+    use_mx: tla.Constexpr[bool] = False
+
+    # Ranks per node-local group for hierarchical communication.
+    group_size: tla.Constexpr[int] = 0
 
 
 @dataclass(frozen=True)

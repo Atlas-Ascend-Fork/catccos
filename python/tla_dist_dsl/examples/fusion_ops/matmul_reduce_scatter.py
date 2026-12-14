@@ -58,12 +58,11 @@ from catlass import types as tla_types
 
 # Support direct execution from the fusion_ops directory.
 sys.path.append(str(Path(__file__).resolve().parents[1]))
-from common import SwizzleParams, TilingParams
+from common import WORKSPACE_STAGES, SwizzleParams, TilingParams
 
 TILING = TilingParams()
 SWIZZLE = SwizzleParams()
 
-WORKSPACE_STAGES = 2
 
 CONTROL_PLANE_BACKEND = "gloo"
 EXAMPLE_DIR = Path(__file__).resolve().parent
@@ -796,6 +795,8 @@ def _validate_tiling(
     aic_count: int | None = None,
 ) -> None:
     for name in tiling.__dataclass_fields__:
+        if name in ("use_mx", "group_size"):
+            continue
         value = getattr(tiling, name)
         if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
             raise ValueError(f"{name} must be a positive integer")

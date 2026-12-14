@@ -8,6 +8,6 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-from .params import SwizzleParams, TilingParams
+from .params import WORKSPACE_STAGES, SwizzleParams, TilingParams
 
-__all__ = ["TilingParams", "SwizzleParams"]
+__all__ = ["TilingParams", "SwizzleParams", "WORKSPACE_STAGES"]
