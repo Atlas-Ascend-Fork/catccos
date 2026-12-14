@@ -1,5 +1,4 @@
 #!/bin/bash
-set -e
 #
 # Copyright (c) 2026 Huawei Technologies Co., Ltd.
 # This program is free software, you can redistribute it and/or modify it under the terms and conditions of
@@ -9,6 +8,7 @@ set -e
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 #
+set -e
 
 # eg. bash run.sh 0,1      # 在 0/1 卡上运行，rank size = 2
 # eg. bash run.sh 1,3,5,7  # 在 1/3/5/6 卡上运行，rank size = 4
