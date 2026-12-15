@@ -14,21 +14,30 @@ from catccos import tla_dist  # isort: skip
 from catlass import tla
 
 
+@tla.jit
+def write_pe_queries(out: tla.Tensor, team: tla.Int32):
+    out[0, 0] = tla_dist.my_pe()
+    out[0, 1] = tla_dist.n_pes()
+    out[0, 2] = tla_dist.team_my_pe(0)  # ACLSHMEM_TEAM_WORLD
+    out[0, 3] = tla_dist.team_n_pes(0)
+    out[0, 4] = tla_dist.team_my_pe(-1)  # ACLSHMEM_TEAM_INVALID
+    out[0, 5] = tla_dist.team_n_pes(-1)
+    out[0, 6] = tla_dist.team_my_pe(team)
+    out[0, 7] = tla_dist.team_n_pes(team)
+
+
 @tla.kernel
-def read_pe_queries(out: tla.Tensor, team: tla.Int32, mixed: tla.Constexpr[bool]):
+def read_pe_queries(out: tla.Tensor, team: tla.Int32, mixed: tla.Constexpr[bool], simt: tla.Constexpr[bool]):
     if tla.const_expr(mixed):
         with tla.cube():
             tla.pipe_barrier(tla.pipes.ALL)
     with tla.vector():
         if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
-            out[0, 0] = tla_dist.my_pe()
-            out[0, 1] = tla_dist.n_pes()
-            out[0, 2] = tla_dist.team_my_pe(0)  # ACLSHMEM_TEAM_WORLD
-            out[0, 3] = tla_dist.team_n_pes(0)
-            out[0, 4] = tla_dist.team_my_pe(-1)  # ACLSHMEM_TEAM_INVALID
-            out[0, 5] = tla_dist.team_n_pes(-1)
-            out[0, 6] = tla_dist.team_my_pe(team)
-            out[0, 7] = tla_dist.team_n_pes(team)
+            if tla.const_expr(simt):
+                with tla.vec.func(mode="simt", thread_block_dim=1):
+                    write_pe_queries(out, team)
+            else:
+                write_pe_queries(out, team)
 
 
 def main():
@@ -47,13 +56,16 @@ def main():
                 dtype=torch.int32,
             )
             for mixed in (False, True):
-                out = torch.full((1, 8), -99, dtype=torch.int32, device="npu")
-                args = (tla.from_dlpack(out, layout_tag=tla.arch.RowMajor), tla.Int32(team))
-                artifact = runtime.compile(read_pe_queries, *args, mixed)
-                runtime.launch(artifact, *args)
-                runtime.assert_equal(out, expected)
-                if rank == 0:
-                    print(f"PASS PE queries ({'MIX' if mixed else 'AIV'})", flush=True)
+                for simt in (False, True):
+                    out = torch.full((1, 8), -99, dtype=torch.int32, device="npu")
+                    args = (tla.from_dlpack(out, layout_tag=tla.arch.RowMajor), tla.Int32(team))
+                    artifact = runtime.compile(read_pe_queries, *args, mixed, simt)
+                    runtime.launch(artifact, *args)
+                    runtime.assert_equal(out, expected)
+                    if rank == 0:
+                        print(
+                            f"PASS PE queries ({'MIX' if mixed else 'AIV'}, {'SIMT' if simt else 'scalar'})", flush=True
+                        )
         finally:
             if team != shmem.ACLSHMEM_TEAM_INVALID:
                 shmem.team_destroy(team)

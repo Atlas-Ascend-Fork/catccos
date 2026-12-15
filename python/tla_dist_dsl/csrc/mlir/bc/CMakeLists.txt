@@ -47,6 +47,7 @@ if(BISHENGIR_BUILD_TEMPLATE)
       "-I${TLA_DIST_DSL_SHMEM_ROOT}/include"
       "-I${TLA_DIST_DSL_SHMEM_ROOT}/src"
       "-I${TLA_DIST_DSL_SHMEM_ROOT}/src/device"
+      "-I${TLA_DIST_DSL_SHMEM_ROOT}/src/device_simt"
       --cce-enable-print
     )
     if(core_type STREQUAL "mix_aiv")
@@ -77,6 +78,13 @@ if(BISHENGIR_BUILD_TEMPLATE)
         "${TLA_DIST_DSL_SHMEM_ROOT}/src/device/gm2gm/engine/shmem_device_udma.hpp"
         "${TLA_DIST_DSL_SHMEM_ROOT}/include/shmem.h"
         "${TLA_DIST_DSL_SHMEM_ROOT}/src/device/gm2gm/shmemi_device_cc.h"
+        "${TLA_DIST_DSL_SHMEM_ROOT}/src/device_simt/shmemi_device_simt_common_impl.h"
+        "${TLA_DIST_DSL_SHMEM_ROOT}/src/device_simt/team/shmemi_device_simt_team.h"
+        "${TLA_DIST_DSL_SHMEM_ROOT}/src/device_simt/gm2gm/shmemi_device_simt_rma.h"
+        "${TLA_DIST_DSL_SHMEM_ROOT}/src/device_simt/ub2gm/shmemi_device_simt_rma.h"
+        "${TLA_DIST_DSL_SHMEM_ROOT}/src/device_simt/gm2gm/engine/shmemi_device_simt_mte.h"
+        "${TLA_DIST_DSL_SHMEM_ROOT}/src/device_simt/ub2gm/mte/shmemi_device_simt_mte.h"
+        "${TLA_DIST_DSL_SHMEM_ROOT}/src/device_simt/gm2gm/engine/shmemi_device_simt_udma.h"
       VERBATIM
     )
   endfunction()

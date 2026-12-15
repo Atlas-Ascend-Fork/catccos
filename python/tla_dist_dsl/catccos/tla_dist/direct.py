@@ -21,7 +21,14 @@ from catlass.core_api import IndexLike
 from catlass.execution_lowering import TlaLoweringError
 from catlass.tla.typing import Tensor
 
-from ._comm import _as_integer_value, _build_scratch_operands, _create_dist_op, _event_id_attr
+from ._comm import (
+    _as_integer_value,
+    _build_scratch_operands,
+    _build_simt_udma_qp_idx_operand,
+    _create_dist_op,
+    _event_id_attr,
+    _require_scalar_or_simt_region,
+)
 from .params import RDMARemoteCopyParams, UDMARemoteCopyParams
 
 
@@ -54,7 +61,7 @@ class SignalOp(IntEnum):
 SIGNAL_SET = SignalOp.SIGNAL_SET
 SIGNAL_ADD = SignalOp.SIGNAL_ADD
 
-__all__ = [
+__all__ = [  # noqa: PLE0604 - enum member names are strings.
     "ComparisonType",
     *ComparisonType.__members__,
     "SignalOp",
@@ -64,6 +71,8 @@ __all__ = [
     "team_my_pe",
     "team_n_pes",
     "quiet",
+    "quiet_block",
+    "quiet_warp",
     "signal_op",
     "signal_wait",
     "wait",
@@ -71,11 +80,10 @@ __all__ = [
 ]
 
 
-def _pe_query(name, *teams, loc):
-    _core._require_frontend_state(name)
-    _runtime._require_enclosing_region(name, "vector")
-    if _runtime._has_enclosing_region("vec.func"):
-        raise TlaLoweringError(f"{name} requires the scalar body of tla.vector()")
+def _pe_query(mnemonic, *teams, loc):
+    name = f"tla_dist.{mnemonic}"
+    if _require_scalar_or_simt_region(name):
+        name = f"tla_dist.simt_{mnemonic}"
     operands = [_as_integer_value(team, 32, loc=loc) for team in teams]
     op = _create_dist_op(name, operands=operands, results=[mlir_ir.IntegerType.get_signless(32)], loc=loc)
     return Int32(op.results[0])
@@ -84,25 +92,25 @@ def _pe_query(name, *teams, loc):
 @dsl_user_op
 def my_pe(*, loc=None) -> Int32:
     """Return the calling PE's WORLD rank."""
-    return _pe_query("tla_dist.my_pe", loc=loc)
+    return _pe_query("my_pe", loc=loc)
 
 
 @dsl_user_op
 def n_pes(*, loc=None) -> Int32:
     """Return the number of PEs in WORLD."""
-    return _pe_query("tla_dist.n_pes", loc=loc)
+    return _pe_query("n_pes", loc=loc)
 
 
 @dsl_user_op
 def team_my_pe(team: IndexLike, *, loc=None) -> Int32:
     """Return the calling PE's rank in team, or -1 for ACLSHMEM_TEAM_INVALID."""
-    return _pe_query("tla_dist.team_my_pe", team, loc=loc)
+    return _pe_query("team_my_pe", team, loc=loc)
 
 
 @dsl_user_op
 def team_n_pes(team: IndexLike, *, loc=None) -> Int32:
     """Return the number of PEs in team, or -1 for ACLSHMEM_TEAM_INVALID."""
-    return _pe_query("tla_dist.team_n_pes", team, loc=loc)
+    return _pe_query("team_n_pes", team, loc=loc)
 
 
 @dsl_user_op
@@ -134,6 +142,39 @@ def quiet(
         attributes=attributes,
         loc=loc,
     )
+
+
+def _build_simt_quiet(scope, pe, params, loc):
+    name = f"tla_dist.quiet_{scope}"
+    _require_scalar_or_simt_region(name, simt_only=True)
+    _create_dist_op(
+        "tla_dist.simt_quiet",
+        operands=[_as_integer_value(pe, 32, loc=loc), _build_simt_udma_qp_idx_operand(name, params, loc)],
+        attributes={"scope": mlir_ir.StringAttr.get(scope)},
+        loc=loc,
+    )
+
+
+@dsl_user_op
+def quiet_warp(pe: IndexLike, params: UDMARemoteCopyParams, *, loc: mlir_ir.Location | None = None) -> None:
+    """Wait for all outstanding UDMA requests on each warp's (pe, params.qp_idx) queue.
+
+    All threads in the SIMT vector function must participate. Within each warp,
+    use the same PE and queue as the matching warp submissions. Lane 0 polls
+    for completion and the warp proceeds in lockstep without a block barrier.
+    """
+    _build_simt_quiet("warp", pe, params, loc)
+
+
+@dsl_user_op
+def quiet_block(pe: IndexLike, params: UDMARemoteCopyParams, *, loc: mlir_ir.Location | None = None) -> None:
+    """Wait for all outstanding UDMA requests on the block's (pe, params.qp_idx) queue.
+
+    All threads in the SIMT vector function must participate using the same PE
+    and queue as the matching block submissions. Thread 0 polls for completion,
+    then all threads synchronize at a block barrier before returning.
+    """
+    _build_simt_quiet("block", pe, params, loc)
 
 
 def _comparison_code(signal_op, loc):

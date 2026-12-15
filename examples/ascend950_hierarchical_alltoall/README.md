@@ -100,7 +100,7 @@ self 路径在 MTE3 完成后写本地槽。`WaitAll` 等待每个来源的值�
 
 ## 构建
 
-SHMEM 固定为 `v1.8.0` 发布节点 `ed07fa687d1ca30e636b5a86e1e6ceba82d88535`。
+SHMEM 固定为 `v1.9.0` 发布节点 `b15f19c9f3b2a877231cbbc378d529846e178b96`。
 SHMEM 使用该节点的原始代码，CATCCOS 不应用任何子仓补丁。
 升级必须同时重编 SHMEM 和示例，不能只切换源码继续用旧 install。
 `setup.sh` 会复用有效的 `SHMEM_HOME_PATH` 或已有 install，重跑示例的 `build.sh` 不会自动升级该 SDK。
@@ -115,7 +115,7 @@ v1.8.0 已修复服务器标识的获取：优先使用驱动返回的 super-pod
 
 需要目标机 Linux、Ascend 950PR&950DT系列产品、匹配的 CANN/Bisheng 和 RDMA provider。
 网卡、驱动及 `IBV_EXTEND_DRIVERS` 配置参考
-[SHMEM RDMA 环境要求](https://gitcode.com/cann/shmem/blob/v1.8.0/examples/rdma_demo/README.md)。
+[SHMEM RDMA 环境要求](https://gitcode.com/cann/shmem/blob/v1.9.0/examples/rdma_demo/README.md)。
 以下使用 HNS_1825 后端，在 CATCCOS 仓库根目录执行：
 
 ```bash
@@ -158,7 +158,7 @@ NODE_RANK=0 NODE_COUNT=1 GROUP_SIZE=16 IPPORT='tcp://127.0.0.1:8788' \
 
 ### 双机 32 卡
 
-跨机启动方式参考 [SHMEM RDMA Multi-QP Demo](https://gitcode.com/cann/shmem/blob/v1.8.0/examples/rdma_qp_demo/README.md)。
+跨机启动方式参考 [SHMEM RDMA Multi-QP Demo](https://gitcode.com/cann/shmem/blob/v1.9.0/examples/rdma_qp_demo/README.md)。
 两台服务器各使用 16 张 NPU，分别设置 `NODE_RANK=0` 和 `NODE_RANK=1`。
 两端完成构建，并使用相同的源码版本、RDMA 后端、CSV 用例及 QP 数。
 

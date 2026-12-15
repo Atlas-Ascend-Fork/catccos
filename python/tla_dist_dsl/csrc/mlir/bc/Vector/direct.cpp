@@ -9,6 +9,7 @@
 // Reuse the pinned upstream TLA device ABI instead of duplicating it here.
 #include "dma_common.h"
 
+#define USE_SIMT
 #include "shmem.h"
 
 extern "C" {
@@ -22,6 +23,20 @@ extern "C" {
 [aicore] __attribute__((always_inline)) int32_t tla_dist_team_my_pe(int32_t team) { return aclshmem_team_my_pe(team); }
 
 [aicore] __attribute__((always_inline)) int32_t tla_dist_team_n_pes(int32_t team) { return aclshmem_team_n_pes(team); }
+
+__simt_callee__ __attribute__((always_inline)) int32_t tla_dist_simt_my_pe() { return simt::aclshmem_my_pe(); }
+
+__simt_callee__ __attribute__((always_inline)) int32_t tla_dist_simt_n_pes() { return simt::aclshmem_n_pes(); }
+
+__simt_callee__ __attribute__((always_inline)) int32_t tla_dist_simt_team_my_pe(int32_t team)
+{
+    return simt::aclshmem_team_my_pe(team);
+}
+
+__simt_callee__ __attribute__((always_inline)) int32_t tla_dist_simt_team_n_pes(int32_t team)
+{
+    return simt::aclshmem_team_n_pes(team);
+}
 
 #if TLA_DIST_ENABLE_RDMA
 [aicore] __attribute__((always_inline)) void _mlir_ciface_shmem_rdma_quiet(

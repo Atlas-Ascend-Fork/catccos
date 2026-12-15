@@ -46,5 +46,6 @@ addopts = [
   "--ignore-glob=*/end_to_end/test_remote_copy_rdma.py",
   "--ignore-glob=*/end_to_end/test_remote_copy_udma.py",
   "--ignore-glob=*/end_to_end/test_shmem_ptr.py",
+  "--ignore-glob=*/end_to_end/test_simt_remote_access.py",
   "--ignore-glob=*/end_to_end/test_sync_signal.py",
 ]

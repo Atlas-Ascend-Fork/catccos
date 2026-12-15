@@ -27,20 +27,22 @@ __all__ = ["shmem_ptr"]
 def shmem_ptr(ptr: Pointer, pe: IndexLike, *, loc: mlir_ir.Location | None = None) -> Pointer:
     """Translate a symmetric GM pointer into a GM pointer on a world PE.
 
-    Call in the scalar body of ``tla.vector()``. The caller supplies a valid PE
+    Call in a scalar or SIMT body of ``tla.vector()``. The caller supplies a valid PE
     with a directly accessible mapping and arranges synchronization for later
     accesses. The result uses the input pointer's type and declared byte alignment.
     """
     name = "tla_dist.shmem_ptr"
     _core._require_frontend_state(name)
     _runtime._require_enclosing_region(name, "vector")
-    if _runtime._has_enclosing_region("vec.func"):
-        raise TlaLoweringError(f"{name} requires the scalar body of tla.vector()")
+    if _runtime._has_enclosing_region("vec.func") and not _runtime._in_simt_vec_func():
+        raise TlaLoweringError(f"{name} requires a scalar or SIMT body of tla.vector()")
 
     _core._require_category(name, "ptr", ptr, "pointer", 0)
     source = _core._coerce_pointer_arg(ptr)
     if source.memspace != _core.AddressSpace.gm:
         raise TlaLoweringError(f"{name} requires a symmetric GM pointer")
     pe_value = _as_integer_value(pe, 32, loc=loc)
+    if _runtime._in_simt_vec_func():
+        name = "tla_dist.simt_shmem_ptr"
     op = _create_dist_op(name, operands=[source.value, pe_value], results=[source.value.type], loc=loc)
     return _core._Pointer(op.results[0])

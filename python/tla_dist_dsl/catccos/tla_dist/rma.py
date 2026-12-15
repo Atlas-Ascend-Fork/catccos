@@ -14,6 +14,7 @@ from catlass import core_api as _core
 from catlass import runtime as _runtime
 from catlass._mlir import ir as mlir_ir  # type: ignore[import-not-found]
 from catlass.base_dsl.op import dsl_user_op
+from catlass.base_dsl.typing import Numeric, as_numeric
 from catlass.core_api import IndexLike
 from catlass.execution_lowering import TlaLoweringError
 from catlass.params import AtomicMode
@@ -22,8 +23,10 @@ from catlass.tla.typing import Tensor
 from ._comm import (
     _as_integer_value,
     _build_scratch_operands,
+    _build_simt_udma_qp_idx_operand,
     _create_dist_op,
     _event_id_attr,
+    _require_scalar_or_simt_region,
     _tensor_descriptor,
 )
 from ._rma_types import supports_remote_copy
@@ -34,7 +37,220 @@ from .params import (
     UDMARemoteCopyParams,
 )
 
-__all__ = ["get_nbi", "put_nbi"]
+__all__ = [
+    "g",
+    "get",
+    "get_block",
+    "get_nbi",
+    "get_nbi_block",
+    "get_nbi_warp",
+    "get_warp",
+    "p",
+    "put",
+    "put_block",
+    "put_nbi",
+    "put_nbi_block",
+    "put_nbi_warp",
+    "put_warp",
+]
+
+
+def _validate_contiguous_tensor(name, arg):
+    _core._require_category(name, "view", arg, "tensor", 0)
+    value = _core._as_value(arg)
+    desc = _tensor_descriptor(value)
+    if desc is None:
+        raise TlaLoweringError(f"{name} requires a tensor descriptor")
+    shape = tuple(_core._flatten_tla_tuple(desc.origin_shape))
+    stride = tuple(_core._flatten_tla_tuple(desc.stride))
+    if len(shape) != len(stride) or not 1 <= len(shape) <= 2:
+        raise TlaLoweringError(f"{name} requires a contiguous rank-1 or rank-2 view")
+    if any(not isinstance(e, int) or e < 0 for e in shape):
+        raise TlaLoweringError(f"{name} requires known logical extents")
+    # A compact column-major view is also one contiguous range in memory.
+    layout = desc.layout_tag.replace("_", "").lower()
+    if layout not in ("rowmajor", "columnmajor", "vectorlayout"):
+        raise TlaLoweringError(f"{name} requires a linear tensor layout")
+    axes = tuple(zip(shape, stride, strict=True))
+    count = 1
+    for extent, step in axes if layout == "columnmajor" else reversed(axes):
+        if extent > 1 and step != count:
+            raise TlaLoweringError(f"{name} requires a provably contiguous view with known logical extents")
+        count *= extent
+    dtype = Numeric.from_dtype_token(desc.element_type)
+    if dtype.dtype not in ("f16", "bf16", "f32") and not (dtype.is_integer and dtype.width in (8, 16, 32, 64)):
+        raise TlaLoweringError(f"{name} does not support dtype {desc.element_type}")
+    return value, dtype, desc.addrspace.lower(), count
+
+
+def _validate_scalar_gm_tensor(name, tensor):
+    value, dtype, space, count = _validate_contiguous_tensor(name, tensor)
+    if count != 1 or space != "gm":
+        raise TlaLoweringError(f"{name} requires a single-element symmetric GM view")
+    return value, dtype
+
+
+@dsl_user_op
+def p(
+    dst: Tensor,
+    src: Numeric | float,
+    pe: IndexLike,
+    *,
+    loc: mlir_ir.Location | None = None,
+) -> None:
+    """Write one scalar to dst on the target PE."""
+    simt = _require_scalar_or_simt_region("tla_dist.p")
+    name = "tla_dist.simt_p" if simt else "tla_dist.p"
+    target, dtype = _validate_scalar_gm_tensor(name, dst)
+    scalar = as_numeric(_core._resolve_bound_value(src)).to(dtype, loc=loc)
+    value = _as_integer_value(scalar, dtype.width, loc=loc) if dtype.is_integer else scalar.ir_value(loc=loc)
+    _create_dist_op(name, operands=[target, value, _as_integer_value(pe, 32, loc=loc)], loc=loc)
+
+
+@dsl_user_op
+def g(src: Tensor, pe: IndexLike, *, loc: mlir_ir.Location | None = None) -> Numeric:
+    """Read one scalar from src on the target PE."""
+    simt = _require_scalar_or_simt_region("tla_dist.g")
+    name = "tla_dist.simt_g" if simt else "tla_dist.g"
+    source, dtype = _validate_scalar_gm_tensor(name, src)
+    ty = mlir_ir.IntegerType.get_signless(dtype.width) if dtype.is_integer else dtype.mlir_type(source.type.context)
+    op = _create_dist_op(name, operands=[source, _as_integer_value(pe, 32, loc=loc)], results=[ty], loc=loc)
+    result = op.results[0]
+    # Scalar UInt expects an unsigned MLIR value, while SIMT keeps signless integers.
+    if not simt and dtype.is_integer and not dtype.signed:
+        result = _core._as_unsigned_view(result, dtype.width, loc=loc)
+    return dtype(result)
+
+
+def _build_linear_copy(direction, scope, nbi, dst, src, pe, params, loc):
+    name = "tla_dist." + direction + ("_nbi" if nbi else "") + ("_" + scope if scope != "thread" else "")
+    simt = _require_scalar_or_simt_region(name, simt_only=scope != "thread")
+    target, dst_dtype, dst_space, dst_count = _validate_contiguous_tensor(name, dst)
+    source, src_dtype, src_space, src_count = _validate_contiguous_tensor(name, src)
+    remote, local = (dst_space, src_space) if direction == "put" else (src_space, dst_space)
+    local_spaces = ("gm", "ub") if simt else ("gm",)
+    if remote != "gm" or local not in local_spaces:
+        raise TlaLoweringError(f"{name} requires a remote GM view and supported local memory")
+    if src_dtype != dst_dtype:
+        raise TlaLoweringError(f"{name} requires identical src/dst dtypes")
+    count = min(dst_count, src_count)
+    if count > 0xFFFFFFFF:
+        raise TlaLoweringError(f"{name}: element count exceeds uint32")
+    operands = [
+        target,
+        source,
+        _as_integer_value(count, 32, loc=loc),
+        _as_integer_value(pe, 32, loc=loc),
+    ]
+    if nbi and scope != "thread":
+        if not isinstance(params, (MTERemoteCopyParams, UDMARemoteCopyParams)):
+            raise TlaLoweringError(f"{name} requires MTERemoteCopyParams or UDMARemoteCopyParams")
+        if isinstance(params, MTERemoteCopyParams) and (
+            params.atomic_mode != AtomicMode.NONE
+            or params.compact
+            or params.ub_workspace is not None
+            or params.event_id is not None
+        ):
+            raise TlaLoweringError(f"{name}: SIMT MTE supports only default MTERemoteCopyParams fields")
+    if isinstance(params, UDMARemoteCopyParams):
+        if local != "gm":
+            raise TlaLoweringError(f"{name}: UDMA requires grouped GM-to-GM NBI")
+        # The IR carries elements. UDMA limits and its runtime ABI use bytes.
+        byte_count = count * src_dtype.width // 8
+        if not 2 <= byte_count <= 256 * 1024 * 1024:
+            raise TlaLoweringError(f"{name}: UDMA requests must transfer 2 bytes to 256 MiB")
+        operands.append(_build_simt_udma_qp_idx_operand(name, params, loc))
+    mnemonic = ("simt_" if simt else "") + direction + ("_nbi" if nbi else "")
+    attrs = {"scope": mlir_ir.StringAttr.get(scope)} if simt else {}
+    _create_dist_op(f"tla_dist.{mnemonic}", operands=operands, attributes=attrs, loc=loc)
+
+
+@dsl_user_op
+def put(dst: Tensor, src: Tensor, pe: IndexLike, *, loc: mlir_ir.Location | None = None) -> None:
+    """Put a contiguous view in thread scope."""
+    _build_linear_copy("put", "thread", False, dst, src, pe, None, loc)
+
+
+@dsl_user_op
+def put_warp(dst: Tensor, src: Tensor, pe: IndexLike, *, loc: mlir_ir.Location | None = None) -> None:
+    """Put a contiguous view in warp scope."""
+    _build_linear_copy("put", "warp", False, dst, src, pe, None, loc)
+
+
+@dsl_user_op
+def put_nbi_warp(
+    dst: Tensor,
+    src: Tensor,
+    pe: IndexLike,
+    params: MTERemoteCopyParams | UDMARemoteCopyParams,
+    *,
+    loc: mlir_ir.Location | None = None,
+) -> None:
+    """Put a contiguous view in warp scope."""
+    _build_linear_copy("put", "warp", True, dst, src, pe, params, loc)
+
+
+@dsl_user_op
+def put_block(dst: Tensor, src: Tensor, pe: IndexLike, *, loc: mlir_ir.Location | None = None) -> None:
+    """Put a contiguous view in block scope."""
+    _build_linear_copy("put", "block", False, dst, src, pe, None, loc)
+
+
+@dsl_user_op
+def put_nbi_block(
+    dst: Tensor,
+    src: Tensor,
+    pe: IndexLike,
+    params: MTERemoteCopyParams | UDMARemoteCopyParams,
+    *,
+    loc: mlir_ir.Location | None = None,
+) -> None:
+    """Put a contiguous view in block scope."""
+    _build_linear_copy("put", "block", True, dst, src, pe, params, loc)
+
+
+@dsl_user_op
+def get(dst: Tensor, src: Tensor, pe: IndexLike, *, loc: mlir_ir.Location | None = None) -> None:
+    """Get a contiguous view in thread scope."""
+    _build_linear_copy("get", "thread", False, dst, src, pe, None, loc)
+
+
+@dsl_user_op
+def get_warp(dst: Tensor, src: Tensor, pe: IndexLike, *, loc: mlir_ir.Location | None = None) -> None:
+    """Get a contiguous view in warp scope."""
+    _build_linear_copy("get", "warp", False, dst, src, pe, None, loc)
+
+
+@dsl_user_op
+def get_nbi_warp(
+    dst: Tensor,
+    src: Tensor,
+    pe: IndexLike,
+    params: MTERemoteCopyParams | UDMARemoteCopyParams,
+    *,
+    loc: mlir_ir.Location | None = None,
+) -> None:
+    """Get a contiguous view in warp scope."""
+    _build_linear_copy("get", "warp", True, dst, src, pe, params, loc)
+
+
+@dsl_user_op
+def get_block(dst: Tensor, src: Tensor, pe: IndexLike, *, loc: mlir_ir.Location | None = None) -> None:
+    """Get a contiguous view in block scope."""
+    _build_linear_copy("get", "block", False, dst, src, pe, None, loc)
+
+
+@dsl_user_op
+def get_nbi_block(
+    dst: Tensor,
+    src: Tensor,
+    pe: IndexLike,
+    params: MTERemoteCopyParams | UDMARemoteCopyParams,
+    *,
+    loc: mlir_ir.Location | None = None,
+) -> None:
+    """Get a contiguous view in block scope."""
+    _build_linear_copy("get", "block", True, dst, src, pe, params, loc)
 
 
 def _build_nbi(
@@ -144,11 +360,19 @@ def get_nbi(
     dst: Tensor,
     src: Tensor,
     pe: IndexLike,
-    params: RemoteCopyParams,
+    params: RemoteCopyParams | None = None,
     *,
     loc: mlir_ir.Location | None = None,
 ) -> None:
-    """Read src on the target PE into local dst using the transport and workspace specified by params."""
+    """Read src on the target PE into local dst. In SIMT, omit params or pass None to use MTE."""
+    if _runtime._in_simt_vec_func():
+        if params is not None:
+            raise TlaLoweringError("SIMT get_nbi requires params to be omitted or None")
+        return _build_linear_copy("get", "thread", True, dst, src, pe, None, loc)
+    if params is None:
+        raise TlaLoweringError(
+            "tla_dist.get_nbi requires MTERemoteCopyParams, UDMARemoteCopyParams or RDMARemoteCopyParams"
+        )
     _build_nbi(dst, src, pe, params, "get", loc)
 
 
@@ -157,9 +381,17 @@ def put_nbi(
     dst: Tensor,
     src: Tensor,
     pe: IndexLike,
-    params: RemoteCopyParams,
+    params: RemoteCopyParams | None = None,
     *,
     loc: mlir_ir.Location | None = None,
 ) -> None:
-    """Write local src to dst on the target PE using the transport and workspace specified by params."""
+    """Write local src to dst on the target PE. In SIMT, omit params or pass None to use MTE."""
+    if _runtime._in_simt_vec_func():
+        if params is not None:
+            raise TlaLoweringError("SIMT put_nbi requires params to be omitted or None")
+        return _build_linear_copy("put", "thread", True, dst, src, pe, None, loc)
+    if params is None:
+        raise TlaLoweringError(
+            "tla_dist.put_nbi requires MTERemoteCopyParams, UDMARemoteCopyParams or RDMARemoteCopyParams"
+        )
     _build_nbi(dst, src, pe, params, "put", loc)

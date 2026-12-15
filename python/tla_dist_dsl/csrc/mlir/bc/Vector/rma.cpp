@@ -6,6 +6,9 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
+// For enabling simt head file in shmem/include/shmem.h
+#define USE_SIMT
+
 // Reuse the pinned upstream TLA device ABI instead of duplicating it here.
 #include "dma_common.h"
 
@@ -219,4 +222,119 @@ extern "C" {
 #undef REGISTER_SHMEM_DIRECT_COPY
 
 #endif
+
+// The public blocking wrappers use the transport and scratch configured in SHMEM state.
+#define DEFINE_SCALAR(NAME, TYPE)                                                                    \
+    [aicore] __attribute__((always_inline)) void dist_p_##NAME(uint64_t dst, TYPE value, int32_t pe) \
+    {                                                                                                \
+        aclshmem_##NAME##_p(reinterpret_cast<__gm__ TYPE*>(dst), value, pe);                         \
+    }                                                                                                \
+    [aicore] __attribute__((always_inline)) TYPE dist_g_##NAME(uint64_t src, int32_t pe)             \
+    {                                                                                                \
+        return aclshmem_##NAME##_g(reinterpret_cast<__gm__ TYPE*>(src), pe);                         \
+    }
+#define DEFINE_COPY(OP, NAME, TYPE)                                                                                  \
+    [aicore] __attribute__((always_inline)) void dist_##OP##_gm_##NAME(                                              \
+        uint64_t dst, uint64_t src, uint32_t count, int32_t pe)                                                      \
+    {                                                                                                                \
+        aclshmem_##NAME##_##OP(reinterpret_cast<__gm__ TYPE*>(dst), reinterpret_cast<__gm__ TYPE*>(src), count, pe); \
+    }
+#define DEFINE_TYPE(NAME, TYPE) DEFINE_SCALAR(NAME, TYPE) DEFINE_COPY(put, NAME, TYPE) DEFINE_COPY(get, NAME, TYPE)
+DEFINE_TYPE(int8, int8_t)
+DEFINE_TYPE(int16, int16_t)
+DEFINE_TYPE(int32, int32_t)
+DEFINE_TYPE(int64, int64_t)
+DEFINE_TYPE(half, half)
+DEFINE_TYPE(float, float)
+DEFINE_TYPE(bfloat16, bfloat16_t)
+
+#undef DEFINE_TYPE
+#undef DEFINE_COPY
+#undef DEFINE_SCALAR
+
+// SIMT scalar, thread, warp and block operations.
+#define SIMT_FN __simt_callee__ __attribute__((always_inline))
+SIMT_FN uint64_t dist_simt_ptr(uint64_t addr, int32_t pe)
+{
+    return reinterpret_cast<uint64_t>(simt::aclshmem_ptr(reinterpret_cast<__gm__ void*>(addr), pe));
+}
+#define DEFINE_SCALAR(NAME, TYPE)                                                  \
+    SIMT_FN void dist_simt_p_##NAME(uint64_t dst, TYPE value, int32_t pe)          \
+    {                                                                              \
+        simt::aclshmem_##NAME##_p(reinterpret_cast<__gm__ TYPE*>(dst), value, pe); \
+    }                                                                              \
+    SIMT_FN TYPE dist_simt_g_##NAME(uint64_t src, int32_t pe)                      \
+    {                                                                              \
+        return simt::aclshmem_##NAME##_g(reinterpret_cast<__gm__ TYPE*>(src), pe); \
+    }
+
+#define COPY(NAME, TYPE, OP, SPACE, DST, SRC, FUNC)                                                    \
+    SIMT_FN void dist_simt_##OP##_##SPACE##_##NAME(uint64_t dst, uint64_t src, uint32_t n, int32_t pe) \
+    {                                                                                                  \
+        simt::FUNC(reinterpret_cast<DST TYPE*>(dst), reinterpret_cast<SRC TYPE*>(src), n, pe);         \
+    }
+#define PUT(NAME, TYPE, OP, FUNC) \
+    COPY(NAME, TYPE, OP, gm, __gm__, __gm__, FUNC) COPY(NAME, TYPE, OP, ub, __gm__, __ubuf__, FUNC)
+#define GET(NAME, TYPE, OP, FUNC) \
+    COPY(NAME, TYPE, OP, gm, __gm__, __gm__, FUNC) COPY(NAME, TYPE, OP, ub, __ubuf__, __gm__, FUNC)
+#define GROUP(NAME, TYPE, SCOPE)                                         \
+    PUT(NAME, TYPE, put_##SCOPE, aclshmemx_##NAME##_put_##SCOPE)         \
+    GET(NAME, TYPE, get_##SCOPE, aclshmemx_##NAME##_get_##SCOPE)         \
+    PUT(NAME, TYPE, put_nbi_##SCOPE, aclshmemx_##NAME##_put_nbi_##SCOPE) \
+    GET(NAME, TYPE, get_nbi_##SCOPE, aclshmemx_##NAME##_get_nbi_##SCOPE)
+#define DEFINE_TYPE(NAME, TYPE)                         \
+    DEFINE_SCALAR(NAME, TYPE)                           \
+    PUT(NAME, TYPE, put, aclshmem_##NAME##_put)         \
+    GET(NAME, TYPE, get, aclshmem_##NAME##_get)         \
+    PUT(NAME, TYPE, put_nbi, aclshmem_##NAME##_put_nbi) \
+    GET(NAME, TYPE, get_nbi, aclshmem_##NAME##_get_nbi) GROUP(NAME, TYPE, block) GROUP(NAME, TYPE, warp)
+
+// qp_num is configured by the host and can only be checked on the device.
+// SHMEM's own range check is conditional on its debug build.
+static SIMT_FN void check_udma_queue(uint32_t qp)
+{
+    auto info = simt::aclshmemi_simt_udma_info_fetch();
+    if (!info || qp >= info->qp_num) {
+        __trap();
+    }
+}
+
+// UDMA validates the byte length and takes a queue index; the byte ABI avoids duplicating WQE logic per dtype.
+#define UDMA(OP, SCOPE)                                                                                     \
+    SIMT_FN void dist_simt_udma_##OP##_nbi_##SCOPE(                                                         \
+        uint64_t dst, uint64_t src, uint32_t bytes, int32_t pe, uint32_t qp)                                \
+    {                                                                                                       \
+        check_udma_queue(qp);                                                                               \
+        simt::aclshmemx_udma_qp_##OP##_nbi_##SCOPE<uint8_t>(                                                \
+            reinterpret_cast<__gm__ uint8_t*>(dst), reinterpret_cast<__gm__ uint8_t*>(src), bytes, pe, qp); \
+    }
+#define QUIET(SCOPE)                                              \
+    SIMT_FN void dist_simt_quiet_##SCOPE(int32_t pe, uint32_t qp) \
+    {                                                             \
+        check_udma_queue(qp);                                     \
+        simt::aclshmemx_udma_qp_quiet_##SCOPE(pe, qp);            \
+    }
+UDMA(put, warp)
+UDMA(get, warp)
+UDMA(put, block)
+UDMA(get, block)
+QUIET(warp)
+QUIET(block)
+DEFINE_TYPE(int8, int8_t)
+DEFINE_TYPE(int16, int16_t)
+DEFINE_TYPE(int32, int32_t)
+DEFINE_TYPE(int64, int64_t)
+DEFINE_TYPE(half, half)
+DEFINE_TYPE(float, float)
+DEFINE_TYPE(bfloat16, bfloat16_t)
+
+#undef QUIET
+#undef UDMA
+#undef DEFINE_TYPE
+#undef GROUP
+#undef GET
+#undef PUT
+#undef COPY
+#undef DEFINE_SCALAR
+#undef SIMT_FN
 }

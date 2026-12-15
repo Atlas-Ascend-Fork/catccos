@@ -21,7 +21,7 @@ The `pe` argument identifies the target processing element by rank. It accepts
 a Python integer or an integer computed in the kernel, such as
 `(rank + 1) % world_size`. Device calls receive the rank as an `i32`.
 
-- `rma.get_nbi(dst, src, pe, params)` reads `src` on PE `pe` into local `dst`.
+- In the AIV scalar body, `rma.get_nbi(dst, src, pe, params)` reads `src` on PE `pe` into local `dst`.
   `rma.put_nbi(dst, src, pe, params)` writes local `src` to `dst` on PE `pe`.
   The frontend emits `tla_dist.get_nbi` for reads and `tla_dist.put_nbi` for writes.
   Source and destination tensors must have matching dtypes and RowMajor layout
@@ -63,8 +63,8 @@ a Python integer or an integer computed in the kernel, such as
 - `direct.my_pe()` and `direct.n_pes()` return the calling PE's WORLD rank and the WORLD size.
   `direct.team_my_pe(team)` and `direct.team_n_pes(team)` return the rank and size within a live
   SHMEM team, or `-1` for `ACLSHMEM_TEAM_INVALID`. All four read initialized SHMEM state and
-  return a runtime `tla.Int32` without synchronization. Use them in the scalar body of
-  `tla.vector()` in AIV kernels or the AIV side of MIX kernels.
+  return a runtime `tla.Int32` without synchronization. Use them in the scalar body of `tla.vector()` or in a
+  nested `tla.vec.func(mode="simt", ...)` on AIV and MIX kernels.
 - `direct.signal_op(signal_var, signal_val, signal_op, pe)` updates a symmetric Int32 GM word
   on the PE. For `signal_op`, pass `tla_dist.SignalOp.SIGNAL_SET` to write the value or
   `tla_dist.SignalOp.SIGNAL_ADD` to add it. Both enum members are also exported
@@ -96,8 +96,9 @@ a Python integer or an integer computed in the kernel, such as
   To write one Int32 to a PE while bypassing DCache, use
   `tla.arch.store_bypass_dcache(tla_dist.shmem_ptr(dst, pe), value)`.
   The translated address must be 4-byte aligned after any pointer arithmetic.
-  Call `shmem_ptr` in the scalar body of `tla.vector()` with a directly
-  accessible PE mapping and arrange synchronization for subsequent accesses.
+  Both the AIV scalar body and SIMT vector functions support `shmem_ptr`.
+  Use a directly accessible PE mapping and synchronize subsequent accesses.
+  See [scalar and SIMT remote memory access](#scalar-and-simt-remote-memory-access) for group copies and completion.
 
 RDMA and UDMA support GM→GM GET/PUT on AIV and mixed-AIV kernels with explicit
 synchronization. RDMA availability and backend settings are read from the selected
@@ -566,3 +567,68 @@ Pre-smoke builds against the repository's pinned SHMEM submodule, overriding
 `TLA_DIST_DSL_SHMEM_ROOT` for this build, without configuring or building SHMEM.
 Missing SHMEM configuration files disable RDMA in the DSL build. If the DSL
 build fails, pre-smoke stops before running the dependent tests.
+
+
+## Scalar and SIMT remote memory access
+
+Use local views of **symmetric GM** for the remote operand. `pe` is the world PE
+index. Passing an address already translated by `shmem_ptr` would translate it
+a second time. Copies operate on contiguous linear rank-1 or rank-2 views with
+matching dtypes and known logical extents. They copy the smaller element count
+in physical address order, starting at each view's coordinate.
+
+The Python API selects the MLIR op from the enclosing region. For example,
+`put` emits `tla_dist.put` in the scalar body and `tla_dist.simt_put` in a
+SIMT function. SIMT copy ops carry a `scope` of `thread`, `warp`, or `block`.
+
+| Public calls on `tla_dist` | AIV scalar body | SIMT vector function |
+|---|---|---|
+| `p(dst, src, pe)`, `g(src, pe)` | Direct scalar access | Direct access per calling thread |
+| `shmem_ptr(ptr, pe)` | Translate a directly mapped GM address | Translate a directly mapped GM address per thread |
+| `put(dst, src, pe)`, `get(dst, src, pe)` | Blocking GM to GM, engine selected by ACLSHMEM | Thread MTE |
+| `put_nbi`, `get_nbi` | Pass MTE, UDMA or RDMA `params` as the fourth argument. Omitting `params` or passing `None` is an error. | Thread MTE only. Omit `params` or pass `None`. Any other value is rejected. |
+| `put_block`, `get_block`, `put_warp`, `get_warp` | Unavailable | Three arguments, group MTE |
+| `put_nbi_block`, `get_nbi_block`, `put_nbi_warp`, `get_nbi_warp` | Unavailable | Required `params` selects MTE with `MTERemoteCopyParams()` or UDMA with `UDMARemoteCopyParams(qp_idx=...)` |
+| `quiet_block(pe, params)`, `quiet_warp(pe, params)` | Unavailable | Wait on the matching UDMA queue and scope |
+
+`p` converts its scalar to the destination dtype. `g` returns a scalar of the
+source dtype. Both require single-element views. Ordinary blocking copies use
+the PE's SHMEM transport configuration (SDMA, UDMA, MTE or RoCE). Keep its UB
+staging range and event separate from live kernel scratch and events. The
+pinned SHMEM runtime initially assigns MTE the first 16 KiB of UB and event 0.
+
+If ACLSHMEM may select UDMA for the target PE, limit each AIV scalar blocking
+`put` or `get` to **256 MiB** (67,108,864 FP32 elements). The DSL checks that
+the element count fits in `uint32_t`. Neither the DSL nor ACLSHMEM v1.9.0
+splits these UDMA transfers automatically. For larger copies, split both
+views at the same element offsets and issue one call per chunk.
+
+SIMT MTE supports local GM and UB. At return the source of a put can be reused
+and the destination of a get can be read, including the NBI variants. For group
+calls use identical arguments across the group. The pinned MTE warp backend
+also executes a block-wide barrier, so every thread in the block must reach it.
+
+SIMT UDMA requires Ascend 950 direct mode, GM operands, and 2 bytes to 256 MiB
+per request. Configure the same `qp_num` on every host before SHMEM initialization.
+Use `0 <= qp_idx < qp_num <= 56`. The DSL rejects constant indices outside
+0–55. The device checks each index against the configured `qp_num`.
+Use a distinct valid queue per concurrently driving group, including separate
+queues for SIMD and SIMT. Only `qp_idx` may differ from the default params.
+All threads must participate and each driving warp needs at least 16 active
+lanes. Wait with the same PE, queue and scope before reusing the local buffer.
+For a previously cached get destination, invalidate or bypass the data cache
+before reading it. When an AIV scalar instruction consumes the result of a SIMT
+function, synchronize VECTOR to SCALAR before the scalar load. The two-PE test
+uses a VECTOR-to-SCALAR flag followed by `tla.arch.load_bypass_dcache`.
+Remote consumption of a put needs separate PE synchronization.
+
+```python
+with tla.vec.func(mode="simt", thread_block_dim=32):
+    params = tla_dist.params.UDMARemoteCopyParams(qp_idx=0)
+    tla_dist.get_nbi_block(local_gm, symmetric_src, peer, params)
+    tla_dist.quiet_block(peer, params)
+```
+
+The [two-PE remote access test](tests/end_to_end/test_simt_remote_access.py)
+runs with `torchrun --standalone --nproc-per-node=2`. Select its transport with
+`--engine mte` or `--engine udma`.

@@ -100,7 +100,7 @@ This example is still a single-batch function test, without multi-batch matmul o
 
 ## Build
 
-SHMEM is fixed to the `v1.8.0` release node `ed07fa687d1ca30e636b5a86e1e6ceba82d88535`.
+SHMEM is fixed to the `v1.9.0` release node `b15f19c9f3b2a877231cbbc378d529846e178b96`.
 SHMEM uses the original code of that node, and CATCCOS does not apply any sub-repository patches.
 Upgrading requires rebuilding both SHMEM and the sample at the same time; you cannot keep using the old install by only switching the source code.
 `setup.sh` reuses a valid `SHMEM_HOME_PATH` or an existing install, and rerunning the `build.sh` of the sample does not automatically upgrade that SDK.
@@ -115,7 +115,7 @@ Existing rootinfo still follows SHMEM's file-first rule.
 
 The target machine requires Linux, Ascend 950PR&950DT products, matching CANN/Bisheng, and RDMA providers.
 For the NIC, driver, and `IBV_EXTEND_DRIVERS` configuration, refer to
-[SHMEM RDMA environment requirements](https://gitcode.com/cann/shmem/blob/v1.8.0/examples/rdma_demo/README.md).
+[SHMEM RDMA environment requirements](https://gitcode.com/cann/shmem/blob/v1.9.0/examples/rdma_demo/README.md).
 The following uses the HNS_1825 backend and is executed in the CATCCOS repository root directory:
 
 ```bash
@@ -158,7 +158,7 @@ NODE_RANK=0 NODE_COUNT=1 GROUP_SIZE=16 IPPORT='tcp://127.0.0.1:8788' \
 
 ### Two Machines with 32 Cards
 
-For the cross-machine launch method, refer to [SHMEM RDMA Multi-QP Demo](https://gitcode.com/cann/shmem/blob/v1.8.0/examples/rdma_qp_demo/README.md).
+For the cross-machine launch method, refer to [SHMEM RDMA Multi-QP Demo](https://gitcode.com/cann/shmem/blob/v1.9.0/examples/rdma_qp_demo/README.md).
 The two servers each use 16 NPUs, setting `NODE_RANK=0` and `NODE_RANK=1` respectively.
 Both ends complete the build, and use the same source code version, RDMA backend, CSV cases, and QP count.
 

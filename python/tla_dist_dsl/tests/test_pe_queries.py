@@ -25,9 +25,9 @@ from end_to_end.test_device_pe_queries import read_pe_queries
 QUERIES = ("my_pe", "n_pes", "team_my_pe", "team_n_pes")
 
 
-def _args(mixed):
+def _args(mixed, simt):
     out = tla.make_fake_tensor(tla.Int32, (1, 8), (8, 1), layout_tag=tla.arch.RowMajor)
-    return out, tla.Int32(0), mixed
+    return out, tla.Int32(0), mixed, simt
 
 
 def test_pe_query_exports():
@@ -46,14 +46,14 @@ def test_pe_queries_reject_cube():
         kernel.dump_mlir(type_args=())
 
 
-def test_pe_queries_reject_vec_func():
+def test_pe_queries_reject_simd():
     @tla.kernel
     def kernel():
         with tla.vector():
             with tla.vec.func(mode="simd"):
                 tla_dist.n_pes()
 
-    with pytest.raises(TlaLoweringError, match="scalar body"):
+    with pytest.raises(TlaLoweringError, match="SIMT vector function"):
         kernel.dump_mlir(type_args=())
 
 
@@ -68,27 +68,50 @@ def test_team_query_rejects_non_integer():
 
 
 @pytest.mark.parametrize("mixed", [False, True], ids=["aiv", "mix"])
-def test_pe_query_lowering(tmp_path, mixed):
+@pytest.mark.parametrize("simt", [False, True], ids=["scalar", "simt"])
+def test_pe_query_lowering(tmp_path, mixed, simt):
     compiler = resolve_tla_dist_compile()
     if compiler is None:
         pytest.skip("build the CATCCOS compiler to check native lowering")
-    ir = read_pe_queries.dump_mlir(type_args=_args(mixed))
+    ir = read_pe_queries.dump_mlir(type_args=_args(mixed, simt))
+    prefix = "simt_" if simt else ""
     for name in QUERIES:
         operands = "i32" if name.startswith("team_") else ""
-        assert any(f'"tla_dist.{name}"' in line and f": ({operands}) -> i32" in line for line in ir.splitlines())
+        assert any(
+            f'"tla_dist.{prefix}{name}"' in line and f": ({operands}) -> i32" in line for line in ir.splitlines()
+        )
     source = tmp_path / "pe_queries.mlir"
     source.write_text(ir)
     result = subprocess.run([str(compiler), str(source), "-o", "-"], check=False, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     for name in QUERIES:
-        assert f"tla_dist.{name}" not in result.stdout
+        assert f"tla_dist.{prefix}{name}" not in result.stdout
         signature = "(i32) -> i32" if name.startswith("team_") else "() -> i32"
-        assert any(f"call @tla_dist_{name}(" in line and signature in line for line in result.stdout.splitlines())
+        assert any(
+            f"call @tla_dist_{prefix}{name}(" in line and signature in line for line in result.stdout.splitlines()
+        )
+
+
+@pytest.mark.parametrize("simt", [False, True], ids=["scalar", "simt"])
+def test_pe_query_rejects_wrong_native_region(tmp_path, simt):
+    compiler = resolve_tla_dist_compile()
+    if compiler is None:
+        pytest.skip("build the CATCCOS compiler to check native verification")
+    ir = read_pe_queries.dump_mlir(type_args=_args(False, simt))
+    scalar, vector = '"tla_dist.my_pe"', '"tla_dist.simt_my_pe"'
+    original, replacement = (vector, scalar) if simt else (scalar, vector)
+    assert original in ir
+    source = tmp_path / "wrong_region.mlir"
+    source.write_text(ir.replace(original, replacement, 1))
+    result = subprocess.run([str(compiler), str(source), "-o", "-"], check=False, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert ("requires a scalar body" if simt else "requires a SIMT body") in result.stderr
 
 
 @pytest.mark.parametrize("mixed", [False, True], ids=["aiv", "mix"])
-def test_pe_queries_link_device_bitcode(kernel_cache, mixed):
+@pytest.mark.parametrize("simt", [False, True], ids=["scalar", "simt"])
+def test_pe_queries_link_device_bitcode(kernel_cache, mixed, simt):
     if execution._find_hivmc_a5() is None:
         pytest.skip("configure CANN to check device linkage")
-    artifact = tla_dist.compile(read_pe_queries, *_args(mixed))
+    artifact = tla_dist.compile(read_pe_queries, *_args(mixed, simt))
     assert artifact.kernel_binary_path.is_file()

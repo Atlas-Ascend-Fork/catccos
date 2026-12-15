@@ -6,26 +6,23 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""Frontend contracts for device communication operations and their MLIR operands."""
-
-# Native-dependent imports must follow the importorskip check.
+"""Scalar-region RMA operations, tile copy parameters and device calls."""
 
 from __future__ import annotations
 
-import inspect
 import subprocess
 
-import catccos  # noqa: F401
 import pytest
 
+import catccos  # noqa: F401
+
 pytest.importorskip("catlass._mlir.ir")
-from catccos import tla_dist
-from catccos.tla_dist import _comm
-from catccos.tla_dist.compiler_bridge import resolve_tla_dist_compile
-from catlass import _tla_type_bridge, tla
-from catlass._mlir import ir as mlir_ir
+from catlass import tla
 from catlass.execution_lowering import TlaLoweringError
 from catlass.runtime import TlaCoreAPIError
+
+from catccos import tla_dist
+from catccos.tla_dist.compiler_bridge import resolve_tla_dist_compile
 
 
 def _tensor(dtype=tla.Float32, space=tla.AddressSpace.gm, layout=tla.arch.RowMajor, stride=None):
@@ -88,26 +85,27 @@ def _operands(line):
     return [operand.strip() for operand in operands.split(",")]
 
 
-def test_public_communication_exports():
-    for module_name in ("amo", "collective", "direct", "mem", "rma"):
-        assert module_name in tla_dist.__all__
-        module = getattr(tla_dist, module_name)
-        for name in module.__all__:
-            assert name in tla_dist.__all__
-            assert getattr(tla_dist, name) is getattr(module, name)
-    for name in ("RemoteCopyParams", "MTERemoteCopyParams", "UDMARemoteCopyParams", "RDMARemoteCopyParams"):
-        assert name in tla_dist.params.__all__
-        assert not hasattr(tla_dist, name)
-    for name in ("arch", "kernel", "copy", "fp32", "from_dlpack"):
-        assert name not in tla_dist.__all__
-        assert not hasattr(tla_dist, name)
-    assert not hasattr(tla_dist, "comm")
-    assert not hasattr(tla_dist, "remote_get_gm_to_gm")
-    assert not hasattr(tla_dist, "remote_store_bypass")
-    for name in ("CopyParams", "CopyUbToGmParams", "AtomicMode"):
-        assert not hasattr(tla_dist.params, name)
-    assert not hasattr(tla_dist, "remote_copy")
-    assert tuple(inspect.signature(tla_dist.quiet).parameters) == ("pe", "params", "loc")
+def view(n, dtype=tla.Int32, space=tla.AddressSpace.gm, stride=1):
+    return tla.make_fake_tensor(
+        dtype,
+        (n,),
+        (stride,),
+        addrspace=space,
+        origin_shape=(n,),
+        coord=(0,),
+        layout_tag=tla.arch.RowMajor,
+    )
+
+
+def lowered(kernel, args, tmp_path):
+    path = tmp_path / "input.mlir"
+    path.write_text(kernel.dump_mlir(type_args=args))
+    exe = resolve_tla_dist_compile()
+    if exe is None:
+        pytest.skip("build TlaDistCompile to test native lowering")
+    result = subprocess.run([str(exe), str(path), "-o", "-"], check=False, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
 
 
 @pytest.mark.parametrize("mode", ["get", "put"])
@@ -243,16 +241,12 @@ def test_event_id_rejects_nonintegers(event_id):
         assert _ir(mode="get", event_id=event_id)
 
 
-@pytest.mark.parametrize("operation", ["get_nbi", "quiet"])
-def test_event_id_rejects_runtime_integer(operation):
+def test_get_nbi_rejects_runtime_event_id():
     @tla.kernel
     def kernel(dst: tla.Tensor, src: tla.Tensor, workspace: tla.Tensor, event_id: tla.Int32):
         params = tla_dist.params.RDMARemoteCopyParams(ub_workspace=workspace, event_id=event_id)
         with tla.vector():
-            if tla.const_expr(operation == "get_nbi"):
-                tla_dist.get_nbi(dst, src, 1, params)
-            else:
-                tla_dist.quiet(1, params)
+            tla_dist.get_nbi(dst, src, 1, params)
 
     with pytest.raises(TlaLoweringError, match="event_id must be a compile-time integer"):
         kernel.dump_mlir(type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub), tla.Int32(0)))
@@ -466,107 +460,9 @@ def test_pe_is_normalized_to_i32(pe, cast):
     assert ", i32," in _copy_line(text)
 
 
-@pytest.mark.parametrize("signedness", ["signless", "signed", "unsigned"])
-@pytest.mark.parametrize("source_width", [16, 32, 64])
-def test_integer_ssa_is_normalized_to_signless_i32(signedness, source_width):
-    with mlir_ir.Context() as context, mlir_ir.Location.unknown():
-        _tla_type_bridge.load_tla_dialect(context)
-        source_type = getattr(mlir_ir.IntegerType, f"get_{signedness}")(source_width)
-        result_type = mlir_ir.IntegerType.get_signless(32)
-        module = mlir_ir.Module.create()
-        with mlir_ir.InsertionPoint(module.body):
-            function = mlir_ir.Operation.create(
-                "func.func",
-                attributes={
-                    "sym_name": mlir_ir.StringAttr.get("normalize_pe"),
-                    "function_type": mlir_ir.TypeAttr.get(mlir_ir.FunctionType.get([source_type], [result_type])),
-                },
-                regions=1,
-            )
-        block = function.regions[0].blocks.append(source_type)
-        source = block.arguments[0]
-        with mlir_ir.InsertionPoint(block):
-            result = _comm._as_integer_value(source, 32, loc=None)
-            mlir_ir.Operation.create("func.return", operands=[result])
-        assert result.type == result_type
-        assert module.operation.verify()
-        if source_width == 32:
-            if signedness == "signless":
-                assert result == source
-            else:
-                assert result.owner.name == "builtin.unrealized_conversion_cast"
-                assert result.owner.operands[0] == source
-        else:
-            expected_cast = (
-                "arith.trunci" if source_width > 32 else ("arith.extui" if signedness == "unsigned" else "arith.extsi")
-            )
-            assert result.owner.name == expected_cast
-            cast_input = result.owner.operands[0]
-            assert cast_input.type == mlir_ir.IntegerType.get_signless(source_width)
-            if signedness != "signless":
-                assert cast_input.owner.name == "builtin.unrealized_conversion_cast"
-                assert cast_input.owner.operands[0] == source
-
-
 def test_remote_copy_requires_vector():
     with pytest.raises(TlaCoreAPIError, match="tla.vector"):
         assert _ir(in_vector=False)
-
-
-def test_barrier_all_requires_vector():
-    @tla.kernel
-    def kernel():
-        tla_dist.barrier_all()
-
-    with pytest.raises(TlaCoreAPIError, match="tla.vector"):
-        kernel.dump_mlir()
-
-
-@pytest.mark.parametrize("transport", ["rdma", "udma"])
-def test_quiet_frontend(transport):
-    @tla.kernel
-    def kernel(workspace: tla.Tensor, pe: tla.Int32):
-        with tla.vector():
-            params = _NETWORK_PARAMS[transport](ub_workspace=workspace, event_id=2)
-            tla_dist.quiet(pe, params)
-
-    text = kernel.dump_mlir(type_args=(_tensor(space=tla.AddressSpace.ub), tla.Int32(1)))
-    line = next(line for line in text.splitlines() if "tla_dist.quiet" in line)
-    assert f'transport = "{transport}"' in line
-    assert ("event_id = 2 : i32" in line) == (transport == "rdma")
-    assert tla_dist.quiet.__name__ in tla_dist.__all__
-
-
-@pytest.mark.parametrize("params", [tla_dist.params.MTERemoteCopyParams(), tla_dist.params.RemoteCopyParams(), None])
-def test_quiet_rejects_other_transports(params):
-    @tla.kernel
-    def kernel(pe: tla.Int32):
-        with tla.vector():
-            tla_dist.quiet(pe, params)
-
-    with pytest.raises(TlaLoweringError, match="requires UDMARemoteCopyParams or RDMARemoteCopyParams"):
-        kernel.dump_mlir(type_args=(tla.Int32(1),))
-
-
-@pytest.mark.parametrize(
-    "transport,scratch,event_id,message",
-    [
-        ("rdma", False, 0, "requires both"),
-        ("rdma", True, None, "requires both"),
-        ("rdma", True, -1, "event_id must be in range 0..7"),
-        ("rdma", True, 8, "event_id must be in range 0..7"),
-        ("rdma", True, True, "event_id must be a compile-time integer"),
-    ],
-)
-def test_quiet_checks_resources(transport, scratch, event_id, message):
-    @tla.kernel
-    def kernel(workspace: tla.Tensor, pe: tla.Int32):
-        with tla.vector():
-            params = _NETWORK_PARAMS[transport](ub_workspace=workspace if scratch else None, event_id=event_id)
-            tla_dist.quiet(pe, params)
-
-    with pytest.raises(TlaLoweringError, match=message):
-        kernel.dump_mlir(type_args=(_tensor(space=tla.AddressSpace.ub), tla.Int32(1)))
 
 
 @pytest.mark.parametrize("transport", ["rdma", "udma"])
@@ -661,155 +557,89 @@ def test_nbi_udma_requires_mte3_workspace():
         kernel.dump_mlir(type_args=(_tensor(), _tensor()))
 
 
-def test_collective_team_and_world_routes():
+def test_scalar_and_linear_rma_calls(tmp_path):
     @tla.kernel
-    def kernel(team: tla.Int32):
+    def kernel(dst: tla.Tensor, src: tla.Tensor):
         with tla.vector():
-            tla_dist.sync()
-            tla_dist.sync("mte", team)
-            tla_dist.sync_all("rdma")
-            tla_dist.barrier(team)
-            tla_dist.barrier("rdma", team)
-            tla_dist.barrier_all()
+            tla_dist.p(dst, tla_dist.g(src, 1), 1)
+            tla_dist.put(dst, src, 1)
+            tla_dist.get(dst, src, 1)
 
-    ir = kernel.dump_mlir(type_args=(tla.Int32(1),))
-    for op, attr in (
-        ("sync_all", ""),
-        ("sync", "mte"),
-        ("sync_all", "rdma"),
-        ("barrier", ""),
-        ("barrier", "rdma"),
-        ("barrier_all", ""),
-    ):
-        assert any(
-            line.strip().partition(" ")[0] == f"tla_dist.{op}"
-            and (f'transport = "{attr}"' in line if attr else "transport" not in line)
-            for line in ir.splitlines()
-        )
+    args = (view(1), view(1))
+    raw = kernel.dump_mlir(type_args=args)
+    for mnemonic in ("g", "p", "put", "get"):
+        line = next(line for line in raw.splitlines() if f'"tla_dist.{mnemonic}"' in line)
+        assert line.count("!tla.tensor<") == (1 if mnemonic in ("g", "p") else 2)
+    assert "tla.tensor_ptr_with_coord" not in raw
+    ir = lowered(kernel, args, tmp_path)
+    for name in ("g_int32", "p_int32", "put_gm_int32", "get_gm_int32"):
+        assert f"call @dist_{name}" in ir
 
 
-def test_explicit_mte_barrier_rejected():
+@pytest.mark.parametrize("dtype", [tla.UInt8, tla.UInt16, tla.UInt32, tla.UInt64])
+@pytest.mark.parametrize("from_g", [False, True], ids=["literal", "from_g"])
+def test_scalar_unsigned_p(dtype, from_g, tmp_path):
     @tla.kernel
-    def kernel():
+    def kernel(dst: tla.Tensor, src: tla.Tensor):
         with tla.vector():
-            tla_dist.barrier_all("mte")
+            if tla.const_expr(from_g):
+                tla_dist.p(dst, tla_dist.g(src, 1), 1)
+            else:
+                tla_dist.p(dst, 1, 1)
 
-    with pytest.raises(TlaLoweringError, match="requires transport"):
-        kernel.dump_mlir(type_args=())
+    ir = lowered(kernel, (view(1, dtype), view(1, dtype)), tmp_path)
+    width = dtype.width
+    put = next(line for line in ir.splitlines() if f"call @dist_p_int{width}(" in line)
+    assert f"(i64, i{width}, i32) -> ()" in put
+    if from_g:
+        get = next(line for line in ir.splitlines() if f"call @dist_g_int{width}(" in line)
+        assert f"(i64, i32) -> i{width}" in get
+        assert f", {get.split()[0]}," in put
+
+
+def test_scalar_rma_view_offset(tmp_path):
+    @tla.kernel
+    def kernel(dst: tla.Tensor, src: tla.Tensor):
+        with tla.vector():
+            word = tla.tile_view(src, tla.make_shape(1, 1), tla.make_coord(1, 3))
+            tla_dist.p(dst, tla_dist.g(word, 1), 1)
+
+    ir = lowered(kernel, (view(1), _tensor(tla.Int32)), tmp_path)
+    # (row 1 * stride 16 + column 3) * sizeof(i32)
+    offset = next(line.split()[0] for line in ir.splitlines() if "llvm.mlir.constant(76 : i64)" in line)
+    address = next(line.split()[0] for line in ir.splitlines() if "llvm.add" in line and f", {offset} :" in line)
+    assert f"call @dist_g_int32({address}," in ir
+
+
+@pytest.mark.parametrize("direction", ["put", "get"])
+@pytest.mark.parametrize("explicit_none", [False, True])
+def test_scalar_nbi_requires_params(direction, explicit_none):
+    op = getattr(tla_dist, direction + "_nbi")
+
+    @tla.kernel
+    def kernel(dst: tla.Tensor, src: tla.Tensor):
+        with tla.vector():
+            if tla.const_expr(explicit_none):
+                op(dst, src, 1, params=None)
+            else:
+                op(dst, src, 1)
+
+    with pytest.raises(TlaLoweringError, match="requires MTERemoteCopyParams"):
+        kernel.dump_mlir(type_args=(view(32), view(32)))
 
 
 @pytest.mark.parametrize(
-    "dtype", [tla.Int8, tla.UInt8, tla.Int16, tla.UInt16, tla.Int32, tla.UInt32, tla.Int64, tla.UInt64, tla.Float32]
+    "args,message",
+    [
+        ((view(3), view(3, stride=2)), "contiguous"),
+        ((view(3), view(3, dtype=tla.Float32)), "identical"),
+    ],
 )
-def test_wait_uses_tensor_element_type(tmp_path, dtype):
+def test_invalid_view(args, message):
     @tla.kernel
-    def kernel(word: tla.Tensor):
+    def kernel(dst: tla.Tensor, src: tla.Tensor):
         with tla.vector():
-            tla_dist.wait(signal_var=word, signal_val=1)
-            tla_dist.wait_op(signal_var=word, signal_op=tla_dist.CMP_GT, signal_val=1)
+            tla_dist.put(dst, src, 1)
 
-    ir = kernel.dump_mlir(type_args=(_tensor(dtype),))
-    assert '"tla_dist.wait"' in ir and '"tla_dist.wait_op"' in ir
-    compiler = resolve_tla_dist_compile()
-    if compiler is None:
-        pytest.skip("build TlaDistCompile to check typed wait lowering")
-    source = tmp_path / "wait.mlir"
-    source.write_text(ir)
-    result = subprocess.run([str(compiler), str(source), "-o", "-"], check=False, capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
-    suffix = "float" if dtype is tla.Float32 else dtype.__name__.lower()
-    assert f"call @tla_dist_wait_{suffix}(" in result.stdout
-    assert f"call @tla_dist_wait_op_{suffix}(" in result.stdout
-
-
-def test_signal_result_and_errors():
-    @tla.kernel
-    def kernel(word: tla.Tensor, out: tla.Tensor, pe: tla.Int32):
-        with tla.vector():
-            tla_dist.signal_op(signal_var=word, signal_val=7, signal_op=tla_dist.SIGNAL_SET, pe=pe)
-            out[0, 0] = tla_dist.signal_wait(signal_var=word, signal_op=tla_dist.ComparisonType.CMP_GE, signal_val=3)
-
-    args = (_tensor(tla.Int32), _tensor(tla.Int32), tla.Int32(1))
-    ir = kernel.dump_mlir(type_args=args)
-    assert '"tla_dist.signal_op"' in ir
-    assert any('"tla_dist.signal_wait"' in line and line.endswith(" -> i32") for line in ir.splitlines())
-    with pytest.raises(TlaLoweringError, match="Int32 signal"):
-        kernel.dump_mlir(type_args=(_tensor(tla.UInt32), *args[1:]))
-    with pytest.raises(TlaLoweringError, match="GM tensor"):
-        kernel.dump_mlir(type_args=(_tensor(tla.Int32, tla.AddressSpace.ub), *args[1:]))
-
-
-def _assert_constant_operand(ir, op, index, value, dtype):
-    call = next(line for line in ir.splitlines() if f'"tla_dist.{op}"(' in line)
-    operands = call.split("(", 1)[1].split(")", 1)[0].split(", ")
-    definition = f"{operands[index]} = arith.constant {value} : {dtype}"
-    assert definition in (line.strip() for line in ir.splitlines())
-
-
-@pytest.mark.parametrize("op,code", [(tla_dist.SignalOp.SIGNAL_SET, 0), (tla_dist.SignalOp.SIGNAL_ADD, 1)])
-def test_signal_op_code(op, code):
-    @tla.kernel
-    def kernel(word: tla.Tensor, pe: tla.Int32):
-        with tla.vector():
-            tla_dist.signal_op(word, 7, op, pe)
-
-    ir = kernel.dump_mlir(type_args=(_tensor(tla.Int32), tla.Int32(2)))
-    _assert_constant_operand(ir, "signal_op", 2, code, "i32")
-
-
-@pytest.mark.parametrize("op", ["SET", 0, tla_dist.CMP_EQ])
-def test_signal_op_requires_signal_enum(op):
-    @tla.kernel
-    def kernel(word: tla.Tensor):
-        with tla.vector():
-            tla_dist.signal_op(word, 7, op, 0)
-
-    with pytest.raises(TlaLoweringError, match="signal_op must be a SignalOp member"):
-        kernel.dump_mlir(type_args=(_tensor(tla.Int32),))
-
-
-def test_wait_requires_tensor():
-    @tla.kernel
-    def kernel(word: tla.Tensor):
-        with tla.vector():
-            tla_dist.wait(word.ptr, 1)
-
-    with pytest.raises(TlaCoreAPIError, match="expected tensor"):
-        kernel.dump_mlir(type_args=(_tensor(tla.Int32),))
-
-
-@pytest.mark.parametrize("cmp", ["EQ", 0, tla_dist.SIGNAL_SET])
-def test_signal_wait_requires_comparison_enum(cmp):
-    @tla.kernel
-    def kernel(word: tla.Tensor):
-        with tla.vector():
-            tla_dist.signal_wait(word, cmp, 7)
-
-    with pytest.raises(TlaLoweringError, match="signal_op must be a ComparisonType member"):
-        kernel.dump_mlir(type_args=(_tensor(tla.Int32),))
-
-
-@pytest.mark.parametrize(
-    "name,code", [("CMP_EQ", 0), ("CMP_NE", 1), ("CMP_GT", 2), ("CMP_GE", 3), ("CMP_LT", 4), ("CMP_LE", 5)]
-)
-def test_comparison_code(name, code):
-    cmp = getattr(tla_dist, name)
-    assert cmp is tla_dist.ComparisonType[name]
-
-    @tla.kernel
-    def kernel(word: tla.Tensor):
-        with tla.vector():
-            tla_dist.wait_op(word, cmp, 7)
-
-    ir = kernel.dump_mlir(type_args=(_tensor(tla.Int32),))
-    _assert_constant_operand(ir, "wait_op", 1, code, "i32")
-
-
-def test_wait_uint64_preserves_high_bit():
-    @tla.kernel
-    def kernel(word: tla.Tensor):
-        with tla.vector():
-            tla_dist.wait_op(word, tla_dist.CMP_LE, 0xFFFFFFFFFFFFFFFF)
-
-    ir = kernel.dump_mlir(type_args=(_tensor(tla.UInt64),))
-    _assert_constant_operand(ir, "wait_op", 2, -1, "i64")
+    with pytest.raises(TlaLoweringError, match=message):
+        kernel.dump_mlir(type_args=args)

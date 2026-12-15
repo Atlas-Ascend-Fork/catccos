@@ -14,6 +14,7 @@
 
 #include "Passes/PipelineExtension.h"
 #include "Passes/TlaTensorDescriptor.h"
+#include "bishengir/Dialect/HIVMRegbaseIntrins/IR/HIVMRegbaseIntrins.h"
 #include "Passes/TlaTensorToMemref.h"
 
 #include "bishengir/Dialect/HACC/IR/HACC.h"
@@ -68,6 +69,18 @@ func::FuncOp getOrCreateAivRuntimeCall(
     func::FuncOp function = ::tla::getOrCreateRuntimeCall(module, name, operandTypes, resultTypes);
     annotateAivRuntimeCall(function);
     return function;
+}
+
+// SIMT callees take scalar values (including byte addresses) with the Davinci callable convention.
+func::FuncOp getOrCreateSimtCallableFunc(
+    ModuleOp module, StringRef name, ArrayRef<Type> operandTypes, ArrayRef<Type> resultTypes = {})
+{
+    auto fn = ::tla::getOrCreateRuntimeCall(module, name, operandTypes, resultTypes);
+    auto* ctx = module.getContext();
+    fn->setAttr(hacc::stringifyEnum(hacc::HACCToLLVMIRTranslateAttr::ALWAYS_INLINE), UnitAttr::get(ctx));
+    fn->setAttr(hivm::TFuncCoreTypeAttr::name, hivm::TFuncCoreTypeAttr::get(ctx, hivm::TFuncCoreType::AIV));
+    fn->setAttr(hivm_regbaseintrins::kDavinciCallingConvAttrName, hivm_regbaseintrins::SIMT_CallableAttr::get(ctx));
+    return fn;
 }
 
 // Dynamic GM kernel arguments use a four-slot memref ABI, whereas linear
@@ -392,25 +405,167 @@ private:
     DenseMap<Value, Value>& baseMemrefCache;
 };
 
-class LowerShmemPtrPattern final : public OpRewritePattern<ShmemPtrOp> {
+static std::string getRmaElementTypeSuffix(Type ty)
+{
+    if (ty.isF16())
+        return "half";
+    if (ty.isBF16())
+        return "bfloat16";
+    if (ty.isF32())
+        return "float";
+    if (auto integer = dyn_cast<IntegerType>(ty)) {
+        unsigned width = integer.getWidth();
+        if (width == 8 || width == 16 || width == 32 || width == 64)
+            return "int" + std::to_string(width); // Copies preserve signed and unsigned bits.
+    }
+    return {};
+}
+
+FailureOr<Value> getRmaViewAddress(PatternRewriter& rw, Location loc, Value tensor, bool simt)
+{
+    if (simt) {
+        // SIMT outlining folds the view offset into the launch pointer and
+        // resolves tensor_ptr_with_coord against the outlined buffer parameter.
+        auto ptrType = cast<::tla::TlaTensorType>(tensor.getType()).getPtr();
+        Value ptr = rw.create<::tla::TensorPtrWithCoordOp>(loc, ptrType, tensor);
+        return rw.create<::tla::PtrToIntOp>(loc, rw.getI64Type(), ptr).getResult();
+    }
+
+    auto op = tensor.getDefiningOp<::tla::TensorDescOp>();
+    if (!op)
+        return failure();
+    auto desc = ::tla::descriptorFromTensorDescOp(op);
+    if (failed(desc))
+        return failure();
+    Value address;
+    if (auto ptr = desc->base.getDefiningOp<::tla::IntToPtrOp>()) {
+        address = ptr.getAddr();
+    } else if (isa<MemRefType>(desc->base.getType())) {
+        Value index = rw.create<memref::ExtractAlignedPointerAsIndexOp>(loc, desc->base);
+        address = rw.create<arith::IndexCastOp>(loc, rw.getI64Type(), index);
+    } else {
+        return failure();
+    }
+    if (Value offset = ::tla::descriptorViewElementOffset(rw, loc, *desc)) {
+        Value elements = rw.createOrFold<arith::IndexCastOp>(loc, rw.getI64Type(), offset);
+        Value bytes = rw.create<arith::ConstantIntOp>(loc, desc->elementType.getIntOrFloatBitWidth() / 8, 64);
+        Value byteOffset = rw.createOrFold<arith::MulIOp>(loc, elements, bytes);
+        address = rw.createOrFold<arith::AddIOp>(loc, address, byteOffset);
+    }
+    return address;
+}
+
+LogicalResult replaceWithRmaCall(
+    Operation* op, PatternRewriter& rw, StringRef name, SmallVectorImpl<Value>& args, bool simt)
+{
+    for (Value& arg : args) {
+        if (!isa<::tla::TlaTensorType>(arg.getType()))
+            continue;
+        auto address = getRmaViewAddress(rw, op->getLoc(), arg, simt);
+        if (failed(address))
+            return op->emitOpError("cannot resolve the RMA tensor view address");
+        arg = *address;
+    }
+    SmallVector<Type> inputs(ValueRange(args).getTypes()), outputs(op->getResultTypes());
+    auto module = op->getParentOfType<ModuleOp>();
+    auto fn = simt ? getOrCreateSimtCallableFunc(module, name, inputs, outputs) :
+                     getOrCreateAivRuntimeCall(module, name, inputs, outputs);
+    rw.replaceOpWithNewOp<func::CallOp>(op, fn, args);
+    return success();
+}
+
+template <typename Op>
+class LowerScalarRmaPattern final : public OpRewritePattern<Op> {
+public:
+    using OpRewritePattern<Op>::OpRewritePattern;
+    LogicalResult matchAndRewrite(Op op, PatternRewriter& rw) const override
+    {
+        SmallVector<Value> args(op->getOperands());
+        auto info = ::tla::decodeTensorTypeInfo(args.front().getType());
+        if (failed(info))
+            return rw.notifyMatchFailure(op, "cannot decode scalar RMA tensor type");
+        StringRef mnemonic = op->getName().stripDialect();
+        std::string name = "dist_" + mnemonic.str() + "_" + getRmaElementTypeSuffix(info->elementType);
+        constexpr bool simt = std::is_same_v<Op, SimtPOp> || std::is_same_v<Op, SimtGOp>;
+        return replaceWithRmaCall(op, rw, name, args, simt);
+    }
+};
+
+template <typename Op>
+class LowerLinearRmaCopyPattern final : public OpRewritePattern<Op> {
+public:
+    using OpRewritePattern<Op>::OpRewritePattern;
+    LogicalResult matchAndRewrite(Op op, PatternRewriter& rw) const override
+    {
+        StringRef mnemonic = op->getName().stripDialect();
+        bool simt = mnemonic.consume_front("simt_");
+        std::string name = simt ? "dist_simt_" : "dist_";
+        SmallVector<Value> args(op->getOperands());
+        StringRef scope = "thread";
+        if constexpr (!std::is_same_v<Op, PutOp> && !std::is_same_v<Op, GetOp>)
+            scope = op.getScope();
+        auto srcInfo = ::tla::decodeTensorTypeInfo(op.getSrc().getType());
+        auto dstInfo = ::tla::decodeTensorTypeInfo(op.getDst().getType());
+        if (failed(srcInfo) || failed(dstInfo))
+            return rw.notifyMatchFailure(op, "cannot decode linear RMA tensor types");
+        bool udma = false;
+        if constexpr (std::is_same_v<Op, SimtPutNbiOp> || std::is_same_v<Op, SimtGetNbiOp>) {
+            udma = static_cast<bool>(op.getQp());
+            if (udma) {
+                name += "udma_";
+                // UDMA helpers take bytes; other copy helpers take elements.
+                auto bytes = srcInfo->elementType.getIntOrFloatBitWidth() / 8;
+                auto scale = rw.create<arith::ConstantIntOp>(op.getLoc(), bytes, 32);
+                args[2] = rw.create<arith::MulIOp>(op.getLoc(), op.getCount(), scale);
+            }
+        }
+        name += mnemonic.str();
+        if (scope != "thread")
+            name += "_" + scope.str();
+        if (!udma) {
+            bool ub = srcInfo->addressSpace == "ub" || dstInfo->addressSpace == "ub";
+            name += (ub ? "_ub_" : "_gm_") + getRmaElementTypeSuffix(srcInfo->elementType);
+        }
+        return replaceWithRmaCall(op, rw, name, args, simt);
+    }
+};
+
+class LowerSimtQuietPattern final : public OpRewritePattern<SimtQuietOp> {
 public:
     using OpRewritePattern::OpRewritePattern;
 
-    LogicalResult matchAndRewrite(ShmemPtrOp op, PatternRewriter& rewriter) const override
+    LogicalResult matchAndRewrite(SimtQuietOp op, PatternRewriter& rewriter) const override
+    {
+        auto callee = getOrCreateSimtCallableFunc(
+            op->getParentOfType<ModuleOp>(), "dist_simt_quiet_" + op.getScope().str(),
+            {op.getPe().getType(), op.getQp().getType()});
+        rewriter.replaceOpWithNewOp<func::CallOp>(op, callee, ValueRange{op.getPe(), op.getQp()});
+        return success();
+    }
+};
+
+template <typename Op>
+class LowerShmemPtrPattern final : public OpRewritePattern<Op> {
+public:
+    using OpRewritePattern<Op>::OpRewritePattern;
+
+    LogicalResult matchAndRewrite(Op op, PatternRewriter& rewriter) const override
     {
         Location loc = op.getLoc();
         Type addressType = rewriter.getI64Type();
         Value address = rewriter.create<::tla::PtrToIntOp>(loc, addressType, op.getPtr()).getResult();
-        ModuleOp module = op->getParentOfType<ModuleOp>();
-        auto callee =
-            getOrCreateAivRuntimeCall(module, "shmem_ptr_addr", {addressType, rewriter.getI32Type()}, {addressType});
+        ModuleOp module = op->template getParentOfType<ModuleOp>();
+        constexpr bool simt = std::is_same_v<Op, SimtShmemPtrOp>;
+        Type inputs[] = {addressType, rewriter.getI32Type()};
+        auto callee = simt ? getOrCreateSimtCallableFunc(module, "dist_simt_ptr", inputs, {addressType}) :
+                             getOrCreateAivRuntimeCall(module, "shmem_ptr_addr", inputs, {addressType});
         Value remote = rewriter.create<func::CallOp>(loc, callee, ValueRange{address, op.getPe()}).getResult(0);
         rewriter.replaceOpWithNewOp<::tla::IntToPtrOp>(op, op.getRemote().getType(), remote);
         return success();
     }
 };
 
-template <typename Op>
+template <typename Op, bool Simt = false>
 class LowerPeQueryPattern final : public OpRewritePattern<Op> {
 public:
     using OpRewritePattern<Op>::OpRewritePattern;
@@ -420,7 +575,8 @@ public:
         auto module = op->template getParentOfType<ModuleOp>();
         auto name = "tla_dist_" + op->getName().stripDialect().str();
         SmallVector<Type> inputs(op->getOperandTypes());
-        auto callee = getOrCreateAivRuntimeCall(module, name, inputs, {rewriter.getI32Type()});
+        auto callee = Simt ? getOrCreateSimtCallableFunc(module, name, inputs, {rewriter.getI32Type()}) :
+                             getOrCreateAivRuntimeCall(module, name, inputs, {rewriter.getI32Type()});
         rewriter.replaceOpWithNewOp<func::CallOp>(op, callee, op->getOperands());
         return success();
     }
@@ -465,7 +621,9 @@ public:
 
     void getDependentDialects(DialectRegistry& registry) const override
     {
-        registry.insert<::tla::TlaDialect, func::FuncDialect, hivm::HIVMDialect, hacc::HACCDialect>();
+        registry.insert<
+            ::tla::TlaDialect, arith::ArithDialect, func::FuncDialect, hivm::HIVMDialect,
+            hivm_regbaseintrins::HIVMRegbaseIntrinsDialect, hacc::HACCDialect>();
     }
 
     void runOnOperation() override
@@ -476,14 +634,10 @@ public:
                 function->setAttr(kCommKernelAttr, UnitAttr::get(&getContext()));
         }
         ConversionTarget target(getContext());
-        target.addIllegalOp<MyPeOp, NPesOp, TeamMyPeOp, TeamNPesOp>();
-        target.addIllegalOp<ShmemPtrOp, SignalOp, SignalWaitOp, WaitOp, WaitUntilOp>();
+        target.addIllegalOp<ShmemPtrOp, SimtShmemPtrOp, SignalOp, SignalWaitOp, WaitOp, WaitUntilOp>();
         target.addLegalOp<::tla::PtrToIntOp, ::tla::IntToPtrOp, func::CallOp>();
         RewritePatternSet patterns(&getContext());
-        patterns.add<
-            LowerPeQueryPattern<MyPeOp>, LowerPeQueryPattern<NPesOp>, LowerPeQueryPattern<TeamMyPeOp>,
-            LowerPeQueryPattern<TeamNPesOp>>(&getContext());
-        patterns.add<LowerShmemPtrPattern>(&getContext());
+        patterns.add<LowerShmemPtrPattern<ShmemPtrOp>, LowerShmemPtrPattern<SimtShmemPtrOp>>(&getContext());
         patterns.add<
             LowerSignalOrWaitPattern<SignalOp>, LowerSignalOrWaitPattern<SignalWaitOp>,
             LowerSignalOrWaitPattern<WaitOp>, LowerSignalOrWaitPattern<WaitUntilOp>>(&getContext());
@@ -658,7 +812,7 @@ public:
     {
         registry.insert<
             TlaDistDialect, arith::ArithDialect, func::FuncDialect, memref::MemRefDialect, ::tla::TlaDialect,
-            hivm::HIVMDialect>();
+            hivm::HIVMDialect, hivm_regbaseintrins::HIVMRegbaseIntrinsDialect, hacc::HACCDialect>();
     }
 
     void runOnOperation() override
@@ -684,6 +838,19 @@ public:
             return;
         DenseMap<Value, Value> baseMemrefCache;
         RewritePatternSet patterns(&getContext());
+        patterns.add<
+            LowerPeQueryPattern<MyPeOp>, LowerPeQueryPattern<NPesOp>, LowerPeQueryPattern<TeamMyPeOp>,
+            LowerPeQueryPattern<TeamNPesOp>, LowerPeQueryPattern<SimtMyPeOp, true>,
+            LowerPeQueryPattern<SimtNPesOp, true>, LowerPeQueryPattern<SimtTeamMyPeOp, true>,
+            LowerPeQueryPattern<SimtTeamNPesOp, true>>(&getContext());
+        patterns.add<
+            LowerScalarRmaPattern<POp>, LowerScalarRmaPattern<GOp>, LowerScalarRmaPattern<SimtPOp>,
+            LowerScalarRmaPattern<SimtGOp>>(&getContext());
+        patterns.add<
+            LowerLinearRmaCopyPattern<PutOp>, LowerLinearRmaCopyPattern<GetOp>, LowerLinearRmaCopyPattern<SimtPutOp>,
+            LowerLinearRmaCopyPattern<SimtGetOp>, LowerLinearRmaCopyPattern<SimtPutNbiOp>,
+            LowerLinearRmaCopyPattern<SimtGetNbiOp>>(&getContext());
+        patterns.add<LowerSimtQuietPattern>(&getContext());
         patterns.add<LowerNbiPattern<GetNbiOp>, LowerNbiPattern<PutNbiOp>>(&getContext(), baseMemrefCache);
         patterns.add<
             LowerQuietPattern, LowerCollectivePattern<SyncOp>, LowerCollectivePattern<SyncAllOp>,

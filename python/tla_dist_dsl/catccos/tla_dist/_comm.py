@@ -13,12 +13,18 @@ from __future__ import annotations
 from typing import Any
 
 from catlass import core_api as _core
+from catlass import runtime as _runtime
 from catlass._mlir import ir as mlir_ir  # type: ignore[import-not-found]
 from catlass.base_dsl.typing import Numeric
 from catlass.execution_lowering import TlaLoweringError
+from catlass.params import AtomicMode
 from catlass.tla.typing import Tensor
 
 from .compiler import _native_pipeline
+from .params import UDMARemoteCopyParams
+
+# ACLSHMEM_MAX_QP_NUM in SHMEM's include/host/shmem_host_def.h.
+_ACLSHMEM_MAX_QP_NUM = 56
 
 
 def _create_dist_op(name: str, *, loc: mlir_ir.Location | None = None, **kwargs: Any) -> mlir_ir.Operation:
@@ -72,6 +78,32 @@ def _as_integer_value(value: Any, width: int, *, loc: mlir_ir.Location | None) -
                 cast_name = "arith.extsi" if signed else "arith.extui"
             return mlir_ir.Operation.create(cast_name, operands=[resolved], results=[result_type], loc=loc).results[0]
     raise TlaLoweringError(f"expected an i{width}-like communication operand, got {type(value).__name__}")
+
+
+def _require_scalar_or_simt_region(name: str, *, simt_only: bool = False) -> bool:
+    """Require a scalar body of tla.vector() or a SIMT function within it. Return True for SIMT."""
+    _core._require_frontend_state(name)
+    _runtime._require_enclosing_region(name, "vector")
+    simt = _runtime._in_simt_vec_func()
+    if not simt and (_runtime._has_enclosing_region("vec.func") or simt_only):
+        raise TlaLoweringError(f"{name} requires a SIMT vector function")
+    return simt
+
+
+def _build_simt_udma_qp_idx_operand(
+    name: str, params: UDMARemoteCopyParams, loc: mlir_ir.Location | None
+) -> mlir_ir.Value:
+    """Validate SIMT UDMA parameters and return qp_idx as an MLIR i32 operand."""
+    if not isinstance(params, UDMARemoteCopyParams):
+        raise TlaLoweringError(f"{name} requires UDMARemoteCopyParams")
+    if params.atomic_mode != AtomicMode.NONE or params.ub_workspace is not None or params.event_id is not None:
+        raise TlaLoweringError(f"{name}: only qp_idx may be set for SIMT UDMA")
+    qp = _core._resolve_bound_value(params.qp_idx)
+    if isinstance(qp, Numeric) and isinstance(qp.value, int):
+        qp = qp.value
+    if isinstance(qp, int) and not 0 <= qp < _ACLSHMEM_MAX_QP_NUM:
+        raise TlaLoweringError(f"{name}: invalid QP index {qp}, expected 0 <= qp_idx < {_ACLSHMEM_MAX_QP_NUM}")
+    return _as_integer_value(qp, 32, loc=loc)
 
 
 def _tensor_descriptor(value: mlir_ir.Value) -> Any | None:
