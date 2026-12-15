@@ -6,4 +6,4 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""MegaMoE 输入构造、数值参考、编译辅助和设备验证入口。"""
+"""MegaMoE 的功能回归：输入构造、独立的 CPU 数值参考、结果校验和命令行入口；编译与启动在 ``host`` 包。"""

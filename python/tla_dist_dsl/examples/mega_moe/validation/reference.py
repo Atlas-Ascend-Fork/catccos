@@ -8,47 +8,39 @@
 
 """完整 MoE 的 CPU 参考；设备运行仅使用原始输入和权重。"""
 
-from examples.mega_moe.constants import BYTE_SENTINEL, WEIGHT_SENTINEL
-from examples.mega_moe.protocol import initial_sync_tensor
+from examples.mega_moe.constants import SHARED_GMM1_DONE_WORD, SHARED_GMM2_DONE_WORD
+from examples.mega_moe.host.weights import prepare_nz_weights
+from examples.mega_moe.host.workspace import initial_workspace as initial_workspace
 from examples.mega_moe.validation import combine_reference as downstream
 from examples.mega_moe.validation import dispatch_reference
-from examples.mega_moe.validation import frontend as upstream
+from examples.mega_moe.validation.dispatch_reference import wave_plan as wave_plan
+
 
 DEFAULT_SEED = 20260922
 
 
-def _pack_weights(data, scales, gmm):
-    import torch
+def make_inputs(layout, iteration=0, seed=DEFAULT_SEED, pattern="balanced", ranks=None):
+    """Match DeepEP benchmark.inputs and reference.make_weights for each rank.
 
-    # DeepEP generates [expert, N, K/2]. DSL consumes [expert, K/32, N/16, 16, 16].
-    packed = torch.from_numpy(data).reshape(gmm.experts, gmm.n // 16, 16, gmm.k // 32, 16)
-    weights = torch.full((gmm.experts + 1, gmm.weight_stride), WEIGHT_SENTINEL, dtype=torch.int8)
-    weights[: gmm.experts, : gmm.weight_bytes].reshape(gmm.experts, gmm.k // 32, gmm.n // 16, 16, 16).copy_(
-        packed.permute(0, 3, 1, 2, 4).view(torch.int8)
-    )
-    scale_bytes = torch.full((gmm.experts + 1, gmm.weight_scale_stride), BYTE_SENTINEL, dtype=torch.uint8)
-    scale_bytes[: gmm.experts, : gmm.n * gmm.scale_groups] = torch.from_numpy(scales).reshape(gmm.experts, -1)
-    return weights, scale_bytes
-
-
-def make_inputs(layout, iteration=0, seed=DEFAULT_SEED, pattern="balanced"):
-    """Match DeepEP benchmark.inputs and reference.make_weights for each rank."""
+    ``ranks`` 限定要生成的 rank；各 rank 的随机流相互独立，只生成部分 rank 时结果不变。
+    """
     import numpy as np
     import torch
 
     d = layout.dispatch
     bs = layout.tokens
+    ranks = range(d.world) if ranks is None else ranks
     seed += iteration
-    x_bytes, scale_bytes = [], []
+    data_bytes, scale_bytes = [], []
     topk_ids, topk_weights = [], []
     w1, s1 = [], []
     w2, s2 = [], []
-    for rank in range(d.world):
+    for rank in ranks:
         rng = np.random.default_rng(seed + rank * 1009 + bs)
         x = rng.normal(0, 0.2, (bs, d.hidden)).astype(np.float32)
         # The activation quantizer uses the same MX rules on these finite BF16 inputs.
-        data, scales = downstream.quantize_activation(torch.from_numpy(x).bfloat16())
-        x_bytes.append(data)
+        data, scales = downstream.reference_quantize_mxfp8(torch.from_numpy(x).bfloat16())
+        data_bytes.append(data)
         scale_bytes.append(scales)
         if pattern == "balanced":
             start = rank * bs * d.topk
@@ -82,11 +74,11 @@ def make_inputs(layout, iteration=0, seed=DEFAULT_SEED, pattern="balanced"):
                 (gmm.experts, gmm.n, gmm.k // 64, 2),
                 dtype=np.uint8,
             )
-            packed, packed_scales = _pack_weights(data, scales, gmm)
+            packed, packed_scales = prepare_nz_weights(data, scales, gmm)
             weights.append(packed)
             weight_scales.append(packed_scales)
-    return {
-        "x_bytes": x_bytes,
+    inputs = {
+        "data_bytes": data_bytes,
         "scale_bytes": scale_bytes,
         "topk_ids": topk_ids,
         "topk_weights": topk_weights,
@@ -95,20 +87,42 @@ def make_inputs(layout, iteration=0, seed=DEFAULT_SEED, pattern="balanced"):
         "weight2": w2,
         "weight_scales2": s2,
     }
+    if layout.num_shared_experts:
+        rng = np.random.default_rng(seed + 100000)
+        for layer, gmm in enumerate((layout.gmm1, layout.gmm2), start=1):
+            shape = (layout.num_shared_experts, gmm.n, gmm.k)
+            w = torch.from_numpy(rng.uniform(-6, 6, shape).astype(np.float32)).to(torch.float8_e4m3fn)
+            exponent = int(np.floor(-0.5 * np.log2(gmm.k))) - 2
+            scales = rng.integers(127 + exponent - 1, 127 + exponent + 2, (*shape[:2], gmm.k // 64, 2), dtype=np.uint8)
+            inputs[f"shared_l{layer}"] = (w, torch.from_numpy(scales))
+    return inputs
 
 
-def initial_workspace(layout, workers, initial_epoch=0x81):
-    return {
-        "rank_sync": initial_sync_tensor(workers * 2, initial_epoch),
-        **upstream._initial_workspace(layout, workers),
-        **downstream.initial_workspace(layout),
-    }
+def shared_result(inputs, rank, layout):
+    """用原始平面权重独立计算本地每个 token 的每个共享专家输出。"""
+    import torch
+
+    def decode(data, scales):
+        scale = dispatch_reference.decode_e8m0(scales)
+        return data.view(torch.float8_e4m3fn).float() * scale.repeat_interleave(32, dim=-1)
+
+    x = decode(inputs["data_bytes"][rank], inputs["scale_bytes"][rank])
+    outputs = []
+    for expert in range(layout.num_shared_experts):
+        layers = []
+        for weight, scales in (inputs["shared_l1"], inputs["shared_l2"]):
+            layers.append(decode(weight[expert], scales[expert].flatten(1)))
+        gate_up = (x @ layers[0].T).bfloat16()
+        activated = dispatch_reference.reference_swiglu(gate_up, layout.clamp_limit)
+        quant = decode(*downstream.reference_quantize_mxfp8(activated))
+        outputs.append((quant @ layers[1].T).bfloat16())
+    return torch.cat(outputs)
 
 
 def reference_all(inputs, layout, workers=3, epoch=0x80):
-    """串接两个所有 rank 的阶段入口，按 rank 顺序合并完整 MoE 参考结果。"""
+    """按 rank 返回从 Pack 到 Unpermute 的完整 MoE 参考结果。"""
     first = dispatch_reference.reference_dispatch_gmm1_swiglu(
-        inputs["x_bytes"],
+        inputs["data_bytes"],
         inputs["scale_bytes"],
         inputs["topk_ids"],
         inputs["weights"],
@@ -117,72 +131,40 @@ def reference_all(inputs, layout, workers=3, epoch=0x80):
         workers,
         epoch,
     )
+    if layout.num_shared_experts:
+        for rank, result in enumerate(first):
+            result["count_ready"][0, SHARED_GMM1_DONE_WORD : SHARED_GMM2_DONE_WORD + 1] = workers
+            result["shared_result"] = shared_result(inputs, rank, layout)
+    topk_weights = inputs["topk_weights"]
+    if len(topk_weights) != layout.world:
+        raise ValueError("inputs must cover every rank")
     second = downstream.reference_gmm2_combine(
         first,
         inputs["weight2"],
         inputs["weight_scales2"],
-        inputs["topk_weights"],
         layout,
         workers,
     )
-    return [{**a, **b} for a, b in zip(first, second)]
-
-
-def check_end_to_end_output(actual, expected):
-    """对有效 token 使用 DeepEP MegaMoE golden.compare 的混合误差规则。"""
-    import torch
-
-    if actual.shape != expected.shape:
-        raise AssertionError(f"end-to-end output shape {actual.shape} != CPU golden {expected.shape}")
-    actual, expected = actual.float(), expected.float()
-    if not (torch.isfinite(actual).all() and torch.isfinite(expected).all()):
-        raise AssertionError("non-finite end-to-end output or CPU golden")
-
-    threshold = 0.01
-    absolute = (actual - expected).abs()
-    scale = torch.maximum(actual.abs(), expected.abs()).clamp_min(2**-14 / threshold) + 1e-9
-    mixed = torch.where(absolute < threshold, absolute, absolute / scale)
-    bad = (mixed > threshold).sum().item()
-    largest = mixed.max().item()
-    if bad > 0.05 * mixed.numel() or largest > 0.1:
-        worst = tuple(i.item() for i in torch.unravel_index(mixed.argmax(), mixed.shape))
-        raise AssertionError(
-            f"end-to-end output vs CPU golden: {bad}/{mixed.numel()} elements exceed {threshold} "
-            f"(allowed 5%), max mixed error={largest:.6g} (limit 0.1), "
-            f"index={worst}, actual={actual[worst].item():g}, expected={expected[worst].item():g}, "
-            f"max absolute error={absolute.max().item():.6g}"
+    combine = layout.combine
+    results = []
+    for rank, (upstream, combined) in enumerate(zip(first, second)):
+        output = downstream.reference_unpermute(
+            combined["expanded"], topk_weights[rank], combine, upstream.get("shared_result")
         )
-
-
-def wave_plan(expert_rows, budget):
-    """可审阅的 host 调度参考：(wave, expert, begin, rows, global_base)。"""
-    if budget <= 0 or any(rows < 0 for rows in expert_rows):
-        raise ValueError("budget must be positive and row counts nonnegative")
-    used = wave = base = 0
-    result = []
-    for expert, rows in enumerate(expert_rows):
-        begin = 0
-        while begin < rows:
-            if used == budget:
-                used, wave = 0, wave + 1
-            count = min(rows - begin, (budget - used) * 256)
-            result.append((wave, expert, begin, count, base))
-            used += (count + 255) // 256
-            begin += count
-        base += rows
-    return result
+        results.append({**upstream, **combined, "output": output})
+    return results
 
 
 def compute_order(expert_rows, budget, tokens):
-    """C++ AIC/AIV0 顺序，包含 B>=4096 的一波延后与收尾。"""
+    """C++ AIC/AIV0 顺序，包含 B>=512 的一波延后与收尾。"""
     waves = sorted({s[0] for s in wave_plan(expert_rows, budget)})
     order = []
     for wave in waves:
         order.append(("gmm1", wave))
-        if tokens < 4096:
+        if tokens < 512:
             order.append(("gmm2", wave))
         elif wave > 0:
             order.append(("gmm2", wave - 1))
-    if tokens >= 4096 and waves:
+    if tokens >= 512 and waves:
         order.append(("gmm2", waves[-1]))
     return order

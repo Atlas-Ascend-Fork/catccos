@@ -10,29 +10,32 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import catccos  # noqa: F401
 
 # isort: split
 from catlass import tla
 
+from examples.mega_moe import policy
 from examples.mega_moe.constants import (
     COUNT_STATUS_BYTES,
     FLOAT32_MAX,
+    GMM_TILE_M,
     READY_WORDS,
+    ROUTE_COUNT_MASK,
     SMALL_BATCH_MAX_TOKENS,
     UB_BYTES,
 )
 from examples.mega_moe.policy import (
     InputConfig,
     InputLayout,
+    UnpermuteColsLayout,
     UnpermuteConfig,
-    UnpermuteLayout,
+    UnpermuteRowsLayout,
     align_up,
     ceil_div,
-    input_configs,
-    unpermute_configs,
+    default_m_groups_per_wave,
 )
 
 __all__ = (
@@ -44,8 +47,10 @@ __all__ = (
     "InputConfig",
     "InputLayout",
     "PackLayout",
+    "UnpermuteColsLayout",
     "UnpermuteConfig",
-    "UnpermuteLayout",
+    "UnpermuteRowsLayout",
+    "make_a8w4_k_plan",
 )
 
 
@@ -102,6 +107,7 @@ class DispatchLayout:
 
     tokens: tla.Constexpr[int] = 0
     decode: tla.Constexpr[bool] = False
+    ub_bytes: tla.Constexpr[int] = UB_BYTES
 
     def __post_init__(self) -> None:
         for name in (
@@ -115,17 +121,17 @@ class DispatchLayout:
             _require_positive_int(getattr(self, name), name)
         if isinstance(self.tokens, bool) or not isinstance(self.tokens, int) or not 0 <= self.tokens <= self.capacity:
             raise ValueError("dispatch tokens must be in [0, capacity]")
+        if self.world > 8:
+            raise ValueError("MegaMoE supports world sizes up to 8")
         if self.decode and self.tokens == 0:
             raise ValueError("decode dispatch requires positive tokens")
-        if self.decode and self.world > 8:
-            raise ValueError("decode supports world sizes up to 8")
         for name in ("max_output", "ranks_per_node"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < 1 << 31:
                 raise ValueError(f"{name} must be a nonnegative int32 value")
         if self.topk > self.total_experts:
             raise ValueError("topk must not exceed the global expert count")
-        if self.capacity >= 1 << 24 or self.total_experts * self.capacity >= 1 << 31:
+        if self.capacity > ROUTE_COUNT_MASK or self.total_experts * self.capacity >= 1 << 31:
             raise ValueError("capacity/count and the complete prefix must fit int32")
         if self.capacity * self.topk >= 1 << 31:
             raise ValueError("flattened top-k indices must fit int32")
@@ -135,7 +141,7 @@ class DispatchLayout:
             raise ValueError("route buffers must fit in 192 KiB of UB")
         if self.count_scratch_bytes > UB_BYTES:
             raise ValueError("count/prefix buffers must fit in UB")
-        if self.prefix_bytes + self.dispatch_scratch_bytes > UB_BYTES:
+        if self.dispatch_total_bytes > self.ub_bytes:
             raise ValueError("dispatch buffers must fit in the shared UB")
 
     @property
@@ -182,18 +188,13 @@ class DispatchLayout:
         return self.world * self.experts_per_rank
 
     @property
-    def count_buffer_bytes(self) -> int:
-        """Route 累计计数与 Count 前缀扫描的 32B 对齐缓冲大小。"""
-        return align_up(self.total_experts * 4, 32)
-
-    @property
     def expert_count_bytes(self) -> int:
         """Route、Count 和 Dispatch 共用的本地专家计数缓冲，按 32B 对齐。"""
         return align_up(self.experts_per_rank * 4, 32)
 
     @property
     def route_scratch_bytes(self) -> int:
-        return 1024 + self.count_buffer_bytes + self.expert_count_bytes
+        return 1024 + self.prefix_bytes + self.expert_count_bytes
 
     @property
     def count_scratch_bytes(self) -> int:
@@ -222,11 +223,12 @@ class DispatchLayout:
 
     @property
     def prefix_bytes(self) -> int:
+        """Count 计数和前缀扫描共用的 32B 对齐缓冲大小。"""
         return align_up(self.prefix_elements * 4, 32)
 
     @property
     def ready_tiles(self) -> int:
-        return ceil_div(self.max_output, 256)
+        return ceil_div(self.max_output, GMM_TILE_M)
 
     @property
     def ready_stride(self) -> int:
@@ -245,30 +247,37 @@ class DispatchLayout:
         return self.prefix_bytes + self.expert_count_bytes
 
     @property
-    def dispatch_buffer_count(self) -> int:
-        items = min(align_up(self.tokens if self.decode else self.capacity, 256), 12288)
-        budget = max(0, UB_BYTES - self.dispatch_fixed_bytes - items * 4)
-        return max(2, min(6, budget // (self.record_bytes + 32)))
+    def _dispatch_slot_bytes(self) -> int:
+        return self.record_bytes + 32
 
     @property
-    def route_items_per_batch(self) -> int:
-        aligned = align_up(self.tokens if self.decode else self.capacity, 256)
-        items = min(aligned, 12288)
-        budget = UB_BYTES - self.dispatch_fixed_bytes - self.dispatch_buffer_count * (self.record_bytes + 32)
-        if items < (self.tokens if self.decode else self.capacity):
-            items = max(items, min(max(0, budget) // 4 // 256 * 256, aligned))
-        return items
+    def dispatch_buffer_count(self) -> int:
+        items = min(align_up(self.capacity, 256), 12288)
+        budget = min(UB_BYTES - items * 4, self.ub_bytes) - self.dispatch_fixed_bytes
+        return max(2, min(6, budget // self._dispatch_slot_bytes))
+
+    @property
+    def _dispatch_ring_bytes(self) -> int:
+        return self.dispatch_buffer_count * self._dispatch_slot_bytes
+
+    @property
+    def route_batch_bytes(self) -> int:
+        # Dispatch reads route IDs directly from GM, so this reservation can
+        # shrink when the shared UB needs more room for the other stages.
+        available = min(self.ub_bytes, UB_BYTES) - self.dispatch_fixed_bytes - self._dispatch_ring_bytes
+        return min(align_up(self.capacity, 256) * 4, max(0, available) // 1024 * 1024)
+
+    @property
+    def copy_offset(self) -> int:
+        return self.prefix_bytes + self.route_batch_bytes
 
     @property
     def dispatch_scratch_bytes(self) -> int:
-        # UB：路由索引、token ring、专家计数、metadata ring。
-        # 批描述保留在标量中，ready 发布复用专家计数区。
-        return (
-            self.route_items_per_batch * 4
-            + self.dispatch_buffer_count * self.record_bytes
-            + self.expert_count_bytes
-            + self.dispatch_buffer_count * 32
-        )
+        return self.route_batch_bytes + self._dispatch_ring_bytes + self.expert_count_bytes
+
+    @property
+    def dispatch_total_bytes(self) -> int:
+        return self.prefix_bytes + self.dispatch_scratch_bytes
 
 
 @dataclass(frozen=True)
@@ -288,6 +297,15 @@ class GmmLayout:
             raise ValueError("weight size must fit int32")
 
     @property
+    def tile_n(self) -> int:
+        """路由投影的 N 轴 tile 宽度，GMM1 的 gate 和 up 合计 256 列。"""
+        return 256
+
+    @property
+    def tiles_per_m(self) -> int:
+        return ceil_div(self.n, self.tile_n)
+
+    @property
     def weight_bytes(self) -> int:
         return self.k * self.n // 2
 
@@ -304,12 +322,20 @@ class GmmLayout:
         return self.n * self.scale_groups + 256
 
 
+@tla.jit
+def make_a8w4_k_plan(rows):
+    l1_tile_k, l1b_tile_n, l0_tile_k = tla.Int32(256), tla.Int32(256), tla.Int32(128)
+    if rows <= 128:
+        l1_tile_k, l1b_tile_n, l0_tile_k = tla.Int32(512), tla.Int32(128), tla.Int32(256)
+    return l1_tile_k, l1b_tile_n, l0_tile_k
+
+
 @dataclass(frozen=True)
 class ActivationLayout:
-    """固定 256x256 tile 的 SwiGLU/MX UB ABI，与 C++ 原位复用布局一致。"""
+    """SwiGLU/MX 量化的 UB 布局。"""
 
-    tile_rows: tla.Constexpr[int] = field(default=256, init=False)
-    tile_columns: tla.Constexpr[int] = field(default=256, init=False)
+    tile_rows: tla.Constexpr[int] = GMM_TILE_M
+    tile_columns: tla.Constexpr[int] = 256
 
     def __post_init__(self) -> None:
         if self.scratch_bytes > UB_BYTES:
@@ -371,30 +397,53 @@ class CombineLayout:
     tokens: tla.Constexpr[int] = 513
     topk: tla.Constexpr[int] = 2
     aiv_jobs: tla.Constexpr[int] = 6
+    num_shared_experts: tla.Constexpr[int] = 0
 
     def __post_init__(self):
         for name in ("hidden", "tokens", "topk", "aiv_jobs"):
             _require_positive_int(getattr(self, name), name)
+        if type(self.num_shared_experts) is not int or not 0 <= self.num_shared_experts <= 8:
+            raise ValueError("num_shared_experts must be an integer in [0, 8]")
         if self.hidden % 64:
             raise ValueError("hidden must be divisible by 64")
-        if self.combine_buffers * self.hidden * 2 > 136 * 1024:
-            raise ValueError("Combine rows must fit before the metadata buffer")
         if self.tokens * self.topk * self.hidden >= 1 << 31:
             raise ValueError("expanded combine element count must fit int32")
-        if self.unpermute.scratch_bytes > UB_BYTES:
+        if self.unpermute_plan.scratch_bytes > UB_BYTES:
             raise ValueError("Unpermute buffers must fit in 256 KiB UB")
 
     @property
     def combine_buffers(self):
-        return 6 if self.tokens <= SMALL_BATCH_MAX_TOKENS else 2
+        return 2
+
+    @property
+    def scratch_bytes(self):
+        return self.combine_buffers * self.hidden * 2
 
     @property
     def expanded_rows(self):
         return self.tokens * self.topk + 3
 
     @property
-    def unpermute(self):
-        return unpermute_configs(self.tokens, self.hidden, self.topk, self.aiv_jobs)
+    def unpermute_rows(self) -> UnpermuteConfig[UnpermuteRowsLayout]:
+        return policy.plan_unpermute_rows_config(self.tokens, self.hidden, self.topk, self.aiv_jobs)
+
+    @property
+    def unpermute_cols(self) -> UnpermuteConfig[UnpermuteColsLayout]:
+        return policy.plan_unpermute_cols_config(
+            self.tokens, self.hidden, self.topk, self.aiv_jobs, num_shared_experts=self.num_shared_experts
+        )
+
+    @property
+    def unpermute_plan(self) -> UnpermuteConfig[UnpermuteRowsLayout] | UnpermuteConfig[UnpermuteColsLayout]:
+        if self.hidden % 128 == 0:
+            columns = self.unpermute_cols
+            if all(plan.chunk_columns >= 128 for plan in (columns.full, columns.tail) if plan.tokens_per_batch):
+                return columns
+        return self.unpermute_rows
+
+    @property
+    def use_col_tiles(self) -> bool:
+        return isinstance(self.unpermute_plan.full, UnpermuteColsLayout)
 
 
 @dataclass(frozen=True)
@@ -407,34 +456,55 @@ class FusedLayout:
     capacity: tla.Constexpr[int] = 516
     hidden: tla.Constexpr[int] = 576
     max_output: tla.Constexpr[int] = 2052
-    m_groups_per_wave: tla.Constexpr[int] = 2
+    m_groups_per_wave: tla.Constexpr[int] = None
     ranks_per_node: tla.Constexpr[int] = 0
     intermediate: tla.Constexpr[int] = 384
     tokens: tla.Constexpr[int] = 513
     clamp_limit: tla.Constexpr[float] = FLOAT32_MAX
     aiv_jobs: tla.Constexpr[int] = 6
     debug_intermediates: tla.Constexpr[bool] = False
+    num_shared_experts: tla.Constexpr[int] = 0
 
     def __post_init__(self):
         if not 0 < self.clamp_limit <= FLOAT32_MAX:
             raise ValueError("clamp_limit must be positive and fit finite float32")
         if isinstance(self.tokens, bool) or not isinstance(self.tokens, int) or not 0 < self.tokens <= self.capacity:
             raise ValueError("actual tokens must be in [1, capacity]")
-        dispatch = self.dispatch
+        _require_positive_int(self.aiv_jobs, "aiv_jobs")
+        if self.aiv_jobs % 2:
+            raise ValueError("aiv_jobs must be even (two AIVs per block)")
         _require_positive_int(self.intermediate, "intermediate")
+        _require_positive_int(self.hidden, "hidden")
         if self.hidden % 64 or self.intermediate % 128:
             raise ValueError("hidden must be divisible by 64 and intermediate by 128")
+        if self.m_groups_per_wave is None:
+            budget = default_m_groups_per_wave(
+                self.hidden,
+                self.intermediate,
+                self.aiv_jobs // 2,
+                self.tokens,
+                num_shared_experts=self.num_shared_experts,
+                experts_per_rank=self.experts_per_rank,
+            )
+            object.__setattr__(self, "m_groups_per_wave", budget)
+        dispatch = self.dispatch
         if self.m_groups_per_wave >= 1 << 22:
             raise ValueError("wave budget must fit int32")
         if self.hidden > 8192:
             raise ValueError("C++ A8W4 input hidden must not exceed 8192")
         if not isinstance(self.debug_intermediates, bool):
             raise ValueError("debug_intermediates must be a bool")  # noqa: TRY004
-        _ = self.gmm1, self.gmm2, self.activation, self.combine
+        _ = self.gmm1, self.gmm2
+        if self.activation.scratch_bytes + dispatch.count_scratch_bytes > UB_BYTES:
+            raise ValueError("resident count/prefix buffers must fit in UB")
         if self.max_output * 2 * self.intermediate >= 1 << 31:
             raise ValueError("GMM1 output element count must fit int32")
         if dispatch.output_rows * self.hidden >= 1 << 31:
             raise ValueError("GMM2 output element count must fit int32")
+        if self.num_shared_experts * self.tokens * max(self.hidden, 2 * self.intermediate) >= 1 << 31:
+            raise ValueError("shared expert workspace element counts must fit int32")
+        # 输入布局在 host 侧检查 Pack、Route 与 Reset 共用的 UB 预算。
+        _ = self.input_config
 
     @property
     def decode(self) -> bool:
@@ -453,15 +523,12 @@ class FusedLayout:
             ranks_per_node=self.ranks_per_node,
             tokens=self.tokens,
             decode=self.decode,
+            ub_bytes=UB_BYTES - self.activation.scratch_bytes - self.combine.scratch_bytes,
         )
 
     @property
-    def gmm1_tile_n(self):
-        return 128 if self.decode else 256
-
-    @property
-    def gmm1_tiles_per_m(self):
-        return ceil_div(self.intermediate, self.gmm1_tile_n)
+    def gmm1_tile_n(self) -> int:
+        return self.gmm1.tile_n // 2
 
     @property
     def gmm1(self) -> GmmLayout:
@@ -473,25 +540,30 @@ class FusedLayout:
 
     @property
     def activation(self) -> ActivationLayout:
-        return ActivationLayout()
+        return ActivationLayout(tile_rows=GMM_TILE_M, tile_columns=self.gmm1_tile_n)
 
     @property
     def combine(self) -> CombineLayout:
-        return CombineLayout(self.hidden, self.tokens, self.topk, self.aiv_jobs)
+        return CombineLayout(self.hidden, self.tokens, self.topk, self.aiv_jobs, self.num_shared_experts)
 
     @property
-    def input_buffers(self):
-        return input_configs(
-            self.tokens if self.decode else self.capacity,
+    def combine_offset(self) -> int:
+        return self.activation.scratch_bytes + self.dispatch.dispatch_total_bytes
+
+    @property
+    def input_config(self) -> InputConfig:
+        return policy.plan_input_config(
+            self.capacity,
             self.topk,
             self.world,
             self.experts_per_rank,
             self.hidden,
             self.max_output,
             self.aiv_jobs,
+            record_bytes=PackLayout(self.hidden).record_bytes,
         )
 
     @property
     def gmm2_lag(self):
         # MegaMoeA8W4Wave::ProcessMoeExpertStages，使用实际 B 而非 capacity。
-        return self.tokens >= 4096
+        return self.tokens >= 512

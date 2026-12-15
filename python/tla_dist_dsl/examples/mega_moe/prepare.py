@@ -6,18 +6,32 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""FP8 Pack、C++ SendMask 分批路由和 Count/Prefix，所有任务与同步由 DSL 编排。"""
+"""工作区准备、FP8 Pack、C++ SendMask 分批路由和 Count/Prefix，所有任务与同步由 DSL 编排。"""
+
+from dataclasses import dataclass
+from typing import Any
 
 from catlass import tla
 
 from catccos import tla_dist
 from examples.mega_moe import protocol
-from examples.mega_moe.dispatch import RingFlags, set_ring, wait_ring
-from examples.mega_moe.layouts import DispatchLayout, InputLayout, PackLayout
+from examples.mega_moe.constants import (
+    COUNT_STATUS_BYTES,
+    ROUTE_COUNT_BITS,
+    ROUTE_COUNT_MASK,
+    ROUTE_EPOCH_MASK,
+)
+from examples.mega_moe.layouts import DispatchLayout, FusedLayout, InputLayout, PackLayout
+
+
+@dataclass(frozen=True)
+class ResetEvents:
+    zeros_prepared: Any
+    reset_done: Any
 
 
 @tla.jit
-def zero_ub(ptr, elements):
+def zero_ub(ptr: tla.Pointer, elements):
     target = tla.make_tensor(
         tla.recast_ptr(ptr, dtype=tla.Int32),
         tla.make_layout(tla.make_shape(elements), tla.make_stride(1)),
@@ -29,62 +43,196 @@ def zero_ub(ptr, elements):
 
 
 @tla.jit
-def initialize_input_scratch(scratch, _plan: InputLayout, tag: tla.Constexpr[str]):
-    # C++ SendAndQuantBuffInit：reset 单独清零，mxTemp/xOut0/1/xIn0/1 连续清零。
+def initialize_input_scratch(scratch: tla.Pointer, _plan: InputLayout, ready):
+    # reset 单独清零，mxTemp/xOut0/1/xIn0/1 连续清零。
     zero_ub(scratch + _plan.reset_offset, tla.Int32(_plan.reset_bytes // 4))
     zero_ub(scratch + _plan.mx_offset, tla.Int32((_plan.ring_offset - _plan.mx_offset) // 4))
-    ready = tla.flag("input_initialized" + tag, tla.pipes.VECTOR, tla.pipes.MTE2, id=2)
     tla.set_flag(ready)
     tla.wait_flag(ready)
 
 
 @tla.jit
-def pack_tokens(
-    x_bytes,
-    scale_bytes,
-    packed_bytes,
-    scratch,
+def reset_region(
+    target: tla.Tensor,
+    zeros: tla.Tensor,
+    rows: tla.Constexpr[int],
+    columns: tla.Constexpr[int],
     job,
     jobs,
-    _layout: PackLayout,
-    tag: tla.Constexpr[str],
 ):
-    """对应 PackFp8LocalTokens；连续 ceil 分区、两个通信记录、逐槽 MTE2/MTE3 事件。"""
-    free0 = tla.flag("pack_free_0" + tag, tla.pipes.MTE3, tla.pipes.MTE2, id=0)
-    free1 = tla.flag("pack_free_1" + tag, tla.pipes.MTE3, tla.pipes.MTE2, id=1)
-    loaded0 = tla.flag("pack_loaded_0" + tag, tla.pipes.MTE2, tla.pipes.MTE3, id=0)
-    loaded1 = tla.flag("pack_loaded_1" + tag, tla.pipes.MTE2, tla.pipes.MTE3, id=1)
-    tla.set_flag(free0)
-    tla.set_flag(free1)
-    tokens = x_bytes.origin_shape[0]
+    if tla.const_expr(columns > 0 and rows > 0):
+        total = rows * columns
+        per_job = (total + jobs - 1) // jobs
+        begin = job * per_job
+        count = min(per_job, max(0, total - begin))
+        elements_per_copy = zeros.origin_shape[0]
+        position = tla.Int32(0)
+        while position < count:
+            index = begin + position
+            row, column = index // columns, index % columns
+            take = min(elements_per_copy, min(count - position, columns - column))
+            copy_shape = tla.make_shape(take)
+            src = tla.tile_view(zeros, copy_shape, tla.make_coord(0))
+            dst = tla.make_tensor(
+                target.ptr + row * target.origin_shape[1] + column,
+                tla.make_layout(copy_shape, tla.make_stride(1), layoutTag=tla.arch.RowMajor),
+            )
+            tla.copy(dst, src)
+            position += take
+
+
+@tla.jit
+def reset_ready_counters(
+    count_ready: tla.Tensor,
+    dispatch_ready: tla.Tensor,
+    gmm1_ready: tla.Tensor,
+    activation_ready: tla.Tensor,
+    quant_ready: tla.Tensor,
+    gmm2_ready: tla.Tensor,
+    scratch: tla.Pointer,
+    job,
+    jobs,
+    events: ResetEvents,
+    _layout: FusedLayout,
+    _plan: InputLayout,
+):
+    tla.set_flag(events.zeros_prepared)
+    tla.wait_flag(events.zeros_prepared)
+    zeros_ub = tla.make_tensor(
+        tla.recast_ptr(scratch + _plan.reset_offset, dtype=tla.Int32),
+        tla.make_layout(
+            tla.make_shape(_plan.reset_elements),
+            tla.make_stride(1),
+            layoutTag=tla.arch.RowMajor,
+        ),
+    )
+    reset_region(
+        count_ready,
+        zeros_ub,
+        _layout.aiv_jobs // 2,
+        _layout.dispatch.ready_words,
+        job,
+        jobs,
+    )
+    reset_region(
+        gmm1_ready,
+        zeros_ub,
+        _layout.aiv_jobs // 2,
+        _layout.dispatch.ready_words,
+        job,
+        jobs,
+    )
+    reset_region(
+        dispatch_ready,
+        zeros_ub,
+        _layout.dispatch.experts_per_rank,
+        _layout.dispatch.ready_tiles * _layout.dispatch.ready_words,
+        job,
+        jobs,
+    )
+    reset_region(
+        quant_ready,
+        zeros_ub,
+        _layout.dispatch.experts_per_rank,
+        _layout.dispatch.ready_tiles * _layout.dispatch.ready_words,
+        job,
+        jobs,
+    )
+    reset_region(
+        gmm2_ready,
+        zeros_ub,
+        _layout.dispatch.experts_per_rank,
+        _layout.dispatch.ready_tiles * _layout.dispatch.ready_words,
+        job,
+        jobs,
+    )
+    if tla.const_expr(_layout.debug_intermediates):
+        reset_region(
+            activation_ready,
+            zeros_ub,
+            _layout.dispatch.experts_per_rank,
+            _layout.dispatch.ready_tiles * _layout.dispatch.ready_words,
+            job,
+            jobs,
+        )
+    tla.set_flag(events.reset_done)
+    tla.wait_flag(events.reset_done)
+
+
+@tla.jit
+def reset_expanded_rows(
+    expanded: tla.Tensor,
+    scratch: tla.Pointer,
+    job,
+    jobs,
+    events: ResetEvents,
+    _layout: FusedLayout,
+    _plan: InputLayout,
+):
+    if tla.const_expr(
+        _layout.max_output < _layout.world * _layout.tokens * min(_layout.topk, _layout.experts_per_rank)
+    ):
+        # 可能发生裁剪时预先清零接收区，未回写的槽以零参与归并。
+        tla.set_flag(events.zeros_prepared)
+        tla.wait_flag(events.zeros_prepared)
+        zeros = tla.make_tensor(
+            tla.recast_ptr(scratch + _plan.reset_offset, dtype=tla.BFloat16),
+            tla.make_layout(
+                tla.make_shape(2 * _plan.reset_elements),
+                tla.make_stride(1),
+                layoutTag=tla.arch.RowMajor,
+            ),
+        )
+        reset_region(expanded, zeros, _layout.tokens * _layout.topk, _layout.hidden, job, jobs)
+        tla.set_flag(events.reset_done)
+        tla.wait_flag(events.reset_done)
+
+
+@dataclass(frozen=True)
+class PackEvents:
+    ub_free: tuple[Any, Any]
+    ub_loaded: tuple[Any, Any]
+
+
+@tla.jit
+def pack_tokens(
+    data: tla.Tensor,
+    scale: tla.Tensor,
+    packed: tla.Tensor,
+    scratch: tla.Pointer,
+    job,
+    jobs,
+    events: PackEvents,
+    _layout: PackLayout,
+):
+    tokens = data.origin_shape[0]
     per_job = (tokens + jobs - 1) // jobs
     begin = job * per_job
     count = min(per_job, max(0, tokens - begin))
+    for flag_slot in tla.range_constexpr(2):
+        tla.set_flag(events.ub_free[flag_slot])
     for index in tla.range(0, count, 1):
         slot = index % 2
-        if slot == 0:
-            tla.wait_flag(free0)
-        else:
-            tla.wait_flag(free1)
-        ptr = tla.recast_ptr(scratch + slot * _layout.record_bytes, dtype=tla.UInt8)
-        data = tla.make_tensor(
-            ptr,
+        protocol.wait_event(slot, events.ub_free)
+        data_ptr = tla.recast_ptr(scratch + slot * _layout.record_bytes, dtype=tla.UInt8)
+        data_ub = tla.make_tensor(
+            data_ptr,
             tla.make_layout(
                 tla.make_shape(1, _layout.hidden),
                 tla.make_stride(_layout.record_bytes, 1),
                 layoutTag=tla.arch.RowMajor,
             ),
         )
-        scale = tla.make_tensor(
-            ptr + _layout.data_bytes,
+        scale_ub = tla.make_tensor(
+            data_ptr + _layout.data_bytes,
             tla.make_layout(
                 tla.make_shape(1, _layout.scale_bytes),
                 tla.make_stride(_layout.record_bytes, 1),
                 layoutTag=tla.arch.RowMajor,
             ),
         )
-        record = tla.make_tensor(
-            ptr,
+        record_ub = tla.make_tensor(
+            data_ptr,
             tla.make_layout(
                 tla.make_shape(1, _layout.record_bytes),
                 tla.make_stride(_layout.record_bytes, 1),
@@ -93,42 +241,34 @@ def pack_tokens(
         )
         token = begin + index
         tla.copy(
-            data,
-            tla.get_tile(x_bytes, tla.make_coord(token, 0), tla.make_shape(1, _layout.hidden)),
+            data_ub,
+            tla.get_tile(data, tla.make_coord(token, 0), tla.make_shape(1, _layout.hidden)),
         )
         tla.copy(
-            scale,
+            scale_ub,
             tla.get_tile(
-                scale_bytes,
+                scale,
                 tla.make_coord(token, 0),
                 tla.make_shape(1, _layout.scale_bytes),
             ),
         )
-        if slot == 0:
-            tla.set_flag(loaded0)
-            tla.wait_flag(loaded0)
-        else:
-            tla.set_flag(loaded1)
-            tla.wait_flag(loaded1)
+        protocol.set_event(slot, events.ub_loaded)
+        protocol.wait_event(slot, events.ub_loaded)
         tla.copy(
             tla.get_tile(
-                packed_bytes,
+                packed,
                 tla.make_coord(token, 0),
                 tla.make_shape(1, _layout.record_bytes),
             ),
-            record,
+            record_ub,
         )
-        if slot == 0:
-            tla.set_flag(free0)
-        else:
-            tla.set_flag(free1)
-    tla.wait_flag(free0)
-    tla.wait_flag(free1)
-    # 输入/Route 共用 UB；C++ 的独立 route buffers 不与 pack 区重叠。
+        protocol.set_event(slot, events.ub_free)
+    for flag_slot in tla.range_constexpr(2):
+        tla.wait_flag(events.ub_free[flag_slot])
 
 
 @tla.jit
-def create_route_indices(indices, start, valid):
+def create_route_indices(indices: tla.Tensor, start, valid):
     """Fill the valid prefix of the UB tensor with consecutive Int32 indices."""
     with tla.vec.func(mode="simd"):
         lanes = tla.arange(start, dtype=tla.Int32)
@@ -141,214 +281,175 @@ def create_route_indices(indices, start, valid):
 
 
 @tla.jit
-def gather_mask(dst, src, count, valid, capacity: tla.Constexpr[int], done, *, keys, expert):
-    """Compact Int32 indices whose key matches the expert and publish the count.
+def gather_mask(
+    matched_indices: tla.Tensor,
+    indices: tla.Tensor,
+    topk_ids: tla.Tensor,
+    expert,
+    valid_count,
+    done_flag,
+):
+    """Compact indices whose top-k ID matches expert and return the count."""
+    with tla.vec.func(mode="simd"):
+        update = tla.params.UnalignStoreParams(
+            post_mode=tla.params.PostMode.POST_MODE_UPDATE_NBYTES,
+        )
+        for block in tla.range(0, (valid_count - 1) // 64 + 1, 1):
+            active, _ = tla.update_mask(valid_count - block * 64, tla.Int32)
+            shape = tla.make_shape(64)
+            coord = tla.make_coord(block)
+            data = tla.tile_view(indices, shape, coord).load()
+            key = tla.tile_view(topk_ids, shape, coord).load()
+            selected = tla.cmp(key, expert, "eq", mask=active)
+            packed = tla.squeeze(data, selected, record_nbytes=True)
+            matched_indices.store(packed, update)
+    tla.set_flag(done_flag)
+    tla.wait_flag(done_flag)
+    return (tla.arch.get_ar() >> tla.Int64(2)).to(tla.Int32)
 
-    Call from the AIV scalar section with 32-byte-aligned buffers and a static
-    input capacity that is a multiple of 256. The destination is a contiguous
-    Int32 UB tensor sized for the compacted indices. The caller supplies a free
-    V→S flag and orders incoming and outgoing DMA.
-    """
-    valid = tla.Int32(valid)
-    expert = tla.Int32(expert)
-    result = tla.Int32(0)
-    if valid > 0 and valid <= capacity:
-        layout = tla.make_layout(tla.make_shape(capacity), tla.make_stride(1))
-        values = tla.make_tensor(src, layout)
-        key_tensor = tla.make_tensor(keys, layout)
-        with tla.vec.func(mode="simd"):
-            update = tla.params.UnalignStoreParams(
-                post_mode=tla.params.PostMode.POST_MODE_UPDATE_NBYTES,
-            )
-            for block in tla.range(0, (valid - 1) // 64 + 1, 1):
-                active, _ = tla.update_mask(valid - block * 64, tla.Int32)
-                coord = tla.make_coord(block)
-                shape = tla.make_shape(64)
-                data = tla.tile_view(values, shape, coord).load()
-                key = tla.tile_view(key_tensor, shape, coord).load()
-                selected = tla.cmp(key, expert, "eq", mask=active)
-                packed = tla.squeeze(data, selected, record_nbytes=True)
-                dst.store(packed, update)
-        tla.set_flag(done)
-        tla.wait_flag(done)
-        result = (tla.arch.get_ar() >> tla.Int64(2)).to(tla.Int32)
-    count_word = tla.make_tensor(count, tla.make_layout(tla.make_shape(1), tla.make_stride(1)))
-    count_word[0] = result
+
+@dataclass(frozen=True)
+class RouteEvents:
+    buffer_free: tuple[Any, ...]
+    topk_ids_free: Any
+    topk_ids_loaded: Any
+    gather_done: Any
+    put_ready: Any
+    put_done: Any
 
 
 @tla.jit
 def publish_routes(
-    topk_ids,
-    routes,
-    counts,
+    topk_ids: tla.Tensor,
+    routes: tla.Tensor,
+    route_counts: tla.Tensor,
+    scratch: tla.Pointer,
     rank,
     epoch,
-    scratch,
     job,
     jobs,
+    events: RouteEvents,
     _layout: DispatchLayout,
     _plan: InputLayout,
-    tag: tla.Constexpr[str],
 ):
     """Compact local top-k IDs and publish counts after the route PUTs."""
-    per_job = _layout.total_experts // jobs
-    extra = _layout.total_experts % jobs
-    begin = job * per_job + min(job, extra)
-    owned = per_job + (1 if job < extra else 0)
-    if owned > 0:
-        ids = tla.make_tensor(
+    experts_per_job = _layout.total_experts // jobs
+    extra_experts = _layout.total_experts % jobs
+    begin_expert = job * experts_per_job + min(job, extra_experts)
+    owned_experts = experts_per_job + (1 if job < extra_experts else 0)
+    if owned_experts > 0:
+        routes_per_batch = _plan.routes_per_batch
+        topk_ids_ub = tla.make_tensor(
             tla.recast_ptr(scratch, dtype=tla.Int32),
-            tla.make_layout(tla.make_shape(_plan.route_items), tla.make_stride(1)),
+            tla.make_layout(tla.make_shape(routes_per_batch), tla.make_stride(1)),
         )
-        indices = tla.make_tensor(
-            tla.recast_ptr(scratch + _plan.route_items * 4, dtype=tla.Int32),
-            tla.make_layout(tla.make_shape(_plan.route_items), tla.make_stride(1)),
+        indices_ub = tla.make_tensor(
+            tla.recast_ptr(scratch, dtype=tla.Int32) + routes_per_batch,
+            tla.make_layout(tla.make_shape(routes_per_batch), tla.make_stride(1)),
         )
-        acc = tla.make_tensor(
+        acc_ub = tla.make_tensor(
             tla.recast_ptr(scratch + _plan.accumulator_offset, dtype=tla.Int32),
             tla.make_layout(tla.make_shape(_plan.accumulator_bytes // 4), tla.make_stride(1)),
         )
-        count_ub = tla.make_tensor(
-            tla.recast_ptr(scratch + _plan.mx_offset, dtype=tla.Int32),
-            tla.make_layout(tla.make_shape(1), tla.make_stride(1)),
-        )
-        free = RingFlags(
-            tla.flag("route_free0" + tag, tla.pipes.MTE3, tla.pipes.VECTOR, id=0),
-            tla.flag("route_free1" + tag, tla.pipes.MTE3, tla.pipes.VECTOR, id=1),
-            tla.flag("route_free2" + tag, tla.pipes.MTE3, tla.pipes.VECTOR, id=2),
-            tla.flag("route_free3" + tag, tla.pipes.MTE3, tla.pipes.VECTOR, id=3),
-            tla.flag("route_free4" + tag, tla.pipes.MTE3, tla.pipes.VECTOR, id=4),
-            tla.flag("route_free5" + tag, tla.pipes.MTE3, tla.pipes.VECTOR, id=5),
-        )
-        input_free = tla.flag("route_input_free" + tag, tla.pipes.VECTOR, tla.pipes.MTE2, id=1)
-        loaded = tla.flag("route_loaded" + tag, tla.pipes.MTE2, tla.pipes.VECTOR, id=1)
-        gather_done = tla.flag("route_gather_done" + tag, tla.pipes.VECTOR, tla.pipes.SCALAR, id=2)
-        put_ready = tla.flag("route_put_ready" + tag, tla.pipes.SCALAR, tla.pipes.MTE3, id=3)
-        sent = tla.flag("route_sent" + tag, tla.pipes.MTE3, tla.pipes.SCALAR, id=3)
-        for init_expert in tla.range(0, owned, 1):
-            acc[init_expert] = tla.Int32(0)
+        for zero_index in tla.range(0, owned_experts, 1):
+            acc_ub[zero_index] = tla.Int32(0)
         for initial_buffer in tla.range(0, _plan.ring_buffers, 1):
-            set_ring(initial_buffer, free)
-        total = topk_ids.origin_shape[1]
-        batch_items = _plan.route_items
-        for batch in tla.range(0, (total + batch_items - 1) // batch_items, 1):
-            batch_start = batch * batch_items
-            valid = min(batch_items, total - batch_start)
-            tla.set_flag(input_free)
-            tla.wait_flag(input_free)
-            if valid > 0:
-                ids_dst = tla.make_tensor(
-                    ids.ptr,
-                    tla.make_layout(
-                        tla.make_shape(1, valid),
-                        tla.make_stride(batch_items, 1),
-                        layoutTag=tla.arch.RowMajor,
+            protocol.set_event(initial_buffer, events.buffer_free)
+        total_routes = topk_ids.origin_shape[0]
+        # 动态 GM 入参的描述符秩与 DMA 调用不匹配，从指针构造 DMA 源视图。
+        topk_ids_gm = tla.make_tensor(
+            topk_ids.ptr_with_coord,
+            tla.make_layout(tla.make_shape(total_routes), tla.make_stride(1)),
+        )
+        for batch in tla.range(0, (total_routes + routes_per_batch - 1) // routes_per_batch, 1):
+            batch_start = batch * routes_per_batch
+            valid_routes = min(routes_per_batch, total_routes - batch_start)
+            tla.set_flag(events.topk_ids_free)
+            tla.wait_flag(events.topk_ids_free)
+            topk_ids_dst = tla.tile_view(topk_ids_ub, tla.make_shape(valid_routes), tla.make_coord(0))
+            topk_ids_src = tla.tile_view(topk_ids_gm, tla.make_shape(routes_per_batch), tla.make_coord(batch))
+            tla.copy(topk_ids_dst, topk_ids_src)
+            tla.set_flag(events.topk_ids_loaded)
+            tla.wait_flag(events.topk_ids_loaded)
+            create_route_indices(indices_ub, batch_start, valid_routes)
+            for expert_index in tla.range(0, owned_experts, 1):
+                expert = begin_expert + expert_index
+                slot = (batch * owned_experts + expert_index) % _plan.ring_buffers
+                matched_indices_ub = tla.make_tensor(
+                    tla.recast_ptr(
+                        scratch + _plan.ring_offset + slot * _plan.ring_bytes,
+                        dtype=tla.Int32,
                     ),
-                )
-                ids_src = tla.make_tensor(
-                    topk_ids.ptr + batch_start,
                     tla.make_layout(
-                        tla.make_shape(1, valid),
-                        tla.make_stride(valid, 1),
-                        layoutTag=tla.arch.RowMajor,
-                    ),
-                )
-                tla.copy(ids_dst, ids_src)
-                tla.set_flag(loaded)
-                tla.wait_flag(loaded)
-                create_route_indices(indices, batch_start, valid)
-            for expert_index in tla.range(0, owned, 1):
-                expert = begin + expert_index
-                buffer = (batch * owned + expert_index) % _plan.ring_buffers
-                slot = tla.recast_ptr(
-                    scratch + _plan.ring_offset + buffer * _plan.ring_bytes,
-                    dtype=tla.UInt8,
-                )
-                mask_bytes = _plan.route_items // 8
-                out = tla.make_tensor(
-                    tla.recast_ptr(slot + mask_bytes, dtype=tla.Int32),
-                    tla.make_layout(
-                        tla.make_shape((_plan.ring_bytes - mask_bytes) // 4),
+                        tla.make_shape(_plan.ring_bytes // 4),
                         tla.make_stride(1),
                     ),
                 )
-                wait_ring(buffer, free)
-                n = tla.Int32(0)
-                if valid > 0:
-                    gather_mask(
-                        out,
-                        indices.ptr,
-                        count_ub.ptr,
-                        valid,
-                        _plan.route_items,
-                        gather_done,
-                        keys=ids.ptr,
-                        expert=expert,
-                    )
-                    n = count_ub[0]
-                previous = acc[expert_index]
+                protocol.wait_event(slot, events.buffer_free)
+                matched_count = gather_mask(
+                    matched_indices_ub,
+                    indices_ub,
+                    topk_ids_ub,
+                    expert,
+                    valid_routes,
+                    events.gather_done,
+                )
+                previous = acc_ub[expert_index]
                 # C++ copiedCount clamp：每个 token 内 top-k 专家互异。
-                n = min(n, max(0, total // _layout.topk - previous))
-                acc[expert_index] = previous + n
-                tla.set_flag(put_ready)
-                tla.wait_flag(put_ready)
-                if n > 0:
+                copy_count = min(matched_count, max(0, total_routes // _layout.topk - previous))
+                acc_ub[expert_index] = previous + copy_count
+                tla.set_flag(events.put_ready)
+                tla.wait_flag(events.put_ready)
+                if copy_count > 0:
                     dst = tla.make_tensor(
                         routes.ptr
                         + (expert % _layout.experts_per_rank * _layout.world + rank) * _layout.slot_elements
                         + previous,
                         tla.make_layout(
-                            tla.make_shape(1, n),
-                            tla.make_stride(_layout.slot_elements, 1),
+                            tla.make_shape(copy_count),
+                            tla.make_stride(1),
                             layoutTag=tla.arch.RowMajor,
                         ),
                     )
-                    src = tla.make_tensor(
-                        out.ptr,
-                        tla.make_layout(
-                            tla.make_shape(1, n),
-                            tla.make_stride(n, 1),
-                            layoutTag=tla.arch.RowMajor,
-                        ),
-                    )
+                    src = tla.tile_view(matched_indices_ub, tla.make_shape(copy_count), tla.make_coord(0))
                     tla_dist.put_nbi(
                         dst, src, expert // _layout.experts_per_rank, tla_dist.params.MTERemoteCopyParams()
                     )
-                set_ring(buffer, free)
+                protocol.set_event(slot, events.buffer_free)
         for final_buffer in tla.range(0, _plan.ring_buffers, 1):
-            wait_ring(final_buffer, free)
+            protocol.wait_event(final_buffer, events.buffer_free)
         # 先排空所有路由 PUT，再按目标 rank 发布 count 段。
-        for encoded_index in tla.range(0, owned, 1):
-            acc[encoded_index] = (epoch << 24) | acc[encoded_index]
+        for encoded_index in tla.range(0, owned_experts, 1):
+            acc_ub[encoded_index] = (epoch << ROUTE_COUNT_BITS) | acc_ub[encoded_index]
         offset = tla.Int32(0)
-        while offset < owned:
-            publish_expert = begin + offset
+        while offset < owned_experts:
+            publish_expert = begin_expert + offset
             length = min(
-                owned - offset,
+                owned_experts - offset,
                 _layout.experts_per_rank - publish_expert % _layout.experts_per_rank,
             )
-            source_ptr = acc.ptr + offset
+            source_ptr = acc_ub.ptr + offset
             if offset % 8 != 0:
                 for repack_index in tla.range(0, length, 1):
-                    indices[repack_index] = acc[offset + repack_index]
-                source_ptr = indices.ptr
-            tla.set_flag(put_ready)
-            tla.wait_flag(put_ready)
+                    indices_ub[repack_index] = acc_ub[offset + repack_index]
+                source_ptr = indices_ub.ptr
+            tla.set_flag(events.put_ready)
+            tla.wait_flag(events.put_ready)
             local_expert = publish_expert % _layout.experts_per_rank
             if tla.const_expr(_layout.decode):
                 count_src = tla.make_tensor(
                     source_ptr,
                     tla.make_layout(
-                        tla.make_shape(1, length),
-                        tla.make_stride(length, 1),
+                        tla.make_shape(length),
+                        tla.make_stride(1),
                         layoutTag=tla.arch.RowMajor,
                     ),
                 )
                 count_dst = tla.make_tensor(
-                    counts.ptr + rank * _layout.count_rank_stride + local_expert,
+                    route_counts.ptr + rank * _layout.count_rank_stride + local_expert,
                     tla.make_layout(
-                        tla.make_shape(1, length),
-                        tla.make_stride(_layout.count_rank_stride, 1),
+                        tla.make_shape(length),
+                        tla.make_stride(1),
                         layoutTag=tla.arch.RowMajor,
                     ),
                 )
@@ -368,7 +469,7 @@ def publish_routes(
                     ),
                 )
                 count_dst = tla.make_tensor(
-                    counts.ptr + local_expert * _layout.world + rank,
+                    route_counts.ptr + local_expert * _layout.world + rank,
                     tla.make_layout(
                         tla.make_shape(length, 1),
                         tla.make_stride(_layout.world, 1),
@@ -382,100 +483,90 @@ def publish_routes(
                     tla_dist.params.MTERemoteCopyParams(compact=True),
                 )
             if offset % 8 != 0:
-                tla.set_flag(sent)
-                tla.wait_flag(sent)
+                tla.set_flag(events.put_done)
+                tla.wait_flag(events.put_done)
             offset += length
-        tla.set_flag(sent)
-        tla.wait_flag(sent)
+        tla.set_flag(events.put_done)
+        tla.wait_flag(events.put_done)
 
 
-@tla.jit
-def scan_step(values, lanes, shift):
-    indices = tla.max(lanes, shift) - shift
-    shifted = tla.gather(values, indices)
-    keep = tla.cmp(lanes, shift, "ge")
-    return values + tla.where(keep, shifted, tla.full(0, tla.Int32))
+@dataclass(frozen=True)
+class CountEvents:
+    count_loaded: Any
+    vector_done: Any
+    counts_ready: Any
+    prefix_computed: Any
+    prefix_written: Any
+    snapshot_reusable: Any
 
 
 @tla.jit
 def prepare_count_prefix(
-    counts: tla.Tensor,
+    route_counts: tla.Tensor,
     prefix_out: tla.Tensor,
     experts_out: tla.Tensor,
-    ready: tla.Tensor,
-    worker: tla.Int32,
-    epoch: tla.Int32,
+    count_ready: tla.Tensor,
     scratch: tla.Pointer,
+    worker,
+    epoch,
+    events: CountEvents,
     _layout: DispatchLayout,
 ) -> None:
-    """每个 worker 读取整张 count 表，把前缀和与专家行数写入自己的工作区行。
+    """每个 worker 等待所有路由计数匹配本轮 epoch，再写入自己的输出行。
 
-    Decode 按 [来源 rank, 本地专家] 排列，每个来源 rank 的起点按 32B 对齐。
-    Prefill 按 [本地专家, 来源 rank] 排列。每项为 (epoch << 24) | count，
-    零行数也必须匹配本轮 epoch。
+    prefix_out 保存按本地专家、来源 rank 排列的含当前项前缀和，累计值须小于 2^31。
+    experts_out 保存按本 rank 总容量 max_output 裁剪后各专家的行数。
 
-    prefix_out 保存含当前位置的 Int32 前缀和（累计值须小于 2^31）。
-    experts_out 保存按 max_output 裁剪后的行数。
-    调用方提供至少 count_scratch_bytes 的 UB，排空上阶段对 UB 和复用事件的操作，并清零 ready[worker, 0]。
+    调用前须清零 count_ready[worker, 0]，提供至少 _layout.count_scratch_bytes 字节的 UB，
+    并等待上阶段对该 UB 和复用事件的操作完成。
     """
     count_ptr = tla.recast_ptr(scratch, dtype=tla.Int32)
     expert_ptr = count_ptr + _layout.prefix_bytes // 4
-    status_ptr = expert_ptr + _layout.expert_count_bytes // 4
-
+    stale_count_ptr = expert_ptr + _layout.expert_count_bytes // 4
     count_ub = tla.make_tensor(
         count_ptr,
-        tla.make_layout(tla.make_shape(_layout.count_buffer_bytes // 4), tla.make_stride(1)),
+        tla.make_layout(tla.make_shape(_layout.prefix_elements), tla.make_stride(1)),
+    )
+    count_ub_padded = tla.make_tensor(
+        count_ptr,
+        tla.make_layout(tla.make_shape(_layout.prefix_bytes // 4), tla.make_stride(1)),
     )
     # Gather 以整张前缀表的起点为基准，使用 64 元素的寄存器宽度。
     prefix_base = tla.make_tensor(count_ptr, tla.make_layout(tla.make_shape(64), tla.make_stride(1)))
     expert_ub = tla.make_tensor(
         expert_ptr,
+        tla.make_layout(tla.make_shape(_layout.experts_per_rank), tla.make_stride(1)),
+    )
+    expert_ub_padded = tla.make_tensor(
+        expert_ptr,
         tla.make_layout(tla.make_shape(_layout.expert_count_bytes // 4), tla.make_stride(1)),
     )
-    # status[0] 将 SIMD 归约得到的失配数传给标量轮询。
-    status = tla.make_tensor(
-        status_ptr,
-        tla.make_layout(tla.make_shape(64), tla.make_stride(1)),
+    # stale_count_ub[0] 将 SIMD 归约得到的失配数传给标量轮询。
+    status_words = COUNT_STATUS_BYTES // 4
+    stale_count_ub = tla.make_tensor(
+        stale_count_ptr,
+        tla.make_layout(tla.make_shape(status_words), tla.make_stride(1)),
     )
-    # DMA 只搬运有效项，跳过对齐填充。
-    count_dma = tla.make_tensor(
-        count_ptr,
-        tla.make_layout(
-            tla.make_shape(1, _layout.prefix_elements),
-            tla.make_stride(_layout.count_buffer_bytes // 4, 1),
-            layoutTag=tla.arch.RowMajor,
-        ),
-    )
-    loaded = tla.flag("count_loaded", tla.pipes.MTE2, tla.pipes.VECTOR, id=2)
-    checked = tla.flag("count_checked", tla.pipes.VECTOR, tla.pipes.SCALAR, id=2)
-    fixed = tla.flag("count_fixed", tla.pipes.SCALAR, tla.pipes.VECTOR, id=2)
-    computed = tla.flag("count_computed", tla.pipes.VECTOR, tla.pipes.MTE3, id=2)
-    written = tla.flag("count_written", tla.pipes.MTE3, tla.pipes.SCALAR, id=2)
 
     if tla.const_expr(_layout.decode):
         # Decode 重读整张快照，SIMD 同时校验 epoch 并转为专家优先。
         wire_words = _layout.world * _layout.count_rank_stride
         wire_layout = tla.make_layout(
-            tla.make_shape(1, wire_words),
-            tla.make_stride(wire_words, 1),
+            tla.make_shape(wire_words),
+            tla.make_stride(1),
             layoutTag=tla.arch.RowMajor,
         )
-        wire = tla.make_tensor(status_ptr + 64, wire_layout)
-        wire_src = tla.make_tensor(counts.ptr, wire_layout)
+        wire = tla.make_tensor(stale_count_ptr + status_words, wire_layout)
+        wire_src = tla.make_tensor(route_counts.ptr, wire_layout)
         stale_count = tla.Int32(1)
-        reusable = tla.flag("count_snapshot_reusable", tla.pipes.VECTOR, tla.pipes.MTE2, id=2)
         while stale_count != 0:
             tla.copy(wire, wire_src)
-            tla.set_flag(loaded)
-            tla.wait_flag(loaded)
+            tla.set_flag(events.count_loaded)
+            tla.wait_flag(events.count_loaded)
             with tla.vec.func(mode="simd"):
                 lanes = tla.arange(dtype=tla.Int32)
                 stale_lanes = tla.full(0, tla.Int32)
                 all_lanes = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.Int32)
-                wire_flat = tla.make_tensor(
-                    wire.ptr,
-                    tla.make_layout(tla.make_shape(wire_words), tla.make_stride(1)),
-                )
                 for chunk in tla.range(0, (_layout.prefix_elements + 63) // 64, 1):
                     active, _ = tla.update_mask(_layout.prefix_elements - chunk * 64, tla.Int32)
                     index = lanes + chunk * 64
@@ -489,93 +580,102 @@ def prepare_count_prefix(
                         expert = (values * tla.Float32(1.0 / _layout.world)).to(tla.Int32, floor)
                     slots = (index - expert * _layout.world) * _layout.count_rank_stride + expert
                     words = tla.gather(
-                        tla.tile_view(wire_flat, tla.make_shape(64), tla.make_coord(0)),
+                        tla.tile_view(wire, tla.make_shape(64), tla.make_coord(0)),
                         slots,
                         mask=active,
                     )
-                    epochs = tla.bitwise_and(tla.shift_right(words, 24), tla.full(255, tla.Int32))
+                    epochs = tla.bitwise_and(
+                        tla.shift_right(words, ROUTE_COUNT_BITS), tla.full(ROUTE_EPOCH_MASK, tla.Int32)
+                    )
                     stale = tla.cmp(epochs, epoch, "ne", mask=active)
                     stale_lanes = stale_lanes + tla.where(stale, tla.full(1, tla.Int32), tla.full(0, tla.Int32))
-                    tla.tile_view(count_ub, tla.make_shape(64), tla.make_coord(chunk)).store(
-                        tla.bitwise_and(words, tla.full(0xFFFFFF, tla.Int32)),
+                    tla.tile_view(count_ub_padded, tla.make_shape(64), tla.make_coord(chunk)).store(
+                        tla.bitwise_and(words, tla.full(ROUTE_COUNT_MASK, tla.Int32)),
                         mask=active,
                     )
-                status.store(
+                stale_count_ub.store(
                     stale_lanes.reduce(tla.ReductionOp.ADD, mask=all_lanes),
                     tla.params.NormalStoreParams(store_dist=tla.params.StoreDist.DIST_FIRST_ELEMENT_B32),
                 )
             # VECTOR 读完快照后，下一轮 DMA 才能覆盖它。
-            tla.set_flag(reusable)
-            tla.wait_flag(reusable)
-            tla.set_flag(checked)
-            tla.wait_flag(checked)
-            stale_count = status[0]
+            tla.set_flag(events.snapshot_reusable)
+            tla.wait_flag(events.snapshot_reusable)
+            tla.set_flag(events.vector_done)
+            tla.wait_flag(events.vector_done)
+            stale_count = stale_count_ub[0]
             if stale_count != 0:
                 protocol.poll_backoff()
     else:
         # Prefill 先批量检查一次快照。
         count_src = tla.make_tensor(
-            counts.ptr,
+            route_counts.ptr,
             tla.make_layout(
-                tla.make_shape(1, _layout.prefix_elements),
-                tla.make_stride(_layout.prefix_stride, 1),
+                tla.make_shape(_layout.prefix_elements),
+                tla.make_stride(1),
                 layoutTag=tla.arch.RowMajor,
             ),
         )
-        tla.copy(count_dma, count_src)
-        tla.set_flag(loaded)
-        tla.wait_flag(loaded)
+        tla.copy(count_ub, count_src)
+        tla.set_flag(events.count_loaded)
+        tla.wait_flag(events.count_loaded)
         with tla.vec.func(mode="simd"):
             stale_lanes = tla.full(0, tla.Int32)
             all_lanes = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.Int32)
-            for check_chunk in tla.range(0, (_layout.prefix_elements + 63) // 64, 1):
-                check_active, _ = tla.update_mask(min(64, _layout.prefix_elements - check_chunk * 64), tla.Int32)
-                check_tile = tla.tile_view(count_ub, tla.make_shape(64), tla.make_coord(check_chunk))
+            for chunk in tla.range(0, (_layout.prefix_elements + 63) // 64, 1):
+                active, _ = tla.update_mask(min(64, _layout.prefix_elements - chunk * 64), tla.Int32)
+                check_tile = tla.tile_view(count_ub_padded, tla.make_shape(64), tla.make_coord(chunk))
                 words = check_tile.load()
-                epochs = tla.bitwise_and(tla.shift_right(words, 24), tla.full(255, tla.Int32))
-                stale = tla.cmp(epochs, epoch, "ne", mask=check_active)
+                epochs = tla.bitwise_and(
+                    tla.shift_right(words, ROUTE_COUNT_BITS), tla.full(ROUTE_EPOCH_MASK, tla.Int32)
+                )
+                stale = tla.cmp(epochs, epoch, "ne", mask=active)
                 stale_lanes = stale_lanes + tla.where(stale, tla.full(1, tla.Int32), tla.full(0, tla.Int32))
                 check_tile.store(
-                    tla.bitwise_and(words, tla.full(0xFFFFFF, tla.Int32)),
-                    mask=check_active,
+                    tla.bitwise_and(words, tla.full(ROUTE_COUNT_MASK, tla.Int32)),
+                    mask=active,
                 )
-            status.store(
+            stale_count_ub.store(
                 stale_lanes.reduce(tla.ReductionOp.ADD, mask=all_lanes),
                 tla.params.NormalStoreParams(store_dist=tla.params.StoreDist.DIST_FIRST_ELEMENT_B32),
             )
-        tla.set_flag(checked)
-        tla.wait_flag(checked)
-        stale_count = status[0]
+        tla.set_flag(events.vector_done)
+        tla.wait_flag(events.vector_done)
+        stale_count = stale_count_ub[0]
         if stale_count != 0:
             # UB 快照已去掉 epoch，从 GM 逐槽 bypass 轮询并修补。
             for slot in tla.range(0, _layout.prefix_elements, 1):
-                slot_ptr = counts.ptr_with_coord + slot
+                slot_ptr = route_counts.ptr_with_coord + slot
                 word = tla.arch.load_bypass_dcache(slot_ptr)
-                while ((word >> 24) & 255) != epoch:
+                while ((word >> ROUTE_COUNT_BITS) & ROUTE_EPOCH_MASK) != epoch:
                     protocol.poll_backoff()
                     word = tla.arch.load_bypass_dcache(slot_ptr)
-                count_ub[slot] = word & 0xFFFFFF
+                count_ub_padded[slot] = word & ROUTE_COUNT_MASK
     # 等标量修补完成，再启动向量扫描。
-    tla.set_flag(fixed)
-    tla.wait_flag(fixed)
+    tla.set_flag(events.counts_ready)
+    tla.wait_flag(events.counts_ready)
 
     with tla.vec.func(mode="simd"):
         lanes = tla.arange(dtype=tla.Int32)
+        # 按 [本地专家, 来源 rank] 顺序计算整张计数表含当前位置的前缀和。
         carry = tla.full(0, tla.Int32)
         for scan_chunk in tla.range(0, (_layout.prefix_elements + 63) // 64, 1):
-            valid = min(64, _layout.prefix_elements - scan_chunk * 64)
-            scan_active, _ = tla.update_mask(valid, tla.Int32)
-            scan_tile = tla.tile_view(count_ub, tla.make_shape(64), tla.make_coord(scan_chunk))
+            scan_valid = min(64, _layout.prefix_elements - scan_chunk * 64)
+            scan_active, _ = tla.update_mask(scan_valid, tla.Int32)
+            scan_tile = tla.tile_view(count_ub_padded, tla.make_shape(64), tla.make_coord(scan_chunk))
             values = scan_tile.load()
             for scan_stage in tla.range(0, 6, 1):
                 shift = tla.Int32(1) << scan_stage
-                if shift < valid:
-                    values = scan_step(values, lanes, shift)
+                if shift < scan_valid:
+                    indices = tla.max(lanes, shift) - shift
+                    shifted = tla.gather(values, indices)
+                    keep = tla.cmp(lanes, shift, "ge")
+                    values = values + tla.where(keep, shifted, tla.full(0, tla.Int32))
             values = carry + values
             scan_tile.store(values, mask=scan_active)
             # 将最后一个有效前缀值广播为下一块的向量 carry。
-            carry = tla.gather(values, (tla.full(0, tla.Int32) + (valid - 1)))
+            carry = tla.gather(values, (tla.full(0, tla.Int32) + (scan_valid - 1)))
         tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
+        # 用 max_output 裁剪相邻专家的累计结束位置，再相减得到每个专家的有效行数。
         previous_vector_end = tla.full(0, tla.Int32)
         first_lane = tla.cmp(lanes, tla.full(0, tla.Int32), "eq")
         for expert_chunk in tla.range(0, (_layout.experts_per_rank + 63) // 64, 1):
@@ -588,41 +688,33 @@ def prepare_count_prefix(
             expert_values = tla.min(ends, tla.full(_layout.max_output, tla.Int32)) - tla.min(
                 previous, tla.full(_layout.max_output, tla.Int32)
             )
-            tla.tile_view(expert_ub, tla.make_shape(64), tla.make_coord(expert_chunk)).store(
+            tla.tile_view(expert_ub_padded, tla.make_shape(64), tla.make_coord(expert_chunk)).store(
                 expert_values, mask=expert_active
             )
             previous_vector_end = tla.gather(ends, (tla.full(0, tla.Int32) + (expert_valid - 1)))
-    tla.set_flag(checked)
-    tla.wait_flag(checked)
-    tla.set_flag(computed)
-    tla.wait_flag(computed)
+    tla.set_flag(events.vector_done)
+    tla.wait_flag(events.vector_done)
+    tla.set_flag(events.prefix_computed)
+    tla.wait_flag(events.prefix_computed)
     prefix_dst = tla.make_tensor(
         prefix_out.ptr + worker * _layout.prefix_stride,
         tla.make_layout(
-            tla.make_shape(1, _layout.prefix_elements),
-            tla.make_stride(_layout.prefix_stride, 1),
+            tla.make_shape(_layout.prefix_elements),
+            tla.make_stride(1),
             layoutTag=tla.arch.RowMajor,
         ),
     )
     expert_dst = tla.make_tensor(
         experts_out.ptr + worker * _layout.expert_stride,
         tla.make_layout(
-            tla.make_shape(1, _layout.experts_per_rank),
-            tla.make_stride(_layout.expert_stride, 1),
+            tla.make_shape(_layout.experts_per_rank),
+            tla.make_stride(1),
             layoutTag=tla.arch.RowMajor,
         ),
     )
-    expert_dma = tla.make_tensor(
-        expert_ptr,
-        tla.make_layout(
-            tla.make_shape(1, _layout.experts_per_rank),
-            tla.make_stride(_layout.expert_count_bytes // 4, 1),
-            layoutTag=tla.arch.RowMajor,
-        ),
-    )
-    tla.copy(prefix_dst, count_dma)
-    tla.copy(expert_dst, expert_dma)
-    # 通过 MTE3→SCALAR 事件等两份写回完成，再用 bypass store 发布 ready。
-    tla.set_flag(written)
-    tla.wait_flag(written)
-    tla.arch.store_bypass_dcache(ready.ptr_with_coord + worker * _layout.ready_words, 1)
+    tla.copy(prefix_dst, count_ub)
+    tla.copy(expert_dst, expert_ub)
+    # 通过 MTE3→SCALAR 事件等两份写回完成，再用 bypass store 发布 count_ready。
+    tla.set_flag(events.prefix_written)
+    tla.wait_flag(events.prefix_written)
+    tla.arch.store_bypass_dcache(count_ready.ptr_with_coord + worker * _layout.ready_words, 1)

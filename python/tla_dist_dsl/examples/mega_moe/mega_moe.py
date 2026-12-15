@@ -11,11 +11,10 @@
 from __future__ import annotations
 
 import sys
-from dataclasses import replace
 from pathlib import Path
 
 if __package__ in (None, ""):
-    sys.path.append(str(Path(__file__).resolve().parents[2]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from catccos import tla_dist as tla_dist
 
@@ -23,25 +22,35 @@ from catccos import tla_dist as tla_dist
 from catlass import tla
 
 from examples.mega_moe import (
-    combine,
     communication,
     compute,
-    gmm,
+    events as moe_events,
     prepare,
     protocol,
-    weight_prologue,
+    schedule,
+    shared_experts,
+    unpermute,
 )
-from examples.mega_moe.constants import COMPILE_OPTIONS, UB_BYTES  # noqa: F401
+from examples.mega_moe.constants import (  # noqa: F401
+    COMPILE_OPTIONS,
+    GMM2_ISSUED_WORD,
+    L0_STAGE_BYTES,
+    L1_BYTES,
+    SHARED_ACTIVATION_DONE_WORD,
+    SHARED_GMM1_DONE_WORD,
+    SHARED_GMM2_DONE_WORD,
+    UB_BYTES,
+)
 from examples.mega_moe.layouts import FusedLayout
 
 
 @tla.kernel
 def mega_moe(
-    x_bytes: tla.Tensor,
+    data_bytes: tla.Tensor,
     scale_bytes: tla.Tensor,
     topk_ids: tla.Tensor,
     packed: tla.Tensor,
-    counts: tla.Tensor,
+    route_counts: tla.Tensor,
     expert_counts: tla.Tensor,
     routes: tla.Tensor,
     prefix: tla.Tensor,
@@ -53,7 +62,7 @@ def mega_moe(
     weights: tla.Tensor,
     weight_scales: tla.Tensor,
     gate_up: tla.Tensor,
-    gmm1_ready: tla.Tensor,
+    gmm_issued_counts: tla.Tensor,
     activation: tla.Tensor,
     activation_ready: tla.Tensor,
     weight2: tla.Tensor,
@@ -69,61 +78,42 @@ def mega_moe(
     rank_sync: tla.Tensor,
     rank: tla.Int32,
     _layout: FusedLayout,
+    shared_tensors: shared_experts.SharedExpertTensors | None,
 ):
-    """AIC/AIV0 按 wave 交错计算，AIV1 独立进行就绪优先级调度。
+    """AIC/AIV0 按 wave 协作，AIV1 按就绪优先级调度。
 
-    x_bytes 为 FP8 E4M3 原始字节，scale_bytes 为 E8M0 scale 输入。packed、routes、
-    counts、expanded、rank_sync 必须为 SHMEM 对称分配。首次使用前将
-    count 槽和 rank_sync 清零。同一布局重复 launch 时保留 rank_sync 和 count 槽。
-    内核自行重置 ready 计数以及裁剪输出时未写入的 expanded 槽。
-    block_num 是 AIC group 数，每组对应 AIC、AIV0、AIV1。
+    张量按 TENSOR_NAMES 传入，启动前调用 host.launcher.validate_launch_inputs。
+    gmm_issued_counts 对应工作区键 gmm1_ready。
+    topk_ids 为按 token、slot 展平的连续 Int32 张量。data_bytes 和 scale_bytes
+    分别存放 FP8 E4M3 和 E8M0 的 UInt8 字节。禁用共享专家时传入 shared_tensors=None。
+
+    packed、routes、route_counts、expanded 和 rank_sync 使用 SHMEM 对称分配。
+    首次启动前清零 route_counts 的有效槽，用 host.workspace.initialize_rank_sync 初始化
+    rank_sync。同一布局连续启动时复用这两个缓冲区。每个 block 含一个 AIC 和两个 AIV。
     """
-    l1_ptr = tla.allocate(512 * 1024, tla.Int8, tla.AddressSpace.l1, 512)
-    l0a_ptr = tla.allocate(2 * 256 * 128, tla.Float8E4M3FN, tla.AddressSpace.l0a, 1024)
-    l0b_ptr = tla.allocate(2 * 128 * 256, tla.Float8E4M3FN, tla.AddressSpace.l0b, 1024)
+    events = moe_events.init_mega_moe_events(_layout)
+    l1_ptr = tla.allocate(L1_BYTES, tla.Int8, tla.AddressSpace.l1, 512)
+    l0a_ptr = tla.allocate(2 * L0_STAGE_BYTES, tla.Float8E4M3FN, tla.AddressSpace.l0a, 1024)
+    l0b_ptr = tla.allocate(2 * L0_STAGE_BYTES, tla.Float8E4M3FN, tla.AddressSpace.l0b, 1024)
     l0c_ptr = tla.allocate(256 * 256, tla.Float32, tla.AddressSpace.l0c, 1024)
     ub_ptr = tla.allocate(UB_BYTES, tla.Int8, tla.AddressSpace.ub, 256)
-    # Prologue 结束后事件已排空，与最后的 Unpermute 分时复用 0..3。
-    events = weight_prologue.PrologueEvents(
-        tla.flag("w_input0", tla.pipes.VECTOR, tla.pipes.MTE2, id=0),
-        tla.flag("w_input1", tla.pipes.VECTOR, tla.pipes.MTE2, id=1),
-        tla.flag("w_input2", tla.pipes.VECTOR, tla.pipes.MTE2, id=2),
-        tla.flag("w_input3", tla.pipes.VECTOR, tla.pipes.MTE2, id=3),
-        tla.flag("w_output0", tla.pipes.MTE3, tla.pipes.VECTOR, id=0),
-        tla.flag("w_output1", tla.pipes.MTE3, tla.pipes.VECTOR, id=1),
-        tla.flag("w_output2", tla.pipes.MTE3, tla.pipes.VECTOR, id=2),
-        tla.flag("w_output3", tla.pipes.MTE3, tla.pipes.VECTOR, id=3),
-        tla.flag("w_loaded0", tla.pipes.MTE2, tla.pipes.VECTOR, id=0),
-        tla.flag("w_loaded1", tla.pipes.MTE2, tla.pipes.VECTOR, id=1),
-        tla.flag("w_loaded2", tla.pipes.MTE2, tla.pipes.VECTOR, id=2),
-        tla.flag("w_loaded3", tla.pipes.MTE2, tla.pipes.VECTOR, id=3),
-        tla.flag("w_computed0", tla.pipes.VECTOR, tla.pipes.MTE3, id=0),
-        tla.flag("w_computed1", tla.pipes.VECTOR, tla.pipes.MTE3, id=1),
-        tla.flag("w_computed2", tla.pipes.VECTOR, tla.pipes.MTE3, id=2),
-        tla.flag("w_computed3", tla.pipes.VECTOR, tla.pipes.MTE3, id=3),
-        tla.cross_flag("b_free0", mode=4),
-        tla.cross_flag("b_free1", mode=4),
-        tla.cross_flag("b_ready0", mode=4),
-        tla.cross_flag("b_ready1", mode=4),
-    )
-    cube = gmm.CubeEvents(
-        tla.flag("a_free0", tla.pipes.MTE1, tla.pipes.MTE2, id=0),
-        tla.flag("a_free1", tla.pipes.MTE1, tla.pipes.MTE2, id=1),
-        tla.flag("scale_free0", tla.pipes.MTE1, tla.pipes.MTE2, id=2),
-        tla.flag("scale_free1", tla.pipes.MTE1, tla.pipes.MTE2, id=3),
-        tla.flag("a_scale_loaded", tla.pipes.MTE2, tla.pipes.MTE1, id=0),
-        tla.flag("l0_free0", tla.pipes.CUBE, tla.pipes.MTE1, id=0),
-        tla.flag("l0_free1", tla.pipes.CUBE, tla.pipes.MTE1, id=1),
-        tla.flag("l0_loaded", tla.pipes.MTE1, tla.pipes.CUBE, id=0),
-        tla.flag("written", tla.pipes.FIX, tla.pipes.SCALAR, id=0),
-    )
-    arrived = tla.cross_flag("sync_aiv_arrived", mode=2)
-    all_aic = tla.cross_flag("sync_all_aic", mode=0)
-    release = tla.cross_flag("sync_aiv_release", mode=2)
-    all_aiv = tla.cross_flag("sync_all_aiv", mode=0)
 
+    if tla.const_expr(_layout.num_shared_experts > 0):
+        with tla.cube():
+            shared_experts.run_projection(
+                shared_tensors,
+                data_bytes,
+                scale_bytes,
+                l1_ptr,
+                l0a_ptr,
+                l0b_ptr,
+                l0c_ptr,
+                events.cube,
+                _layout,
+                second=False,
+            )
     with tla.vector():
-        # 让 FP8 量化和 BF16 转换分别使用各自指令的饱和模式。
+        # 量化和 BF16 转换各用指令指定的饱和模式。
         tla.arch.set_ctrl(tla.params.CTRLValue(saturation_strategy=tla.params.OverrideStrategy.USE_API))
         worker, workers = tla.arch.block_idx(), tla.arch.block_num()
         job = worker * 2 + tla.arch.sub_block_idx()
@@ -136,118 +126,85 @@ def mega_moe(
                 layoutTag=tla.arch.RowMajor,
             ),
         )
-        config = _layout.input_buffers
-        if job < config.extra_jobs:
-            prepare.initialize_input_scratch(ub_ptr, config.extra, "extra")
-            prepare.pack_tokens(
-                x_bytes,
-                scale_bytes,
-                packed_bytes,
-                ub_ptr + config.extra.pack_offset,
-                job,
-                workers * 2,
-                _layout.dispatch.pack,
-                "extra",
-            )
-            protocol.reset_ready(
-                count_ready,
-                dispatch_ready,
-                gmm1_ready,
-                activation_ready,
-                quant_ready,
-                gmm2_ready,
-                expanded,
-                ub_ptr,
-                job,
-                workers * 2,
-                _layout,
-                config.extra,
-                "extra",
-            )
-        else:
-            prepare.initialize_input_scratch(ub_ptr, config.base, "base")
-            prepare.pack_tokens(
-                x_bytes,
-                scale_bytes,
-                packed_bytes,
-                ub_ptr + config.base.pack_offset,
-                job,
-                workers * 2,
-                _layout.dispatch.pack,
-                "base",
-            )
-            protocol.reset_ready(
-                count_ready,
-                dispatch_ready,
-                gmm1_ready,
-                activation_ready,
-                quant_ready,
-                gmm2_ready,
-                expanded,
-                ub_ptr,
-                job,
-                workers * 2,
-                _layout,
-                config.base,
-                "base",
-            )
-        if tla.const_expr(_layout.decode):
-            # A PE can consume our counts immediately. Pack and any reset of
-            # the symmetric Combine receive rows must finish before publication.
-            protocol.sync_aiv(all_aiv)
-        if job < config.extra_jobs:
-            prepare.publish_routes(
-                topk_ids,
-                routes,
-                counts,
-                rank,
-                epoch,
-                ub_ptr,
-                job,
-                workers * 2,
-                _layout.dispatch,
-                config.extra,
-                "extra",
-            )
-        else:
-            prepare.publish_routes(
-                topk_ids,
-                routes,
-                counts,
-                rank,
-                epoch,
-                ub_ptr,
-                job,
-                workers * 2,
-                _layout.dispatch,
-                config.base,
-                "base",
-            )
-        if tla.const_expr(_layout.decode):
-            protocol.advance_input_epoch(rank_sync, job)
-        protocol.sync_mixed_aiv(arrived, release)
-        if tla.const_expr(not _layout.decode):
-            protocol.rank_handshake(rank_sync, rank, job, workers * 2, _layout.dispatch.world, all_aiv)
+        input_layout = (
+            _layout.input_config.extra if job < _layout.input_config.extra_jobs else _layout.input_config.base
+        )
+        prepare.initialize_input_scratch(ub_ptr, input_layout, events.input_initialized)
+        prepare.pack_tokens(
+            data_bytes,
+            scale_bytes,
+            packed_bytes,
+            ub_ptr + input_layout.pack_offset,
+            job,
+            workers * 2,
+            events.pack,
+            _layout.dispatch.pack,
+        )
+        prepare.reset_expanded_rows(
+            expanded,
+            ub_ptr,
+            job,
+            workers * 2,
+            events.reset,
+            _layout,
+            input_layout,
+        )
+        prepare.publish_routes(
+            topk_ids,
+            routes,
+            route_counts,
+            ub_ptr,
+            rank,
+            epoch,
+            job,
+            workers * 2,
+            events.route,
+            _layout.dispatch,
+            input_layout,
+        )
+        prepare.reset_ready_counters(
+            count_ready,
+            dispatch_ready,
+            gmm_issued_counts,
+            activation_ready,
+            quant_ready,
+            gmm2_ready,
+            ub_ptr,
+            job,
+            workers * 2,
+            events.reset,
+            _layout,
+            input_layout,
+        )
+        # 同步输入准备和计数器重置，再通知 AIC。
+        protocol.sync_aiv(events.all_aiv)
+        tla.cross_core_set_flag(events.aiv_arrived, tla.pipes.MTE3)
+        protocol.rank_handshake(rank_sync, rank, job, workers * 2, _layout.dispatch.world, events.all_aiv)
         if tla.arch.sub_block_idx() == 1:
-            epoch_word = tla.arch.load_bypass_dcache(rank_sync.ptr_with_coord + protocol.COUNTER_WORD_OFFSET)
+            epoch_count = tla.arch.load_bypass_dcache(rank_sync.ptr_with_coord + protocol.COUNTER_WORD_OFFSET)
             prepare.prepare_count_prefix(
-                counts,
+                route_counts,
                 prefix,
                 expert_counts,
                 count_ready,
+                ub_ptr + _layout.activation.scratch_bytes,
                 worker,
-                (epoch_word & 127) | 128,
-                ub_ptr,
+                (epoch_count & 127) | 128,
+                events.count,
                 _layout.dispatch,
             )
     with tla.cube():
-        protocol.sync_mixed_aic(arrived, all_aic, release)
+        tla.cross_core_wait_flag(events.aiv_arrived, tla.pipes.SCALAR)
+        if tla.const_expr(_layout.num_shared_experts > 0):
+            # 计数器重置后再登记共享 GMM1 完成。
+            tla.arch.atomic_add(count_ready.ptr + SHARED_GMM1_DONE_WORD, 1)
         worker, workers = tla.arch.block_idx(), tla.arch.block_num()
         ready_ptr = count_ready.ptr_with_coord + worker * _layout.dispatch.ready_words
         ready = tla.arch.load_bypass_dcache(ready_ptr)
         while ready != 1:
             protocol.poll_backoff()
             ready = tla.arch.load_bypass_dcache(ready_ptr)
+        schedule.refresh_expert_counts(expert_counts, worker, _layout.experts_per_rank)
         compute.run_waves(
             data,
             scales,
@@ -255,27 +212,45 @@ def mega_moe(
             weight_scales,
             gate_up,
             dispatch_ready,
-            gmm1_ready,
+            gmm_issued_counts,
             quant_data,
             quant_scales,
             weight2,
             weight_scales2,
             gmm2_output,
             quant_ready,
-            gmm2_ready,
-            prefix,
+            expert_counts,
             ub_ptr,
             l1_ptr,
             l0a_ptr,
             l0b_ptr,
             l0c_ptr,
-            events,
-            cube,
             worker,
             workers,
-            False,
+            events.cube,
+            None,
+            events.cube_vec0,
+            events.cube_vec1,
             _layout,
+            producer=False,
         )
+        if tla.const_expr(_layout.num_shared_experts > 0):
+            # 等待 AIV0 释放 L1 权重槽。
+            tla.cross_core_wait_flag(events.cube_vec0.l1b_ready[0], tla.pipes.SCALAR, aiv_id=0)
+            shared_experts.wait_stage_complete(count_ready, SHARED_ACTIVATION_DONE_WORD, workers)
+            shared_experts.run_projection(
+                shared_tensors,
+                shared_tensors.quant_data,
+                shared_tensors.quant_scales,
+                l1_ptr,
+                l0a_ptr,
+                l0b_ptr,
+                l0c_ptr,
+                events.cube,
+                _layout,
+                second=True,
+            )
+            tla.arch.atomic_add(count_ready.ptr + SHARED_GMM2_DONE_WORD, 1)
     with tla.vector():
         worker, workers = tla.arch.block_idx(), tla.arch.block_num()
         ready_ptr = count_ready.ptr_with_coord + worker * _layout.dispatch.ready_words
@@ -283,6 +258,7 @@ def mega_moe(
         while ready != 1:
             protocol.poll_backoff()
             ready = tla.arch.load_bypass_dcache(ready_ptr)
+        schedule.refresh_expert_counts(expert_counts, worker, _layout.experts_per_rank)
         if tla.arch.sub_block_idx() == 0:
             compute.run_waves(
                 data,
@@ -291,70 +267,93 @@ def mega_moe(
                 weight_scales,
                 gate_up,
                 dispatch_ready,
-                gmm1_ready,
+                gmm_issued_counts,
                 quant_data,
                 quant_scales,
                 weight2,
                 weight_scales2,
                 gmm2_output,
                 quant_ready,
-                gmm2_ready,
-                prefix,
+                expert_counts,
                 ub_ptr,
                 l1_ptr,
                 l0a_ptr,
                 l0b_ptr,
                 l0c_ptr,
-                events,
-                cube,
                 worker,
                 workers,
-                True,
+                events.cube,
+                events.vec0,
+                events.cube_vec0,
+                events.cube_vec1,
                 _layout,
+                producer=True,
             )
+            if tla.const_expr(_layout.num_shared_experts > 0):
+                tla.cross_core_set_flag(events.cube_vec0.l1b_ready[0], tla.pipes.MTE3, aiv_id=0)
         else:
-            communication.run_priority(
+            gmm2_issued_counts = tla.make_tensor(
+                gmm_issued_counts.ptr_with_coord + GMM2_ISSUED_WORD,
+                tla.make_layout(
+                    tla.make_shape(workers, 1),
+                    tla.make_stride(_layout.dispatch.ready_words, 1),
+                ),
+            )
+            communication.run_aiv1_priority(
                 packed,
                 routes,
-                prefix,
+                expert_counts,
                 data,
                 scales,
                 metadata,
                 dispatch_ready,
                 gate_up,
-                gmm1_ready,
+                gmm_issued_counts,
                 activation,
                 activation_ready,
                 quant_data,
                 quant_scales,
                 quant_ready,
                 gmm2_output,
+                gmm2_issued_counts,
                 gmm2_ready,
                 expanded,
                 ub_ptr,
                 rank,
                 worker,
                 workers,
-                _layout,
+                events.cube_vec1,
+                act_events=events.activation,
+                dispatch_events=events.dispatch,
+                combine_events=events.combine,
+                _layout=_layout,
+                shared_tensors=shared_tensors,
+                shared_done_count=count_ready,
             )
-        # 等所有 AIV 完成导出，再逐 PE 握手；握手结束时再次本地同步。
-        protocol.sync_aiv(all_aiv)
+        # 所有 AIV 完成 Combine 写回后再跨 rank 握手。
+        protocol.sync_aiv(events.all_aiv)
         protocol.rank_handshake(
             rank_sync,
             rank,
             worker * 2 + tla.arch.sub_block_idx(),
             workers * 2,
             _layout.dispatch.world,
-            all_aiv,
+            events.all_aiv,
         )
-        combine.unpermute(
+        shared_output = None
+        if tla.const_expr(_layout.num_shared_experts > 0):
+            shared_experts.wait_stage_complete(count_ready, SHARED_GMM2_DONE_WORD, workers)
+            shared_output = shared_tensors.result
+        unpermute.unpermute(
             expanded,
             topk_weights,
             output,
             ub_ptr,
             worker * 2 + tla.arch.sub_block_idx(),
             workers * 2,
+            events.unpermute,
             _layout.combine,
+            shared_output,
         )
 
 
@@ -372,11 +371,11 @@ _EXTRA_NAMES = (
     "rank_sync",
 )
 TENSOR_NAMES = (
-    "x_bytes",
+    "data_bytes",
     "scale_bytes",
     "topk_ids",
     "packed",
-    "counts",
+    "route_counts",
     "expert_counts",
     "routes",
     "prefix",
@@ -394,41 +393,7 @@ TENSOR_NAMES = (
 ) + _EXTRA_NAMES
 
 
-def _fake_args(layout=None, workers=3, epoch=0x80):
-    from examples.mega_moe.validation import backend as downstream
-    from examples.mega_moe.validation import frontend as upstream
-
-    layout = replace(layout or FusedLayout(), aiv_jobs=workers * 2)
-    upstream._validate_launch(workers, epoch)
-    first = dict(zip(upstream.TENSOR_NAMES, upstream._fake_args(layout, workers, epoch)))
-    second = dict(zip(downstream.TENSOR_NAMES, downstream._fake_args(layout, workers)))
-    first.update({name: second[name] for name in _EXTRA_NAMES if name in second})
-    first["weight2"] = second["weights"]
-    first["weight_scales2"] = second["weight_scales"]
-    first["rank_sync"] = tla.make_fake_tensor(
-        tla.Int32,
-        (protocol.sync_words(layout.aiv_jobs), 1),
-        (1, 1),
-        origin_shape=(protocol.sync_words(layout.aiv_jobs), 1),
-        coord=(0, 0),
-        layout_tag=tla.arch.RowMajor,
-    ).mark_layout_dynamic()
-    return (
-        *(first[name] for name in TENSOR_NAMES),
-        tla.Int32(0),
-        layout,
-    )
-
-
-def dump_tlair(layout=None, workers=3, epoch=0x80):
-    return mega_moe.dump_mlir(type_args=_fake_args(layout, workers, epoch))
-
-
-def main():
-    from examples.mega_moe.validation.runner import main as run_main
-
-    return run_main()
-
-
 if __name__ == "__main__":
+    from examples.mega_moe.validation.runner import main
+
     raise SystemExit(main())

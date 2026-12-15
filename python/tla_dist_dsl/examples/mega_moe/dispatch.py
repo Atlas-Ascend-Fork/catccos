@@ -19,7 +19,28 @@ from catccos import tla_dist
 from catlass import tla
 
 from examples.mega_moe import schedule
+from examples.mega_moe import protocol
+from examples.mega_moe.constants import GMM_TILE_M
 from examples.mega_moe.layouts import DispatchLayout
+
+
+@dataclass(frozen=True)
+class DispatchEvents:
+    ub_loaded: tuple[Any, ...]
+    ub_free: tuple[Any, ...]
+    gm_written: Any
+
+
+@tla.jit
+def begin_dispatch(events: DispatchEvents, _layout: DispatchLayout):
+    for slot in tla.range_constexpr(_layout.dispatch_buffer_count):
+        tla.set_flag(events.ub_free[slot])
+
+
+@tla.jit
+def end_dispatch(events: DispatchEvents, _layout: DispatchLayout):
+    for slot in tla.range_constexpr(_layout.dispatch_buffer_count):
+        tla.wait_flag(events.ub_free[slot])
 
 
 @tla.jit
@@ -98,77 +119,23 @@ def find_regular_pe_ordinal(br, be, er, ee, row, _layout: DispatchLayout):
     return ordinal
 
 
-@dataclass(frozen=True)
-class RingFlags:
-    f0: Any
-    f1: Any
-    f2: Any
-    f3: Any
-    f4: Any
-    f5: Any
-
-
-@dataclass(frozen=True)
-class DispatchEvents:
-    loaded: RingFlags  # MTE2→MTE3：token 可读
-    free: RingFlags  # MTE3→MTE2：record 槽可复用
-    meta_ready: RingFlags  # SCALAR→MTE3：metadata 可读
-    meta_free: RingFlags  # MTE3→SCALAR：metadata 槽可复用
-    indices_loaded: Any  # MTE2→SCALAR：索引可读
-    atomic_prepared: Any  # SCALAR→MTE3：原子加数就绪
-    atomic_done: Any  # MTE3→SCALAR：原子加数区可复用
-
-
-@tla.jit
-def wait_ring(slot, flags: RingFlags) -> None:
-    if slot == 0:
-        tla.wait_flag(flags.f0)
-    elif slot == 1:
-        tla.wait_flag(flags.f1)
-    elif slot == 2:
-        tla.wait_flag(flags.f2)
-    elif slot == 3:
-        tla.wait_flag(flags.f3)
-    elif slot == 4:
-        tla.wait_flag(flags.f4)
-    else:
-        tla.wait_flag(flags.f5)
-
-
-@tla.jit
-def set_ring(slot, flags: RingFlags) -> None:
-    if slot == 0:
-        tla.set_flag(flags.f0)
-    elif slot == 1:
-        tla.set_flag(flags.f1)
-    elif slot == 2:
-        tla.set_flag(flags.f2)
-    elif slot == 3:
-        tla.set_flag(flags.f3)
-    elif slot == 4:
-        tla.set_flag(flags.f4)
-    else:
-        tla.set_flag(flags.f5)
-
-
 @tla.jit
 def fetch_dispatch_token(
     packed: tla.Tensor,
+    metadata: tla.Tensor,
     record_ptr: tla.Pointer,
-    meta_ptr: tla.Pointer,
-    slot,
-    issued,
-    q,
+    ub_slot,
+    route_id,
+    row,
     pe,
     events: DispatchEvents,
     _layout: DispatchLayout,
 ) -> None:
-    """将 token 和 metadata 预取到环形槽。"""
-    if issued >= _layout.dispatch_buffer_count:
-        wait_ring(slot, events.free)
-    token = q // _layout.topk
+    """发起 token GET，并由 Scalar 直接写出 metadata。"""
+    protocol.wait_event(ub_slot, events.ub_free)
+    token = route_id // _layout.topk
     record = tla.make_tensor(
-        record_ptr + slot * (_layout.record_bytes // 4),
+        record_ptr + ub_slot * (_layout.record_bytes // 4),
         tla.make_layout(
             tla.make_shape(1, _layout.record_bytes // 4),
             tla.make_stride(_layout.record_bytes // 4, 1),
@@ -184,31 +151,25 @@ def fetch_dispatch_token(
         ),
     )
     tla_dist.get_nbi(record, source, pe, tla_dist.params.MTERemoteCopyParams())
-    set_ring(slot, events.loaded)
-    if issued >= _layout.dispatch_buffer_count:
-        wait_ring(slot, events.meta_free)
-    meta = tla.make_tensor(
-        meta_ptr + slot * 8,
-        tla.make_layout(tla.make_shape(8), tla.make_stride(1)),
-    )
-    meta[0], meta[1], meta[2] = pe, token, q % _layout.topk
-    set_ring(slot, events.meta_ready)
+    protocol.set_event(ub_slot, events.ub_loaded)
+    index = row.to(tla.Int64) * tla.Int64(8)
+    tla.arch.store_bypass_dcache(metadata.ptr_with_coord + index, pe)
+    tla.arch.store_bypass_dcache(metadata.ptr_with_coord + (index + tla.Int64(1)), token)
+    tla.arch.store_bypass_dcache(metadata.ptr_with_coord + (index + tla.Int64(2)), route_id % _layout.topk)
 
 
 @tla.jit
 def store_dispatch_token(
     data: tla.Tensor,
     scales: tla.Tensor,
-    metadata: tla.Tensor,
     record_ptr: tla.Pointer,
-    meta_ptr: tla.Pointer,
-    slot,
+    ub_slot,
     row,
     events: DispatchEvents,
     _layout: DispatchLayout,
 ) -> None:
-    """按全局输出行写出 token 和 metadata。"""
-    byte_ptr = tla.recast_ptr(record_ptr + slot * (_layout.record_bytes // 4), dtype=tla.UInt8)
+    """按全局输出行写出 token 和 ScaleA。"""
+    byte_ptr = tla.recast_ptr(record_ptr + ub_slot * (_layout.record_bytes // 4), dtype=tla.UInt8)
     token_ub = tla.make_tensor(
         byte_ptr,
         tla.make_layout(
@@ -225,11 +186,7 @@ def store_dispatch_token(
             layoutTag=tla.arch.RowMajor,
         ),
     )
-    meta_ub = tla.make_tensor(
-        meta_ptr + slot * 8,
-        tla.make_layout(tla.make_shape(1, 8), tla.make_stride(8, 1), layoutTag=tla.arch.RowMajor),
-    )
-    wait_ring(slot, events.loaded)
+    protocol.wait_event(ub_slot, events.ub_loaded)
     tla.copy(
         tla.tile_view(data, tla.make_shape(1, _layout.hidden), tla.make_coord(row, 0)),
         token_ub,
@@ -242,91 +199,11 @@ def store_dispatch_token(
         ),
         scale_ub,
     )
-    # 两次 MTE3 搬运完成后即可归还 record 槽，让 MTE2 开始下一轮 GET。
-    # metadata 位于独立的 UB 槽，不应延迟 record 槽的释放。
-    set_ring(slot, events.free)
-    wait_ring(slot, events.meta_ready)
-    tla.copy(tla.tile_view(metadata, tla.make_shape(1, 8), tla.make_coord(row, 0)), meta_ub)
-    # metadata 槽仍须等自己的 DMA 完成，才能交还给 SCALAR 改写。
-    set_ring(slot, events.meta_free)
+    protocol.set_event(ub_slot, events.ub_free)
 
 
 @tla.jit
-def append_dispatch_segment(segments, index, pe, row, offset, rows):
-    """在标量中追加 PE 段描述，最多六项。"""
-    s0, s1, s2, s3, s4, s5 = segments
-    if index == 0:
-        s0 = (pe, row, offset, rows)
-    elif index == 1:
-        s1 = (pe, row, offset, rows)
-    elif index == 2:
-        s2 = (pe, row, offset, rows)
-    elif index == 3:
-        s3 = (pe, row, offset, rows)
-    elif index == 4:
-        s4 = (pe, row, offset, rows)
-    else:
-        s5 = (pe, row, offset, rows)
-    return s0, s1, s2, s3, s4, s5
-
-
-@tla.jit
-def flush_dispatch_route_batch(
-    packed: tla.Tensor,
-    data: tla.Tensor,
-    scales: tla.Tensor,
-    metadata: tla.Tensor,
-    indices: tla.Tensor,
-    segments,
-    record_ptr: tla.Pointer,
-    meta_ptr: tla.Pointer,
-    count,
-    issued,
-    pending_row,
-    events: DispatchEvents,
-    _layout: DispatchLayout,
-):
-    """每批等待一次索引 DMA，跨 PE 段复用 token ring。"""
-    if count > 0:
-        tla.set_flag(events.indices_loaded)
-        tla.wait_flag(events.indices_loaded)
-        for segment in tla.range_constexpr(6):
-            if segment < count:
-                pe, dst_row, offset, rows = segments[segment]
-                for index in tla.range(0, rows, 1):
-                    slot = issued % _layout.dispatch_buffer_count
-                    q = indices[offset + index]
-                    # 先发起下一次 GET，再写出上一条。
-                    fetch_dispatch_token(
-                        packed,
-                        record_ptr,
-                        meta_ptr,
-                        slot,
-                        issued,
-                        q,
-                        pe,
-                        events,
-                        _layout,
-                    )
-                    if pending_row >= 0:
-                        store_dispatch_token(
-                            data,
-                            scales,
-                            metadata,
-                            record_ptr,
-                            meta_ptr,
-                            (issued - 1) % _layout.dispatch_buffer_count,
-                            pending_row,
-                            events,
-                            _layout,
-                        )
-                    pending_row = dst_row + index
-                    issued += 1
-    return issued, pending_row
-
-
-@tla.jit
-def decode_dispatch_start(prefix, expert, base, owned_begin, _layout: DispatchLayout):
+def decode_dispatch_start(prefix: tla.Tensor, expert, base, owned_begin, _layout: DispatchLayout):
     rank_begin = expert * _layout.world
     left, right = tla.Int32(0), tla.Int32(_layout.world)
     while left < right:
@@ -343,7 +220,7 @@ def decode_dispatch_start(prefix, expert, base, owned_begin, _layout: DispatchLa
 
 @tla.jit
 def prefill_dispatch_start(
-    prefix,
+    prefix: tla.Tensor,
     expert,
     begin,
     end,
@@ -375,7 +252,7 @@ def prefill_dispatch_start(
 
 @tla.jit
 def dispatch_start(
-    prefix,
+    prefix: tla.Tensor,
     expert,
     base,
     begin,
@@ -403,7 +280,8 @@ def dispatch_expert_slice_scratch(
     data: tla.Tensor,
     scales: tla.Tensor,
     metadata: tla.Tensor,
-    ready: tla.Tensor,
+    dispatch_ready: tla.Tensor,
+    scratch: tla.Pointer,
     rank,
     worker,
     workers,
@@ -415,61 +293,11 @@ def dispatch_expert_slice_scratch(
     total,
     minimum,
     maximum,
-    scratch: tla.Pointer,
+    events: DispatchEvents,
     _layout: DispatchLayout,
 ) -> None:
-    """按 PE 配额分配切片，用 2～6 槽 ring 搬运 token。"""
-    # UB：路由索引 → token ring → 原子加数 → metadata ring。
-
-    route_ptr = tla.recast_ptr(scratch, dtype=tla.Int32)
-    record_ptr = tla.recast_ptr(scratch + _layout.route_items_per_batch * 4, dtype=tla.Int32)
-    atomic_ptr = record_ptr + _layout.dispatch_buffer_count * (_layout.record_bytes // 4)
-    meta_ptr = atomic_ptr + _layout.expert_count_bytes // 4
-    indices = tla.make_tensor(
-        route_ptr,
-        tla.make_layout(tla.make_shape(_layout.route_items_per_batch), tla.make_stride(1)),
-    )
-    empty_segment = (tla.Int32(0), tla.Int32(0), tla.Int32(0), tla.Int32(0))
-    segments = (empty_segment,) * 6
-    atomic_value = tla.make_tensor(atomic_ptr, tla.make_layout(tla.make_shape(8), tla.make_stride(1)))
-    events = DispatchEvents(
-        RingFlags(
-            tla.flag("dispatch_loaded0", tla.pipes.MTE2, tla.pipes.MTE3, id=0),
-            tla.flag("dispatch_loaded1", tla.pipes.MTE2, tla.pipes.MTE3, id=1),
-            tla.flag("dispatch_loaded2", tla.pipes.MTE2, tla.pipes.MTE3, id=2),
-            tla.flag("dispatch_loaded3", tla.pipes.MTE2, tla.pipes.MTE3, id=3),
-            tla.flag("dispatch_loaded4", tla.pipes.MTE2, tla.pipes.MTE3, id=4),
-            tla.flag("dispatch_loaded5", tla.pipes.MTE2, tla.pipes.MTE3, id=5),
-        ),
-        RingFlags(
-            tla.flag("dispatch_free0", tla.pipes.MTE3, tla.pipes.MTE2, id=0),
-            tla.flag("dispatch_free1", tla.pipes.MTE3, tla.pipes.MTE2, id=1),
-            tla.flag("dispatch_free2", tla.pipes.MTE3, tla.pipes.MTE2, id=2),
-            tla.flag("dispatch_free3", tla.pipes.MTE3, tla.pipes.MTE2, id=3),
-            tla.flag("dispatch_free4", tla.pipes.MTE3, tla.pipes.MTE2, id=4),
-            tla.flag("dispatch_free5", tla.pipes.MTE3, tla.pipes.MTE2, id=5),
-        ),
-        RingFlags(
-            tla.flag("dispatch_meta_ready0", tla.pipes.SCALAR, tla.pipes.MTE3, id=0),
-            tla.flag("dispatch_meta_ready1", tla.pipes.SCALAR, tla.pipes.MTE3, id=1),
-            tla.flag("dispatch_meta_ready2", tla.pipes.SCALAR, tla.pipes.MTE3, id=2),
-            tla.flag("dispatch_meta_ready3", tla.pipes.SCALAR, tla.pipes.MTE3, id=3),
-            tla.flag("dispatch_meta_ready4", tla.pipes.SCALAR, tla.pipes.MTE3, id=4),
-            tla.flag("dispatch_meta_ready5", tla.pipes.SCALAR, tla.pipes.MTE3, id=5),
-        ),
-        RingFlags(
-            tla.flag("dispatch_meta_free0", tla.pipes.MTE3, tla.pipes.SCALAR, id=0),
-            tla.flag("dispatch_meta_free1", tla.pipes.MTE3, tla.pipes.SCALAR, id=1),
-            tla.flag("dispatch_meta_free2", tla.pipes.MTE3, tla.pipes.SCALAR, id=2),
-            tla.flag("dispatch_meta_free3", tla.pipes.MTE3, tla.pipes.SCALAR, id=3),
-            tla.flag("dispatch_meta_free4", tla.pipes.MTE3, tla.pipes.SCALAR, id=4),
-            tla.flag("dispatch_meta_free5", tla.pipes.MTE3, tla.pipes.SCALAR, id=5),
-        ),
-        tla.flag("dispatch_indices_loaded", tla.pipes.MTE2, tla.pipes.SCALAR, id=0),
-        tla.flag("dispatch_atomic_prepared", tla.pipes.SCALAR, tla.pipes.MTE3, id=6),
-        tla.flag("dispatch_atomic_done", tla.pipes.MTE3, tla.pipes.SCALAR, id=6),
-    )
-
+    """按 PE 配额搬运本 worker 的行，写回完成后发布就绪行数。"""
+    record_ptr = tla.recast_ptr(scratch, dtype=tla.Int32)
     owned_offset, owned_count = schedule.owned_rows(worker, workers, wave, base + begin, end - begin)
     # PE 配额仍按完整 slice 的 begin/end 计算，仅裁剪本 worker 的搬运行范围。
     owned_begin = begin + owned_offset
@@ -479,9 +307,8 @@ def dispatch_expert_slice_scratch(
         prefix, expert, base, begin, end, owned_begin, total, minimum, maximum, _layout
     )
 
-    issued, pending_row = tla.Int32(0), tla.Int32(-1)
-    # 每批最多六个 PE 段；batch_items 包含对齐 padding。
-    batch_count, batch_items = tla.Int32(0), tla.Int32(0)
+    ub_slot = tla.Int32(0)
+    pending_row, pending_slot = tla.Int32(-1), tla.Int32(0)
     while ordinal < _layout.world and destination < owned_end:
         pe = ordinal
         source_begin, source_end = tla.Int32(0), tla.Int32(0)
@@ -506,151 +333,54 @@ def dispatch_expert_slice_scratch(
         overlap_begin = max(destination, owned_begin)
         overlap_end = min(destination_end, owned_end)
         source_first = source_begin + overlap_begin - destination
-        consumed = tla.Int32(0)
-        while consumed < overlap_end - overlap_begin:
-            take = min(_layout.route_items_per_batch, overlap_end - overlap_begin - consumed)
-            padded = (take + 7) // 8 * 8
-            capacity = tla.Int32(_layout.route_items_per_batch)
-            if batch_count == 6 or batch_items + padded > capacity:
-                issued, pending_row = flush_dispatch_route_batch(
-                    packed,
+        source_offset = (expert * _layout.world + pe).to(tla.Int64) * tla.Int64(
+            _layout.slot_elements
+        ) + source_first.to(tla.Int64)
+        for index in tla.range(0, overlap_end - overlap_begin, 1):
+            row = base + overlap_begin + index
+            fetch_dispatch_token(
+                packed,
+                metadata,
+                record_ptr,
+                ub_slot,
+                tla.arch.load_bypass_dcache(routes.ptr_with_coord + (source_offset + index.to(tla.Int64))),
+                row,
+                pe,
+                events,
+                _layout,
+            )
+            if pending_row >= 0:
+                store_dispatch_token(
                     data,
                     scales,
-                    metadata,
-                    indices,
-                    segments,
                     record_ptr,
-                    meta_ptr,
-                    batch_count,
-                    issued,
+                    pending_slot,
                     pending_row,
                     events,
                     _layout,
                 )
-                batch_count, batch_items = tla.Int32(0), tla.Int32(0)
-            index_src = tla.make_tensor(
-                routes.ptr
-                + (expert * _layout.world + pe).to(tla.Int64) * tla.Int64(_layout.slot_elements)
-                + source_first.to(tla.Int64)
-                + consumed.to(tla.Int64),
-                tla.make_layout(
-                    tla.make_shape(1, take),
-                    tla.make_stride(_layout.slot_elements, 1),
-                    layoutTag=tla.arch.RowMajor,
-                ),
-            )
-            index_ub = tla.make_tensor(
-                route_ptr + batch_items,
-                tla.make_layout(
-                    tla.make_shape(1, take),
-                    tla.make_stride(_layout.route_items_per_batch, 1),
-                    layoutTag=tla.arch.RowMajor,
-                ),
-            )
-            tla.copy(index_ub, index_src)
-            segments = append_dispatch_segment(
-                segments,
-                batch_count,
-                pe,
-                base + overlap_begin + consumed,
-                batch_items,
-                take,
-            )
-            batch_count += 1
-            batch_items += padded
-            consumed += take
+            pending_row, pending_slot = row, ub_slot
+            ub_slot = (ub_slot + 1) % _layout.dispatch_buffer_count
         destination = destination_end
         ordinal += 1
 
-    issued, pending_row = flush_dispatch_route_batch(
-        packed,
-        data,
-        scales,
-        metadata,
-        indices,
-        segments,
-        record_ptr,
-        meta_ptr,
-        batch_count,
-        issued,
-        pending_row,
-        events,
-        _layout,
-    )
     if pending_row >= 0:
         store_dispatch_token(
             data,
             scales,
-            metadata,
             record_ptr,
-            meta_ptr,
-            (issued - 1) % _layout.dispatch_buffer_count,
+            pending_slot,
             pending_row,
             events,
             _layout,
         )
-    for slot in tla.range(0, min(issued, _layout.dispatch_buffer_count), 1):
-        # record 和 metadata 分别排空，两者完成后才能发布整行的到达计数。
-        wait_ring(slot, events.free)
-        wait_ring(slot, events.meta_free)
-
-    # 所有本核行写出后，才发布 M256 到达计数。
-    if owned_begin < owned_end:
-        first_tile = owned_begin // 256
-        last_tile = (owned_end - 1) // 256
-        for tile in tla.range(first_tile, last_tile + 1, 1):
-            atomic_value[0] = min(owned_end, (tile + 1) * 256) - max(owned_begin, tile * 256)
-            tla.set_flag(events.atomic_prepared)
-            tla.wait_flag(events.atomic_prepared)
-            dst = tla.make_tensor(
-                ready.ptr + expert * _layout.ready_stride + tile * _layout.ready_words,
-                tla.make_layout(
-                    tla.make_shape(1, 1),
-                    tla.make_stride(8, 1),
-                    layoutTag=tla.arch.RowMajor,
-                ),
+        tla.set_flag(events.gm_written)
+        tla.wait_flag(events.gm_written)
+        # 等待 token、ScaleA 和 metadata 的 GM 写入完成，再发布就绪行数。
+        tla.data_sync_barrier(tla.params.DsbTarget.GM)
+        for tile in tla.range(owned_begin // GMM_TILE_M, (owned_end - 1) // GMM_TILE_M + 1, 1):
+            ready_rows = min(owned_end, (tile + 1) * GMM_TILE_M) - max(owned_begin, tile * GMM_TILE_M)
+            tla.arch.atomic_add(
+                dispatch_ready.ptr + expert * _layout.ready_stride + tile * _layout.ready_words,
+                ready_rows,
             )
-            src = tla.make_tensor(
-                atomic_ptr,
-                tla.make_layout(
-                    tla.make_shape(1, 1),
-                    tla.make_stride(8, 1),
-                    layoutTag=tla.arch.RowMajor,
-                ),
-            )
-            tla.copy(
-                dst,
-                src,
-                tla.params.CopyUbToGmParams(atomic_mode=tla.params.AtomicMode.ADD),
-            )
-            tla.set_flag(events.atomic_done)
-            tla.wait_flag(events.atomic_done)
-
-
-@tla.jit
-def reload_dispatch_prefix(prefix: tla.Tensor, ub_ptr: tla.Pointer, worker, expert, _layout: DispatchLayout):
-    """加载专家及其前一项 prefix，起点按 32B 向下对齐。"""
-    start = max(0, expert * _layout.world - 1) // 8 * 8
-    length = (expert + 1) * _layout.world - start
-    ptr = tla.recast_ptr(ub_ptr, dtype=tla.Int32)
-    # 保留全局索引偏移，恢复后仍按 expert×world+PE 访问。
-    dst = tla.make_tensor(
-        ptr + start,
-        tla.make_layout(
-            tla.make_shape(1, length),
-            tla.make_stride(_layout.prefix_bytes // 4, 1),
-            layoutTag=tla.arch.RowMajor,
-        ),
-    )
-    src = tla.make_tensor(
-        prefix.ptr + worker.to(tla.Int64) * tla.Int64(_layout.prefix_stride) + start.to(tla.Int64),
-        tla.make_layout(
-            tla.make_shape(1, length),
-            tla.make_stride(_layout.prefix_stride, 1),
-            layoutTag=tla.arch.RowMajor,
-        ),
-    )
-    loaded = tla.flag("dispatch_prefix_loaded", tla.pipes.MTE2, tla.pipes.SCALAR, id=0)
-    tla.copy(dst, src)
-    tla.set_flag(loaded)
-    tla.wait_flag(loaded)

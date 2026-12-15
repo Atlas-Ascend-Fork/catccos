@@ -6,7 +6,7 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
-// RUN: %python %S/Inputs/generate_example_ir.py mega_moe/mega_moe.py > %t.mlir
+// RUN: %python -c "from examples.mega_moe.host.offline import dump_tlair; from examples.mega_moe.mega_moe import mega_moe; print(dump_tlair(mega_moe))" > %t.mlir
 // RUN: %python -c "from pathlib import Path; p = Path(r'%t.mlir'); s = p.read_text(); p.write_text(s.replace('module {', 'module attributes {tla.ub_reserve_released} {', 1) if s.startswith('module {') else s.replace('\n}) : () -> ()', '\n}) {tla.ub_reserve_released} : () -> ()', 1))"
 // RUN: %tla_dist_compile %t.mlir -o - | %filecheck %s --implicit-check-not=tla_dist.
 

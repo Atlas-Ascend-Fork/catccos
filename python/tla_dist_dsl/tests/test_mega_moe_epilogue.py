@@ -14,20 +14,17 @@ import sys
 from pathlib import Path
 
 if __package__ in (None, ""):
-    sys.path.append(str(Path(__file__).resolve().parents[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
 from catlass import tla
 
 import catccos  # noqa: F401
-from examples.mega_moe.activation import (
-    mx_quant_buffers,
-    quantize_ub,
-    store_mx_scales,
-)
+from examples.mega_moe.activation import quantize_ub
+from examples.mega_moe.constants import COMPILE_OPTIONS
+from examples.mega_moe.host.tensor_utils import create_tla_tensor
 from examples.mega_moe.layouts import ActivationLayout
-from examples.mega_moe.validation import frontend as upstream
-from examples.mega_moe.validation.combine_reference import quantize_activation
+from examples.mega_moe.validation.combine_reference import reference_quantize_mxfp8
 
 SCALE_COLUMN = 4
 
@@ -46,7 +43,16 @@ def quant_probe(
     with tla.vector():
         tla.arch.set_ctrl(tla.params.CTRLValue(saturation_strategy=tla.params.OverrideStrategy.USE_API))
         if tla.arch.sub_block_idx() == 0:
-            act, out, sf, maximum, inverse = mx_quant_buffers(ub, layout)
+            payload = tla.make_layout(tla.make_shape(layout.tile_elements), tla.make_stride(1))
+            groups = tla.make_layout(tla.make_shape(layout.scale_groups), tla.make_stride(1))
+            act = tla.make_tensor(tla.recast_ptr(ub, dtype=tla.BFloat16), payload)
+            out = tla.make_tensor(tla.recast_ptr(ub + layout.quant_offset, dtype=tla.UInt8), payload)
+            sf = tla.make_tensor(
+                tla.recast_ptr(ub + layout.scale_offset, dtype=tla.UInt16),
+                tla.make_layout(tla.make_shape(layout.scale_groups // 2), tla.make_stride(1)),
+            )
+            maximum = tla.make_tensor(tla.recast_ptr(ub + layout.max_exp_offset, dtype=tla.UInt16), groups)
+            inverse = tla.make_tensor(tla.recast_ptr(ub + layout.reciprocal_offset, dtype=tla.UInt16), groups)
             act_rows = tla.make_tensor(
                 act.ptr,
                 tla.make_layout(
@@ -75,12 +81,18 @@ def quant_probe(
                 tla.get_tile(output, tla.make_coord(0, 0), tla.make_shape(rows, columns)),
                 out_rows,
             )
-            store_mx_scales(
-                scales.ptr + SCALE_COLUMN,
-                tla.recast_ptr(sf.ptr, dtype=tla.UInt8),
-                rows,
-                columns // 32,
-                scale_stride,
+            scale_columns = columns // 32
+            scale_shape = tla.make_shape(rows, scale_columns)
+            scale_ub_layout = tla.make_layout(
+                scale_shape, tla.make_stride(scale_columns, 1), layoutTag=tla.arch.RowMajor
+            )
+            scale_gm_layout = tla.make_layout(
+                scale_shape, tla.make_stride(scale_stride, 1), layoutTag=tla.arch.RowMajor
+            )
+            tla.copy(
+                tla.make_tensor(scales.ptr + SCALE_COLUMN, scale_gm_layout),
+                tla.make_tensor(tla.recast_ptr(sf.ptr, dtype=tla.UInt8), scale_ub_layout),
+                tla.params.CopyUbToGmParams(compact=True),
             )
 
 
@@ -123,13 +135,13 @@ def _run_probe(device):
 
         out = torch.full((rows + 3, width), 0xA5, dtype=torch.uint8).npu()
         scales = torch.full((rows + 3, scale_stride), 0xA5, dtype=torch.uint8).npu()
-        views = [upstream._to_tla(x) for x in (inp_npu, out, scales)]
+        views = [create_tla_tensor(x) for x in (inp_npu, out, scales)]
         args = (*views, tla.Int32(rows), tla.Int32(width))
         artifact = tla.compile(
             quant_probe,
             *args,
             scale_stride,
-            **upstream.COMPILE_OPTIONS,
+            **COMPILE_OPTIONS,
         )
         artifact(*args, block_num=1)
         torch.npu.synchronize()
@@ -139,7 +151,7 @@ def _run_probe(device):
         assert (sf[:rows, :SCALE_COLUMN] == 0xA5).all()
         assert (sf[:rows, scale_end:] == 0xA5).all()
         actual, sf = actual[:rows], sf[:rows, SCALE_COLUMN:scale_end]
-        gold_data, gold_sf = quantize_activation(inp)
+        gold_data, gold_sf = reference_quantize_mxfp8(inp)
         assert torch.equal(actual, gold_data), (
             f"data mismatch rows={rows} width={width}: {(actual != gold_data).nonzero()[:10]}"
         )
