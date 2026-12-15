@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -38,17 +39,6 @@ def test_top_level_build_is_opt_in() -> None:
     top_level = (ROOT.parents[1] / "CMakeLists.txt").read_text(encoding="utf-8")
     assert "option(CATCCOS_ENABLE_TLA_DIST_DSL" in top_level
     assert "if(CATCCOS_ENABLE_TLA_DIST_DSL)" in top_level
-
-
-def test_mixed_shmem_helpers_preserve_plain_c_abi_codegen() -> None:
-    source = _text("csrc/mlir/bc/CMakeLists.txt")
-    mixed_options = source.split('if(core_type STREQUAL "mix_aiv")', 1)[1]
-    mixed_options = mixed_options.split("elseif", 1)[0]
-    options = "\n".join(line for line in mixed_options.splitlines() if not line.lstrip().startswith("#"))
-    assert "-D__CCE_AICORE_ENABLE_MIX__=1" in options
-    assert "-DTLA_DIST_REQUIRE_MIX_SYNC" in options
-    assert "-cce-enable-mix" not in options
-    assert "-enable-mix=true" not in options
 
 
 @pytest.mark.parametrize("pinned,preloaded", [(True, False), (False, False), (True, True)])
@@ -88,11 +78,29 @@ assert import_probe.origin == 'installed'
 """
     result = subprocess.run(
         [sys.executable, "-I", "-S", "-c", script],
+        env={k: v for k, v in os.environ.items() if k != "ASCEND_HOME_PATH"},
         check=False,
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_namespace_import_survives_unavailable_catlass() -> None:
+    script = f"""
+import sys
+sys.path.insert(0, {str(ROOT)!r})
+sys.modules["catlass"] = None
+import catccos
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", script],
+        env={**os.environ, "ASCEND_HOME_PATH": "/missing/cann"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "SHMEM bitcode prebuild skipped" in result.stderr
 
 
 def test_pipeline_plugin_uses_catlass_native_runtime() -> None:

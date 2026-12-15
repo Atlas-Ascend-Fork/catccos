@@ -26,16 +26,14 @@ from catlass._mlir import ir
 from catlass.base_dsl.jit_executor import JitCompiledFunction
 from catlass.execution import TlaKernelCompileError, TlaRuntimeUnavailableError
 
+from .._bc_compile import get_bitcode
+
 
 def _shmem_bitcode(kind: str) -> Path:
-    name = f"shmem.{kind}.c310.bc"
-    package = Path(__file__).resolve().parent
-    build = Path(os.getenv("TLA_DIST_DSL_BUILD_DIR", package.parents[1] / "csrc/mlir/build"))
-    for directory in (package / "bc", build / "python/catccos/tla_dist/bc", build / "bc/Vector"):
-        path = directory / name
-        if path.is_file():
-            return path.resolve()
-    raise TlaRuntimeUnavailableError(f"Missing {name}. Run build.sh to build the CATCCOS SHMEM bitcode.")
+    try:
+        return get_bitcode(kind)
+    except (OSError, RuntimeError) as exc:
+        raise TlaRuntimeUnavailableError(f"Cannot load CATCCOS SHMEM bitcode: {exc}") from exc
 
 
 @lru_cache(maxsize=128)

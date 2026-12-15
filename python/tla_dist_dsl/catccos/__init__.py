@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from importlib.abc import MetaPathFinder
 from importlib.machinery import ModuleSpec, PathFinder
@@ -46,5 +47,13 @@ def _bootstrap_source_tree() -> None:
 
 
 _bootstrap_source_tree()
+
+if os.getenv("ASCEND_HOME_PATH"):
+    try:
+        from . import _bc_compile
+    except (ImportError, OSError) as exc:
+        print(f"catccos: SHMEM bitcode prebuild skipped: {exc}", file=sys.stderr)
+    else:
+        _bc_compile.autobuild_on_import()
 
 __all__ = ["tla_dist"]

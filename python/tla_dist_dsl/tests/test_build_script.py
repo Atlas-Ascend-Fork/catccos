@@ -96,7 +96,6 @@ def build_harness(tmp_path):
         "CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR",
         "CMAKE_ARGS",
         "PIP_NO_BUILD_ISOLATION",
-        "BISHENG_COMPILER_PATH",
         "MLIR_TBLGEN_INCLUDE_DIR",
         "BUILD_TEST_CATLASS_EXIT",
         "BUILD_TEST_BRIDGE_DIR",
@@ -113,7 +112,6 @@ def build_harness(tmp_path):
         CMAKE_BUILD_TYPE="Release",
         CC="test-clang",
         CXX="test-clang++",
-        BISHENGIR_BUILD_TEMPLATE="ON",
         BUILD_TEST_LOG=str(log),
         BUILD_TEST_PYBIND11_DIR=str(pybind_dir),
     )
@@ -200,6 +198,45 @@ def test_build_preserves_explicit_paths_and_upstream_build_options(build_harness
         assert call["env"]["CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR"] == install
     assert calls[0]["env"]["PIP_NO_BUILD_ISOLATION"] == "true"
     assert shlex.split(calls[0]["env"]["CMAKE_ARGS"]) == ["-DUSER_OPTION=ON", f"-Dpybind11_DIR={harness.pybind_dir}"]
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_clean_removes_build_artifacts_and_rebuilds_both_dsls(build_harness, custom):
+    harness = build_harness
+    source = harness.dsl / "csrc/mlir"
+    build = harness.build_dir if custom else source / "build"
+    if not custom:
+        harness.env.pop("TLA_DIST_DSL_BUILD_DIR")
+    artifacts = [build, *(harness.dsl / name for name in ("build", "dist", "test.egg-info", ".pytest_cache"))]
+    for directory in artifacts:
+        directory.mkdir(parents=True)
+        (directory / "old").touch()
+    (build / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={source}\n")
+    cache = harness.tmp_path / "cache"
+    (cache / "bc").mkdir(parents=True)
+    bitcode = cache / "bc/shmem.aiv.c310.bc"
+    bitcode.touch()
+    harness.env["CATLASS_DSL_CACHE_DIR"] = str(cache)
+
+    result, calls = harness.run("--clean")
+    assert result.returncode == 0, result.stderr
+    assert all(not (directory / "old").exists() for directory in artifacts)
+    assert bitcode.is_file()
+    assert calls[0]["args"] == [str(harness.catlass / "build.sh"), "--clean"]
+    assert calls[1]["args"][calls[1]["args"].index("-B") + 1] == str(build)
+    assert calls[2]["args"] == ["--build", str(build), "--target", "tla_dist-compiler"]
+
+
+def test_clean_preserves_unrelated_custom_directory(build_harness):
+    harness = build_harness
+    harness.build_dir.mkdir()
+    keep = harness.build_dir / "unrelated"
+    keep.touch()
+    result, calls = harness.run("--clean")
+    assert result.returncode != 0
+    assert "refusing to clean" in result.stderr
+    assert keep.is_file()
+    assert not calls
 
 
 @pytest.mark.parametrize("failure", ["upstream_failure", "missing_bridge"])

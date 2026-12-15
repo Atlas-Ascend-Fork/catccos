@@ -215,10 +215,12 @@ The `ascend-catccos` distribution provides `catccos.tla_dist` and depends on
 ```bash
 python -m pip install "pybind11==2.13.6"
 export ASCEND_HOME_PATH=/path/to/cann
-export BISHENG_COMPILER_PATH=/path/to/bisheng/bin
 bash build.sh
 python -m pip install -e .
 ```
+
+`bash build.sh --clean` removes the local DSL build and packaging artifacts
+and rebuilds both the pinned CATLASS DSL and CATCCOS DSL.
 
 Use `catlass.tla.compile` for pure compute kernels. Use `catccos.tla_dist.compile`
 when the specialized frontend IR contains a `tla_dist` operation. This entry
@@ -226,7 +228,15 @@ enables the communication passes and supplies the matching SHMEM bitcode to
 `hivmc-a5`. Both entries infer the core type
 from lowering and read `CATLASS_DSL_CACHE`, `CATLASS_DSL_CACHE_DIR`,
 `CATLASS_DSL_FORCE_RECOMPILE` and `CATLASS_DSL_PRINT_IR` from the environment.
-Set these before starting Python so CATLASS initializes bitcode in the selected cache.
+Set these before starting Python. On the first `import catccos` with CANN activated,
+CATCCOS compiles both SHMEM bitcodes under `catccos/` in the CATLASS BC cache
+(`$CATLASS_DSL_CACHE_DIR/bc` when set). Concurrent ranks share one build.
+Later processes reuse it when the helper sources, explicitly tracked headers, generated type table, RDMA flags and
+toolchain match. The wheel includes the SHMEM compile inputs. CATCCOS uses
+the same `ccec` and `llvm-link` as CATLASS, both from `$ASCEND_HOME_PATH/bin`.
+If precompilation fails, the package can still be imported. Communication kernel
+compilation requires the cached templates. After fixing the environment, run
+`python -c "import catccos"` in a fresh process to populate the cache.
 
 CATCCOS reads RDMA settings from the selected SHMEM source tree. The default
 is `3rdparty/shmem`; select a third-party SHMEM tree with:
@@ -331,14 +341,14 @@ The application owns the SHMEM allocations and calls `shmem.aclshmem_finalize()`
 after all ranks finish communication and release their symmetric buffers.
 
 CATLASS selects the per-core templates, including the print and icache variants.
-For communication kernels, CATCCOS adds one packaged device bitcode file to
+For communication kernels, CATCCOS adds one cached SHMEM bitcode file to
 `hivmc-a5 --link-aicore-bitcode`: `shmem.aiv.c310.bc` for AIV or
 `shmem.mix_aiv.c310.bc` for MIX. The mixed-AIV SHMEM bitcode uses
 `-D__CCE_AICORE_ENABLE_MIX__=1` to select SHMEM hardware synchronization through
 `AscendC::SyncAll<true>()` while retaining ordinary AIV code generation and
 plain C ABI exports. The final HIVMC invocation performs mixed-kernel code
-generation. Rebuild after changing device functions; `--force-recompile` only
-recompiles the example kernel.
+generation. In a source checkout, restart Python after editing device helpers.
+Rerun `build.sh` after changing the SHMEM build configuration or the remote-copy type table.
 
 The root CMake build also supports `-DCATCCOS_ENABLE_TLA_DIST_DSL=ON` and target
 `tla_dist-compiler`. CMake accepts `CATLASS_TLA_DSL_ROOT` and

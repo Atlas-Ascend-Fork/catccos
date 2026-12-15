@@ -51,13 +51,29 @@ endif()
 
 include(cmake/RdmaBackend.cmake)
 
+set(TLA_DIST_PYTHON_OUTPUT_DIR
+    "${CMAKE_CURRENT_BINARY_DIR}/python/catccos/tla_dist")
+set(TLA_DIST_BC_INPUTS_DIR "${TLA_DIST_PYTHON_OUTPUT_DIR}/bc_src")
+file(MAKE_DIRECTORY "${TLA_DIST_BC_INPUTS_DIR}/shmem/src")
+
+# Hatch packages this tree. Directory links keep the editable build on the live sources.
+file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/bc/Vector" "${TLA_DIST_BC_INPUTS_DIR}/Vector" SYMBOLIC)
+file(CREATE_LINK "${CATCCOS_ROOT}/include" "${TLA_DIST_BC_INPUTS_DIR}/include" SYMBOLIC)
+foreach(subdir IN ITEMS include src/device src/device_simt src/host_device)
+  file(CREATE_LINK "${TLA_DIST_DSL_SHMEM_ROOT}/${subdir}" "${TLA_DIST_BC_INPUTS_DIR}/shmem/${subdir}" SYMBOLIC)
+endforeach()
+
 # Build both the MLIR dispatch and device exports from the frontend type table.
 set(rma_types "${TLA_DIST_DSL_ROOT}/catccos/tla_dist/_rma_types.py")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${rma_types}")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${rma_types}"
   OUTPUT_VARIABLE rma_type_entries COMMAND_ERROR_IS_FATAL ANY)
-file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/RemoteCopyTypes.inc" CONTENT "${rma_type_entries}")
-set(TLA_DIST_RMA_TYPES_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+file(GENERATE OUTPUT "${TLA_DIST_BC_INPUTS_DIR}/RemoteCopyTypes.inc" CONTENT "${rma_type_entries}")
+
+# Save the native pass's device configuration for the import-time SHMEM build.
+set(device_flags "-DTLA_DIST_ENABLE_RDMA=${TLA_DIST_ENABLE_RDMA}" ${TLA_DIST_RDMA_COMPILE_OPTIONS})
+string(JOIN "\n" device_flags ${device_flags})
+file(GENERATE OUTPUT "${TLA_DIST_BC_INPUTS_DIR}/rdma_flags.txt" CONTENT "${device_flags}\n")
 
 # Resolve the shared AscendNPU-IR installation before adding the upstream TLA
 # project. Dependencies discovered in this parent scope are visible to both
@@ -111,9 +127,6 @@ set(TLA_DIST_UPSTREAM_MLIR_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/tla")
 add_subdirectory("${CATLASS_TLA_DSL_ROOT}/csrc/mlir"
                  "${TLA_DIST_UPSTREAM_MLIR_BINARY_DIR}")
 
-set(TLA_DIST_PYTHON_OUTPUT_DIR
-    "${CMAKE_CURRENT_BINARY_DIR}/python/catccos/tla_dist")
-file(MAKE_DIRECTORY "${TLA_DIST_PYTHON_OUTPUT_DIR}")
 # Remove obsolete standalone type/compiler bridges from in-place builds.
 file(GLOB TLA_DIST_STALE_NATIVE_BRIDGES
      "${TLA_DIST_PYTHON_OUTPUT_DIR}/_tla_type_bridge_native*"
@@ -162,17 +175,10 @@ add_custom_target(TlaDistTblgen DEPENDS
   "${TLA_DIST_TABLEGEN_OUTPUT_DIR}/Ops.cpp.inc"
 )
 
-# Mirror the upstream TLA layout: device bitcode and compiler libraries are
-# configured by their own subdirectories.
-option(BISHENGIR_BUILD_TEMPLATE "Build CATCCOS TLA compute and communication bitcode" ON)
-add_subdirectory(bc)
 add_subdirectory(lib)
 add_subdirectory(tools/tla_dist-compile)
 
 add_custom_target(tla_dist-compiler DEPENDS TlaDistCompile _pipeline)
-if(TARGET tla_dist_shmem_bitcode)
-  add_dependencies(tla_dist-compiler tla_dist_shmem_bitcode)
-endif()
 
 # Lit regression tests cover only the CATCCOS-owned dialect and lowering. The
 # upstream Catlass project owns tests for the base TLA operations and passes.

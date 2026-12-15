@@ -23,7 +23,7 @@ target_include_directories(TlaDistPasses
   PRIVATE
     "${TLA_DIST_DSL_SHMEM_ROOT}/include"
     "${ASCEND_HOME_PATH}/include"
-    "${TLA_DIST_RMA_TYPES_DIR}"
+    "${TLA_DIST_BC_INPUTS_DIR}"
     "${CATLASS_TLA_DSL_ROOT}/csrc/mlir/include"
     "${TLA_DIST_UPSTREAM_MLIR_BINARY_DIR}/tblgen"
 )

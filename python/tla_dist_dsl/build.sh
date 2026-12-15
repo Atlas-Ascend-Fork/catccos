@@ -9,15 +9,19 @@
 
 set -euo pipefail
 
+clean_arg=""
 while (( $# )); do
   case "$1" in
+    --clean) clean_arg="--clean" ;;
     -h|--help)
-      echo "Usage: bash build.sh"
+      echo "Usage: bash build.sh [--clean]"
+      echo "  --clean    Clean DSL build artifacts and rebuild CATLASS and CATCCOS."
       echo "RDMA settings are read from TLA_DIST_DSL_SHMEM_ROOT/build (default: 3rdparty/shmem/build)."
       exit 0
       ;;
     *) echo "error: unknown argument: $1" >&2; exit 1 ;;
   esac
+  shift
 done
 
 tla_dist_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -46,7 +50,7 @@ if [[ ! -f "${shmem_root}/include/shmem.h" ]]; then
   exit 1
 fi
 
-# Build the CATLASS bridge, the communication extension, CLI and device templates.
+# Build the CATLASS bridge, the communication extension and CLI.
 if [[ -z "${CATLASS_DSL_PREBUILT_ASCENDNPU_IR:-}" &&
       -n "${TLA_DSL_PREBUILT_ASCENDNPU_IR:-}" ]]; then
   export CATLASS_DSL_PREBUILT_ASCENDNPU_IR="${TLA_DSL_PREBUILT_ASCENDNPU_IR}"
@@ -59,10 +63,25 @@ pybind11_cmake_arg="$(python -c 'import shlex, sys; print(shlex.quote("-Dpybind1
 # on the same AscendNPU-IR tree when the shared-root override is provided.
 export CATLASS_DSL_ASCENDNPU_IR_ROOT="${CATLASS_DSL_ASCENDNPU_IR_ROOT:-${CATLASS_DSL_PREBUILT_ASCENDNPU_IR:-${catlass_tla_root}/3rdparty/AscendNPU-IR}}"
 export CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR="${CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR:-${CATLASS_DSL_ASCENDNPU_IR_ROOT}/build/install}"
+if [[ -n "${clean_arg}" ]]; then
+  # An override may point at a shared directory or the source tree itself.
+  if [[ -d "${build_dir}" ]]; then
+    if [[ "${build_dir}" != "${tla_dist_root}/csrc/mlir/build" && -n "$(ls -A -- "${build_dir}")" ]] &&
+       { [[ -f "${build_dir}/CMakeLists.txt" ]] ||
+         ! grep -Fxsq "CMAKE_HOME_DIRECTORY:INTERNAL=${tla_dist_root}/csrc/mlir" "${build_dir}/CMakeCache.txt"; }; then
+      echo "error: refusing to clean ${build_dir}: not a CATCCOS DSL build directory" >&2
+      exit 1
+    fi
+    rm -rf -- "${build_dir}"
+  fi
+  echo "==> Cleaning CATCCOS DSL build artifacts"
+  rm -rf -- "${tla_dist_root}/build" "${tla_dist_root}/dist" \
+    "${tla_dist_root}"/*.egg-info "${tla_dist_root}/.pytest_cache"
+fi
 echo "==> Building pinned Catlass native type bridge"
 CMAKE_ARGS="${CMAKE_ARGS:-} ${pybind11_cmake_arg}" \
 PIP_NO_BUILD_ISOLATION="${PIP_NO_BUILD_ISOLATION:-false}" \
-  bash "${catlass_tla_root}/build.sh"
+  bash "${catlass_tla_root}/build.sh" ${clean_arg:+"${clean_arg}"}
 if ! compgen -G "${catlass_tla_root}/catlass/_tla_type_bridge_native*.so" >/dev/null &&
    ! compgen -G "${catlass_tla_root}/csrc/mlir/build/python/catlass/_tla_type_bridge_native*.so" >/dev/null; then
   echo "error: Catlass build completed without producing _tla_type_bridge_native*.so" >&2
@@ -80,11 +99,7 @@ cmake_args=(
   -Dpybind11_DIR="${pybind11_cmake_dir}"
   -DCATLASS_TLA_DSL_ROOT="${catlass_tla_root}"
   -DTLA_DIST_DSL_SHMEM_ROOT="${shmem_root}"
-  -DBISHENGIR_BUILD_TEMPLATE="${BISHENGIR_BUILD_TEMPLATE:-ON}"
 )
-if [[ -n "${BISHENG_COMPILER_PATH:-}" ]]; then
-  cmake_args+=(-DBISHENG_COMPILER_PATH="${BISHENG_COMPILER_PATH}")
-fi
 if [[ -n "${CATLASS_DSL_PREBUILT_ASCENDNPU_IR:-}" ]]; then
   cmake_args+=(-DCATLASS_DSL_PREBUILT_ASCENDNPU_IR="${CATLASS_DSL_PREBUILT_ASCENDNPU_IR}")
 fi
@@ -96,6 +111,6 @@ cmake "${cmake_args[@]}"
 cmake --build "${build_dir}" --target tla_dist-compiler
 
 echo "CATCCOS TLA_DIST build complete: ${build_dir}"
-echo "Built the CATLASS bridge, CATCCOS _pipeline extension, TlaDistCompile and TLA_DIST device bitcode."
+echo "Built the CATLASS bridge, CATCCOS _pipeline extension and TlaDistCompile."
 echo "Install the CATCCOS Python package:"
 echo "  python -m pip install -e ${tla_dist_root}"
