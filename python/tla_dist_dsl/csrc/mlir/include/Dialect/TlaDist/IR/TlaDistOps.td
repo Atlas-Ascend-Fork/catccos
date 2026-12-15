@@ -44,19 +44,29 @@ def TlaDist_SimtNPesOp : TlaDist_PeQuery<"simt_n_pes", (ins)>;
 def TlaDist_SimtTeamMyPeOp : TlaDist_PeQuery<"simt_team_my_pe", (ins I32:$team)>;
 def TlaDist_SimtTeamNPesOp : TlaDist_PeQuery<"simt_team_n_pes", (ins I32:$team)>;
 
+def TlaDist_SubmitStateOp : TlaDist_Op<"submit_state", [MemoryEffects<[MemWrite]>]> {
+  let summary = "Create one AIV-local SHMEM submission state";
+  let results = (outs I64:$state);
+  let assemblyFormat = "attr-dict";
+  let hasVerifier = 1;
+}
+
+def TlaDist_QueueIndex : AnyTypeOf<[I32, I64]>;
+
 class TlaDist_NbiOp<string mnemonic>
     : TlaDist_Op<mnemonic, [MemoryEffects<[MemRead, MemWrite]>]> {
   let hasVerifier = 1;
-  let arguments = (ins AnyType:$dst, AnyType:$src, I32:$pe, I32:$qp_idx,
-                       Optional<AnyType>:$ub_tensor,
+  let arguments = (ins AnyType:$dst, AnyType:$src, TlaDist_QueueIndex:$pe, TlaDist_QueueIndex:$qp_idx,
+                       Variadic<AnyType>:$resources,
+                       OptionalAttr<StrAttr>:$action,
                        OptionalAttr<ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<7>]>>:$event_id,
                        StrAttr:$transport,
                        OptionalAttr<UnitAttr>:$atomic_add,
                        OptionalAttr<UnitAttr>:$compact);
   let assemblyFormat = [{
-    $dst `,` $src `,` $pe `,` $qp_idx (`,` $ub_tensor^)? attr-dict
+    $dst `,` $src `,` $pe `,` $qp_idx (`,` $resources^)? attr-dict
     `:` type($dst) `,` type($src) `,` type($pe) `,` type($qp_idx)
-    (`,` type($ub_tensor)^)?
+    (`,` type($resources)^)?
   }];
 }
 
@@ -71,7 +81,7 @@ def TlaDist_PutNbiOp : TlaDist_NbiOp<"put_nbi"> {
 def TlaDist_QuietOp
     : TlaDist_Op<"quiet", [MemoryEffects<[MemRead, MemWrite]>]> {
   let summary = "Wait for requests submitted to one PE";
-  let arguments = (ins I32:$pe, I32:$qp_idx, Optional<AnyType>:$ub_tensor,
+  let arguments = (ins TlaDist_QueueIndex:$pe, TlaDist_QueueIndex:$qp_idx, Optional<AnyType>:$ub_tensor,
                        OptionalAttr<ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<7>]>>:$event_id,
                        StrAttr:$transport);
   let assemblyFormat = [{

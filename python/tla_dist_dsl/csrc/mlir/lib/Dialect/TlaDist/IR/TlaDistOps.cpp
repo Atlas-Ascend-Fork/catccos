@@ -80,6 +80,24 @@ mlir::LogicalResult verifyLinearRmaCopy(
     return verifyScalarOrSimtRegion(op, simt);
 }
 
+template <typename Op>
+mlir::LogicalResult verifyNbi(Op op)
+{
+    auto action = op.getActionAttr();
+    if (op.getTransport() != "udma" && (!op.getPe().getType().isInteger(32) || !op.getQpIdx().getType().isInteger(32)))
+        return op.emitOpError("requires i32 PE and QP indices");
+    auto resources = op.getResources();
+    if (action) {
+        if (op.getTransport() != "udma" || (action.getValue() != "defer" && action.getValue() != "submit"))
+            return op.emitOpError("requires UDMA action 'defer' or 'submit'");
+        if (resources.size() != 2 || !resources[1].template getDefiningOp<tla_dist::SubmitStateOp>())
+            return op.emitOpError("requires a UB workspace and a genuine UDMA submission state");
+    } else if (resources.size() > 1) {
+        return op.emitOpError("unexpected submission state");
+    }
+    return verifyScalarOrSimtRegion(op, false);
+}
+
 mlir::LogicalResult verifySignalOrWait(mlir::Operation* op, tla::PtrType ptrType, mlir::Type valueType, bool signal)
 {
     if (!op->getParentOfType<tla::VectorOp>() || op->getParentOfType<tla::VecFuncOp>())
@@ -159,9 +177,19 @@ mlir::LogicalResult tla_dist::GetOp::verify()
     return verifyLinearRmaCopy(*this, getSrc().getType(), getDst().getType(), false);
 }
 
-mlir::LogicalResult tla_dist::PutNbiOp::verify() { return verifyScalarOrSimtRegion(*this, false); }
+mlir::LogicalResult tla_dist::SubmitStateOp::verify()
+{
+    if (failed(verifyScalarOrSimtRegion(*this, false)))
+        return mlir::failure();
+    for (auto& use : getState().getUses())
+        if (!llvm::isa<GetNbiOp, PutNbiOp>(use.getOwner()) || use.getOperandNumber() != 5)
+            return emitOpError("may only be used as a UDMA submission state");
+    return mlir::success();
+}
 
-mlir::LogicalResult tla_dist::GetNbiOp::verify() { return verifyScalarOrSimtRegion(*this, false); }
+mlir::LogicalResult tla_dist::GetNbiOp::verify() { return verifyNbi(*this); }
+
+mlir::LogicalResult tla_dist::PutNbiOp::verify() { return verifyNbi(*this); }
 
 mlir::LogicalResult tla_dist::SimtShmemPtrOp::verify() { return verifyShmemPtr(*this, true); }
 

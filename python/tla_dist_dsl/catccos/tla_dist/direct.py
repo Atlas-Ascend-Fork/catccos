@@ -27,6 +27,7 @@ from ._comm import (
     _build_simt_udma_qp_idx_operand,
     _create_dist_op,
     _event_id_attr,
+    _queue_operands,
     _require_scalar_or_simt_region,
 )
 from .params import RDMARemoteCopyParams, UDMARemoteCopyParams
@@ -130,8 +131,8 @@ def quiet(
     _runtime._require_enclosing_region(name, "vector")
     if not isinstance(params, (UDMARemoteCopyParams, RDMARemoteCopyParams)):
         raise TlaLoweringError(f"{name} requires UDMARemoteCopyParams or RDMARemoteCopyParams")
-    operands = [_as_integer_value(pe, 32, loc=loc), _as_integer_value(params.qp_idx, 32, loc=loc)]
     rdma = isinstance(params, RDMARemoteCopyParams)
+    operands = _queue_operands(pe, params.qp_idx, udma=not rdma, loc=loc)
     attributes = {"transport": mlir_ir.StringAttr.get("rdma" if rdma else "udma")}
     if rdma:
         operands.extend(_build_scratch_operands(name, True, params.ub_workspace, params.event_id))

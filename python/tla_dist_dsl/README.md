@@ -32,8 +32,8 @@ a Python integer or an integer computed in the kernel, such as
     supports the payload types listed below. For GM→GM, both directions use UB
     staging. For GM→UB use GET, and for UB→GM use PUT. FP32 copies into GM
     support ADD. Compact UB→GM PUT uses byte-packed rows and requires NONE.
-  * `UDMARemoteCopyParams(atomic_mode=NONE, qp_idx=0, ub_workspace=None, event_id=None)`
-    uses the 256-byte UB workspace to build a work queue entry for each GET or PUT.
+  * `UDMARemoteCopyParams(atomic_mode=NONE, qp_idx=0, ub_workspace=None, event_id=None, *, action=Action.IMMEDIATE, submit_state=None)`
+    by default uses the 256-byte UB workspace to build a work queue entry for each GET or PUT.
     MTE3 copies the entry to the send queue using the supplied event ID. UDMA
     then transfers the data between the local and remote GM buffers.
   * `RDMARemoteCopyParams(atomic_mode=NONE, qp_idx=0, ub_workspace=None, event_id=None)`
@@ -128,7 +128,7 @@ the caller waits for all submitted chunks through `quiet`.
 | MTE GM↔UB | None | None |
 | RDMA GM→GM / quiet, XSCALE | 128 B control workspace | SCALAR→MTE3, MTE3→SCALAR |
 | RDMA GM→GM / quiet, HNS_1825 | 128 B control workspace | SCALAR→MTE3, MTE3→SCALAR, MTE2→SCALAR |
-| UDMA GM→GM (MTE3 submission) | 256 B WQE workspace | SCALAR→MTE3, MTE3→SCALAR |
+| UDMA GM→GM (MTE3 submission) | 256 B immediate, 64 B per WQE for explicit groups | SCALAR→MTE3, MTE3→SCALAR |
 | UDMA quiet | None | None |
 
 `event_id` is a compile-time integer in `[0, 8)`. Supply it together with UB
@@ -169,6 +169,39 @@ it does not allocate another event for the reverse direction or wait for
 the final store. For an 8×13 FP32 tile, staging needs 8×16×4 = 512 B.
 RDMA/UDMA callers use `quiet` before consuming GET results, reusing payload
 buffers, or notifying a PUT receiver.
+
+For direct UDMA, share one device state between two fixed action configurations.
+Create it in the scalar body of `tla.vector()`. Each active group must keep the
+same direction, PE, QP, event and contiguous 32-byte aligned UB workspace.
+
+```python
+from catccos.tla_dist import direct, params, rma
+
+with tla.vector():
+    state = params.SubmitState()
+    defer = params.UDMARemoteCopyParams(
+        qp_idx=qp, ub_workspace=control, event_id=0, action=params.Action.DEFER, submit_state=state
+    )
+    submit = params.UDMARemoteCopyParams(
+        qp_idx=qp, ub_workspace=control, event_id=0, action=params.Action.SUBMIT, submit_state=state
+    )
+    rma.put_nbi(dst0, src0, pe, defer)
+    rma.put_nbi(dst1, src1, pe, submit)
+    direct.quiet(pe, submit)
+```
+
+GET uses the same sequence. `DEFER` stages every physical segment. `SUBMIT`
+includes its own nonempty tile and publishes on the last segment. Reserve
+64 bytes per physical request, including padded rows and 256 MiB splits.
+The group must be smaller than the SQ depth. An empty DEFER does nothing.
+In a device loop, choose a fixed action at each call site and explicitly
+submit the last nonempty tile. The DSL never flushes a full buffer implicitly.
+Use separate states, events and disjoint workspaces for simultaneously open
+queues. Keep the workspace allocation exclusive until SUBMIT returns.
+Submit before blocking GET/PUT calls that use SHMEM-managed scratch and
+before automatic barriers that can quiet QP 0. Wait with `quiet` before consuming
+GET data or reusing PUT sources. An unsubmitted group at quiet or scope exit
+is an error.
 
 Use `catccos.tla_dist.compile`
 to lower communication operations and launch with `block_num=<AIC count>`.

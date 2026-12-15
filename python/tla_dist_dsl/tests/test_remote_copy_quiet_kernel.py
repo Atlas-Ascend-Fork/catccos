@@ -79,8 +79,14 @@ def test_e2e_kernel_compiles(tmp_path, transport, test):
     quiet_count = 2 if test.kernel is module["get_then_put"] else 3 if test.kernel is module["repeated_quiet"] else 1
     assert result.stdout.count(f"call @shmem_{transport}_quiet(") == quiet_count
     expected = {"get", "put"} if test.kernel in (module["mixed_get_put"], module["get_then_put"]) else {test.case.mode}
-    directions = {direction for direction in ("get", "put") if f"call @shmem_{transport}_{direction}(" in result.stdout}
-    assert directions == expected
+    suffixes = ("_defer", "_submit") if test.name.startswith("action/") else ("",)
+    for suffix in suffixes:
+        directions = {
+            direction
+            for direction in ("get", "put")
+            if f"call @shmem_{transport}_{direction}{suffix}(" in result.stdout
+        }
+        assert directions == expected
 
 
 @pytest.mark.parametrize(
@@ -89,7 +95,7 @@ def test_e2e_kernel_compiles(tmp_path, transport, test):
         pytest.param(transport, test, id=f"{transport}/{test.name}")
         for transport, module in MODULES.items()
         for test in module["iter_cases"]()
-        if transport == "rdma" or test.name.startswith(("basic/", "multi-qp/"))
+        if transport == "rdma" or test.name.startswith(("basic/", "multi-qp/", "action/"))
     ],
 )
 def test_e2e_kernel_links(kernel_cache, transport, test, request):

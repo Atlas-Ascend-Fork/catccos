@@ -44,19 +44,20 @@ class RemoteCase:
 class MultiSubmitRemoteCase(RemoteCase):
     count: int = 2
     rounds: int = 3
+    aggregate: bool = False
 
 
 @tla.jit
-def make_control(offset: tla.Constexpr[bool] = False):
+def make_control(offset: tla.Constexpr[bool] = False, elements: tla.Constexpr[int] = 64):
     if tla.const_expr(offset):
         ptr = tla.allocate(128, tla.Float32, tla.AddressSpace.ub, 32)
         root = tla.make_tensor(
             ptr, tla.make_layout(tla.make_shape(2, 64), tla.make_stride(64, 1), layoutTag=tla.arch.RowMajor)
         )
         return tla.tile_view(root, tla.make_shape(1, 64), tla.make_coord(1, 0))
-    ptr = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 32)
+    ptr = tla.allocate(elements, tla.Float32, tla.AddressSpace.ub, 32)
     return tla.make_tensor(
-        ptr, tla.make_layout(tla.make_shape(1, 64), tla.make_stride(64, 1), layoutTag=tla.arch.RowMajor)
+        ptr, tla.make_layout(tla.make_shape(1, elements), tla.make_stride(elements, 1), layoutTag=tla.arch.RowMajor)
     )
 
 
@@ -71,11 +72,25 @@ def submit_remote(dst, src, pe, params, mode: tla.Constexpr[str]):
 @tla.jit
 def submit_batch(dst, src, pe, params, iteration, case: tla.Constexpr[MultiSubmitRemoteCase]):
     shape = tla.make_shape(case.rows, case.columns)
+    if tla.const_expr(case.aggregate):
+        state = tla_dist.params.SubmitState()
+        defer = tla_dist.params.UDMARemoteCopyParams(
+            ub_workspace=params.ub_workspace, event_id=0, action=tla_dist.params.Action.DEFER, submit_state=state
+        )
+        submit = tla_dist.params.UDMARemoteCopyParams(
+            ub_workspace=params.ub_workspace, event_id=0, action=tla_dist.params.Action.SUBMIT, submit_state=state
+        )
     for index in tla.range(case.count):
         coord = tla.make_coord(iteration * case.count + index, 0)
         source = tla.tile_view(src, shape, coord)
         target = tla.tile_view(dst, shape, coord)
-        submit_remote(target, source, pe, params, case.mode)
+        if tla.const_expr(case.aggregate):
+            if index + 1 == case.count:
+                submit_remote(target, source, pe, submit, case.mode)
+            else:
+                submit_remote(target, source, pe, defer, case.mode)
+        else:
+            submit_remote(target, source, pe, params, case.mode)
 
 
 @tla.kernel
@@ -147,7 +162,8 @@ def observe_batch(dst, observed, local, load, store, iteration, case: tla.Conste
 def quiet_observe(
     dst: tla.Tensor, src: tla.Tensor, observed: tla.Tensor, pe: tla.Int32, case: tla.Constexpr[MultiSubmitRemoteCase]
 ):
-    control = make_control()
+    # Padded rows each require one 64-byte WQE. Use exact capacity.
+    control = make_control(elements=case.count * case.rows * 16 if case.aggregate else 64)
     params = tla_dist.params.UDMARemoteCopyParams(ub_workspace=control, event_id=0)
     padded = ((case.columns + 7) // 8) * 8
     local_ptr = tla.allocate(case.rows * padded, tla.Float32, tla.AddressSpace.ub, 32)
@@ -492,17 +508,18 @@ def iter_cases():
         rows, columns, src_stride, dst_stride, dynamic = GEOMETRIES[name]
         yield RunCase(f"layout/{name}", copy_kernel, RemoteCase(rows, columns, "get"), src_stride, dst_stride, dynamic)
     yield RunCase("mixed-aiv/mte3/get", copy_kernel, RemoteCase(8, 16, "get", mixed_kernel=True), 16, 16)
-    # Two submissions per quiet, three rounds, with GM storage offsets.
+    # Two tiles per quiet, three rounds, with GM storage offsets.
     for mode in ("get", "put"):
-        yield RunCase(
-            f"batch-one-quiet/mte3/{mode}",
-            quiet_observe,
-            MultiSubmitRemoteCase(8, 13, mode),
-            16,
-            20,
-            dynamic=True,
-            offset=True,
-        )
+        for name in ("batch-one-quiet", "action"):
+            yield RunCase(
+                f"{name}/mte3/{mode}",
+                quiet_observe,
+                MultiSubmitRemoteCase(8, 13, mode, aggregate=name == "action"),
+                16,
+                20,
+                dynamic=True,
+                offset=True,
+            )
     yield RunCase("ordering/mte3/mixed", mixed_get_put, RemoteCase(5, 13, "get"), 24, 32, dynamic=True)
     yield RunCase("ordering/mte3/dependency", get_then_put, RemoteCase(5, 13, "get"), 24, 32, dynamic=True)
     yield RunCase("boundary/ub-offset", remote_copy_ub_offset, RemoteCase(8, 16, "get"), 16, 16)

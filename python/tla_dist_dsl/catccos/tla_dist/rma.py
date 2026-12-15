@@ -26,11 +26,13 @@ from ._comm import (
     _build_simt_udma_qp_idx_operand,
     _create_dist_op,
     _event_id_attr,
+    _queue_operands,
     _require_scalar_or_simt_region,
     _tensor_descriptor,
 )
 from ._rma_types import supports_remote_copy
 from .params import (
+    Action,
     MTERemoteCopyParams,
     RDMARemoteCopyParams,
     RemoteCopyParams,
@@ -325,8 +327,7 @@ def _build_nbi(
     operands = [
         dst_value,
         src_value,
-        _as_integer_value(pe, 32, loc=loc),
-        _as_integer_value(qp_idx, 32, loc=loc),
+        *_queue_operands(pe, qp_idx, udma=transport == "udma", loc=loc),
     ]
     operands.extend(
         _build_scratch_operands(
@@ -341,6 +342,10 @@ def _build_nbi(
     attributes: dict[str, mlir_ir.Attribute] = {
         "transport": mlir_ir.StringAttr.get(transport),
     }
+    if isinstance(params, UDMARemoteCopyParams) and params.action is not Action.IMMEDIATE:
+        action = {Action.DEFER: "defer", Action.SUBMIT: "submit"}[params.action]
+        attributes["action"] = mlir_ir.StringAttr.get(action)
+        operands.append(params.submit_state._operand())
     if params.event_id is not None:
         attributes["event_id"] = _event_id_attr(operation_name, params.event_id)
     if params.atomic_mode == AtomicMode.ADD:

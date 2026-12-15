@@ -21,7 +21,7 @@ from catlass.params import AtomicMode
 from catlass.tla.typing import Tensor
 
 from .compiler import _native_pipeline
-from .params import UDMARemoteCopyParams
+from .params import Action, UDMARemoteCopyParams
 
 # ACLSHMEM_MAX_QP_NUM in SHMEM's include/host/shmem_host_def.h.
 _ACLSHMEM_MAX_QP_NUM = 56
@@ -34,7 +34,9 @@ def _create_dist_op(name: str, *, loc: mlir_ir.Location | None = None, **kwargs:
     return mlir_ir.Operation.create(name, loc=loc, **kwargs)
 
 
-def _as_integer_value(value: Any, width: int, *, loc: mlir_ir.Location | None) -> mlir_ir.Value:
+def _as_integer_value(
+    value: Any, width: int, *, loc: mlir_ir.Location | None, udma_index: str | None = None
+) -> mlir_ir.Value:
     """Normalize a PE or count operand to the integer width used by the dialect."""
     resolved = _core._resolve_bound_value(value)
     signed = True
@@ -44,6 +46,15 @@ def _as_integer_value(value: Any, width: int, *, loc: mlir_ir.Location | None) -
         signed = type(resolved).signed
         resolved = resolved.value if isinstance(resolved.value, (bool, int)) else resolved.ir_value(loc=loc)
 
+    if udma_index:
+        # Keep wide UDMA indices intact until the device can validate them.
+        if isinstance(resolved, int) and (isinstance(resolved, bool) or not 0 <= resolved < 1 << 31):
+            raise TlaLoweringError(f"UDMA {udma_index} must be a nonnegative i32")
+        if isinstance(resolved, mlir_ir.Value) and (
+            isinstance(resolved.type, mlir_ir.IndexType)
+            or (mlir_ir.IntegerType.isinstance(resolved.type) and mlir_ir.IntegerType(resolved.type).width > 32)
+        ):
+            width = 64
     result_type = mlir_ir.IntegerType.get_signless(width)
     if isinstance(resolved, (bool, int)):
         # IntegerAttr.get takes an int64_t. Preserve the bits of uint64 literals.
@@ -96,7 +107,12 @@ def _build_simt_udma_qp_idx_operand(
     """Validate SIMT UDMA parameters and return qp_idx as an MLIR i32 operand."""
     if not isinstance(params, UDMARemoteCopyParams):
         raise TlaLoweringError(f"{name} requires UDMARemoteCopyParams")
-    if params.atomic_mode != AtomicMode.NONE or params.ub_workspace is not None or params.event_id is not None:
+    if (
+        params.atomic_mode != AtomicMode.NONE
+        or params.ub_workspace is not None
+        or params.event_id is not None
+        or params.action is not Action.IMMEDIATE
+    ):
         raise TlaLoweringError(f"{name}: only qp_idx may be set for SIMT UDMA")
     qp = _core._resolve_bound_value(params.qp_idx)
     if isinstance(qp, Numeric) and isinstance(qp.value, int):
@@ -104,6 +120,13 @@ def _build_simt_udma_qp_idx_operand(
     if isinstance(qp, int) and not 0 <= qp < _ACLSHMEM_MAX_QP_NUM:
         raise TlaLoweringError(f"{name}: invalid QP index {qp}, expected 0 <= qp_idx < {_ACLSHMEM_MAX_QP_NUM}")
     return _as_integer_value(qp, 32, loc=loc)
+
+
+def _queue_operands(pe, qp_idx, *, udma, loc):
+    return [
+        _as_integer_value(value, 32, loc=loc, udma_index=name if udma else None)
+        for name, value in (("pe", pe), ("qp_idx", qp_idx))
+    ]
 
 
 def _tensor_descriptor(value: mlir_ir.Value) -> Any | None:
