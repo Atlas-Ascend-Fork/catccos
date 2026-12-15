@@ -15,10 +15,13 @@ import os
 import subprocess
 import sys
 from functools import lru_cache
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from catlass import bc_compile
+
+from ._rdma import _get_rdma_config
 
 _MODES = ("aiv", "mix_aiv")
 _MODULES = ("amo", "collective", "direct", "mem", "rma")
@@ -32,13 +35,35 @@ def _inputs() -> Path:
     build = Path(os.environ.get("TLA_DIST_DSL_BUILD_DIR", package.parent / "csrc/mlir/build"))
     inputs = build / "python/catccos/tla_dist/bc_src"
     if not (inputs / "Vector").is_dir():
-        raise RuntimeError("Run build.sh to configure the CATCCOS SHMEM sources and RDMA settings.")
+        raise RuntimeError("Run build.sh to prepare the CATCCOS bitcode sources.")
     return inputs
 
 
+@lru_cache(maxsize=1)
+def _shmem_root() -> Path:
+    spec = find_spec("shmem")
+    if spec and spec.origin:
+        root = Path(spec.origin).resolve().parent
+        if all((root / "src" / subdir).is_dir() for subdir in ("device", "device_simt", "host_device")):
+            return root
+    build = Path(os.environ.get("TLA_DIST_DSL_BUILD_DIR", Path(__file__).resolve().parents[1] / "csrc/mlir/build"))
+    if (build / "shmem_headers/include/shmem.h").is_file():
+        return (build / "shmem_headers").resolve()
+    raise RuntimeError("Install cann-shmem with the device, device_simt and host_device headers.")
+
+
 @lru_cache(maxsize=4)
-def _cache_key(cfg: bc_compile.BCConfig, inputs: Path) -> str:
+def _cache_key(cfg: bc_compile.BCConfig, inputs: Path, shmem: Path, rdma_flags: tuple[str, ...]) -> str:
     digest = hashlib.sha256(Path(__file__).read_bytes())
+    digest.update("\0".join(rdma_flags).encode())
+    version = shmem / "version.info"
+    if version.is_file():
+        digest.update(version.read_bytes())
+    for subdir in ("include", "src/device", "src/device_simt", "src/host_device"):
+        for header in sorted((shmem / subdir).rglob("*.h*")):
+            if header.suffix in (".h", ".hpp"):
+                digest.update(str(header.relative_to(shmem)).encode() + b"\0")
+                digest.update(hashlib.sha256(header.read_bytes()).digest())
     for tool in (cfg.toolchain.ccec, cfg.toolchain.llvm_link):
         digest.update(bc_compile._ccec_id(tool).encode())
     digest.update(str(cfg.toolchain.ascend_home.resolve()).encode())
@@ -48,22 +73,10 @@ def _cache_key(cfg: bc_compile.BCConfig, inputs: Path) -> str:
             inputs,
             (
                 *(f"Vector/{name}.cpp" for name in _MODULES),
-                "rdma_flags.txt",
                 "RemoteCopyTypes.inc",
                 "include/catccos/comm/tile/tile_remote_copy.hpp",
                 "include/catccos/comm/tile/copy_int4_rowmajor.hpp",
                 "include/catccos/detail/remote_copy_type.hpp",
-                "shmem/include/shmem.h",
-                "shmem/src/device/gm2gm/engine/shmem_device_rdma.hpp",
-                "shmem/src/device/gm2gm/engine/shmem_device_udma.hpp",
-                "shmem/src/device/gm2gm/shmemi_device_cc.h",
-                "shmem/src/device_simt/shmemi_device_simt_common_impl.h",
-                "shmem/src/device_simt/team/shmemi_device_simt_team.h",
-                "shmem/src/device_simt/gm2gm/shmemi_device_simt_rma.h",
-                "shmem/src/device_simt/ub2gm/shmemi_device_simt_rma.h",
-                "shmem/src/device_simt/gm2gm/engine/shmemi_device_simt_mte.h",
-                "shmem/src/device_simt/ub2gm/mte/shmemi_device_simt_mte.h",
-                "shmem/src/device_simt/gm2gm/engine/shmemi_device_simt_udma.h",
             ),
         ),
         (cfg.paths.bc_include, ("common.h", "dma_common.h")),
@@ -79,7 +92,7 @@ def _cache_key(cfg: bc_compile.BCConfig, inputs: Path) -> str:
     return digest.hexdigest()[:24]
 
 
-def _build(cfg: bc_compile.BCConfig, inputs: Path, tmp: Path) -> None:
+def _build(cfg: bc_compile.BCConfig, inputs: Path, tmp: Path, shmem: Path, rdma_flags: tuple[str, ...]) -> None:
     cann = cfg.toolchain.ascend_home
     tik = cann / "compiler/tikcpp"
     includes = (
@@ -92,10 +105,10 @@ def _build(cfg: bc_compile.BCConfig, inputs: Path, tmp: Path) -> None:
         cfg.paths.catlass_include,
         inputs / "include",
         cfg.paths.bc_include,
-        inputs / "shmem/include",
-        inputs / "shmem/src",
-        inputs / "shmem/src/device",
-        inputs / "shmem/src/device_simt",
+        shmem / "include",
+        shmem / "src",
+        shmem / "src/device",
+        shmem / "src/device_simt",
     )
     flags = [
         "-O2",
@@ -109,7 +122,7 @@ def _build(cfg: bc_compile.BCConfig, inputs: Path, tmp: Path) -> None:
         "-emit-llvm",
         "-c",
         f"-DCATLASS_ARCH={cfg.catlass_arch}",
-        *(inputs / "rdma_flags.txt").read_text().splitlines(),
+        *rdma_flags,
         "-DL2_CACHE_HINT",
         "-DTILING_KEY_VAR",
         "-Wno-ignored-attributes",
@@ -135,7 +148,8 @@ def _build(cfg: bc_compile.BCConfig, inputs: Path, tmp: Path) -> None:
 
 
 def _cache_dir(cfg: bc_compile.BCConfig, inputs: Path) -> Path:
-    return (cfg.cache_dir / "catccos" / _cache_key(cfg, inputs)).resolve()
+    key = _cache_key(cfg, inputs, _shmem_root(), _get_rdma_config().compiler_flags())
+    return (cfg.cache_dir / "catccos" / key).resolve()
 
 
 def get_bitcode(kind: str) -> Path:
@@ -163,7 +177,7 @@ def _build_if_missing(cfg: bc_compile.BCConfig) -> Path:
         print(f"catccos: building SHMEM bitcode in {cache}", file=sys.stderr)
         with TemporaryDirectory(dir=cache) as tmp:
             try:
-                _build(cfg, inputs, Path(tmp))
+                _build(cfg, inputs, Path(tmp), _shmem_root(), _get_rdma_config().compiler_flags())
             except subprocess.CalledProcessError as exc:
                 raise RuntimeError(f"SHMEM bitcode compilation failed: {exc}\n{exc.stderr or ''}") from exc
             for output in outputs:

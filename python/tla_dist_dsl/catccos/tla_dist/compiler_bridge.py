@@ -19,6 +19,8 @@ from typing import Any
 
 from catlass.execution import TlaKernelCompileError, TlaRuntimeUnavailableError
 
+from .._rdma import _get_rdma_config
+
 
 def _project_root() -> Path:
     return Path(__file__).resolve().parents[2]
@@ -76,6 +78,7 @@ def lower_tlair_to_mlir_cli(
     command = [
         str(compiler),
         str(input_path),
+        f"--rdma-backend={_get_rdma_config().backend}",
         "--emit=mlir",
         "-o",
         str(mlir_path),

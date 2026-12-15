@@ -6,9 +6,8 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
-// REQUIRES: rdma
 // RUN: %python %S/../../../examples/fusion_ops/quant_matmul_alltoall.py --dump-tlair --rank-size 32 --group-size 16 --n 8192 > %t.mlir
-// RUN: %tla_dist_compile %t.mlir -o - | %filecheck %s
+// RUN: %tla_dist_compile --rdma-backend=HNS_1825 %t.mlir -o - | %filecheck %s
 
 // CHECK-DAG: call @shmem_udma_put_bfloat16_t(
 // CHECK-DAG: call @shmem_rdma_put_bfloat16_t(

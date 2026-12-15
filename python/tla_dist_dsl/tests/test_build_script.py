@@ -155,6 +155,20 @@ def test_build_uses_repository_catlass_before_downstream_cmake(build_harness, br
     assert calls[2]["args"] == ["--build", str(harness.build_dir), "--target", "tla_dist-compiler"]
 
 
+def test_build_defaults_to_shmem_submodule_even_with_installed_wheel(build_harness):
+    harness = build_harness
+    package = harness.tmp_path / "installed" / "shmem"
+    for directory in ("include", "src/device", "src/device_simt", "src/host_device"):
+        (package / directory).mkdir(parents=True)
+    (package / "include/shmem.h").touch()
+    (package / "__init__.py").write_text("raise AssertionError('unexpected SHMEM import')")
+    harness.env.pop("TLA_DIST_DSL_SHMEM_ROOT")
+    harness.env["PYTHONPATH"] = str(package.parent)
+    result, calls = harness.run()
+    assert result.returncode == 0, result.stderr
+    assert f"-DTLA_DIST_DSL_SHMEM_ROOT={harness.shmem}" in calls[1]["args"]
+
+
 @pytest.mark.parametrize(
     "primary,legacy,selected",
     [

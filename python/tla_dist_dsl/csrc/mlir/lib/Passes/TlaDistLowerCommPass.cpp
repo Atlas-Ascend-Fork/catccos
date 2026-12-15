@@ -46,6 +46,19 @@ using namespace mlir;
 namespace tla_dist {
 namespace {
 
+constexpr llvm::StringLiteral kRdmaBackendAttr = "tla_dist.rdma_backend";
+
+StringRef rdmaBackend(ModuleOp module)
+{
+    Attribute attr = module->getAttr(kRdmaBackendAttr);
+    if (!attr)
+        return "NONE";
+    auto backend = dyn_cast<StringAttr>(attr);
+    return backend ? backend.getValue() : StringRef();
+}
+
+bool rdmaEnabled(Operation* op) { return rdmaBackend(op->getParentOfType<ModuleOp>()) != "NONE"; }
+
 bool isInsideVectorRegion(Operation* op)
 {
     for (Operation* parent = op ? op->getParentOp() : nullptr; parent; parent = parent->getParentOp()) {
@@ -233,12 +246,8 @@ public:
         constexpr bool isGet = std::is_same_v<NbiOp, GetNbiOp>;
         StringRef direction = isGet ? "get" : "put";
         StringRef transport = operation.getTransport();
-#if !TLA_DIST_ENABLE_RDMA
-        if (transport == "rdma")
-            return operation.emitOpError("RDMA is not enabled in this build; "
-                                         "enable RDMA in SHMEM and rebuild CATCCOS DSL against that SHMEM build"),
-                   failure();
-#endif
+        if (transport == "rdma" && !rdmaEnabled(operation))
+            return operation.emitOpError("RDMA is not enabled for this module"), failure();
         if (transport != "mte" && transport != "rdma" && transport != "udma" && transport != "sdma")
             return operation->emitOpError("transport must be 'mte', 'rdma', 'udma', or 'sdma'"), failure();
         if (operation->hasAttr("copy_event_id"))
@@ -654,12 +663,8 @@ public:
         if (!isInsideVectorRegion(op))
             return op.emitOpError("requires a tla.vector region with explicit synchronization"), failure();
         StringRef transport = op.getTransport();
-#if !TLA_DIST_ENABLE_RDMA
-        if (transport == "rdma")
-            return op.emitOpError("RDMA is not enabled in this build; "
-                                  "enable RDMA in SHMEM and rebuild CATCCOS DSL against that SHMEM build"),
-                   failure();
-#endif
+        if (transport == "rdma" && !rdmaEnabled(op))
+            return op.emitOpError("RDMA is not enabled for this module"), failure();
         SmallVector<Value> args{op.getPe(), op.getQpIdx()};
         if (transport == "rdma") {
             if (!op.getUbTensor() || !op.getEventIdAttr())
@@ -710,10 +715,8 @@ public:
                        << team.getSExtValue() << "; expected ACLSHMEM_TEAM_INVALID (-1) or a handle in [0, "
                        << ACLSHMEM_MAX_TEAMS << ")";
         }
-#if !TLA_DIST_ENABLE_RDMA
-        if (transport == "rdma")
-            return op.emitOpError("RDMA is not enabled in this build"), failure();
-#endif
+        if (transport == "rdma" && !rdmaEnabled(op))
+            return op.emitOpError("RDMA is not enabled for this module"), failure();
         std::string name = "tla_dist_" + transport.str() + "_" + op->getName().stripDialect().str();
         SmallVector<Type> operandTypes(op->getOperandTypes());
         auto callee = getOrCreateAivRuntimeCall(op->template getParentOfType<ModuleOp>(), name, operandTypes);
@@ -756,6 +759,7 @@ public:
     void runOnOperation() override
     {
         ModuleOp module = getOperation();
+        bool isHns1825 = rdmaBackend(module) == "HNS_1825";
         Builder builder(&getContext());
         llvm::SetVector<Attribute> reservations;
         if (Attribute attr = module->getAttr(::tla::reservedPipeEventsAttr)) {
@@ -784,9 +788,8 @@ public:
             } else if (transport == "rdma") {
                 reserve(::Pipe::scalar, ::Pipe::mte3);
                 reserve(::Pipe::mte3, ::Pipe::scalar);
-#if TLA_DIST_RDMA_BACKEND_HNS_1825
-                reserve(::Pipe::mte2, ::Pipe::scalar);
-#endif
+                if (isHns1825)
+                    reserve(::Pipe::mte2, ::Pipe::scalar);
             } else if (copy && transport == "udma") {
                 reserve(::Pipe::scalar, ::Pipe::mte3);
                 reserve(::Pipe::mte3, ::Pipe::scalar);
@@ -818,6 +821,11 @@ public:
     void runOnOperation() override
     {
         ModuleOp module = getOperation();
+        StringRef backend = rdmaBackend(module);
+        if (backend != "NONE" && backend != "XSCALE" && backend != "HNS_1825") {
+            module.emitOpError("expected tla_dist.rdma_backend to be NONE, XSCALE or HNS_1825");
+            return signalPassFailure();
+        }
         bool hasCommunication = false;
         for (auto function : module.getOps<func::FuncOp>()) {
             if (!function->removeAttr(kCommKernelAttr) && !containsCommunication(function))
@@ -834,8 +842,10 @@ public:
                 }
             });
         }
-        if (!hasCommunication)
+        if (!hasCommunication) {
+            module->removeAttr(kRdmaBackendAttr);
             return;
+        }
         DenseMap<Value, Value> baseMemrefCache;
         RewritePatternSet patterns(&getContext());
         patterns.add<
@@ -859,6 +869,7 @@ public:
             signalPassFailure();
             return;
         }
+        module->removeAttr(kRdmaBackendAttr);
         WalkResult remaining = module.walk([&](Operation* operation) {
             if (operation->getName().getDialectNamespace() == TlaDistDialect::getDialectNamespace()) {
                 operation->emitOpError("was not lowered by tla_dist-lower-comm");

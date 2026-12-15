@@ -49,31 +49,27 @@ if(NOT DEFINED ASCEND_HOME_PATH OR "${ASCEND_HOME_PATH}" STREQUAL "")
   endif()
 endif()
 
-include(cmake/RdmaBackend.cmake)
-
 set(TLA_DIST_PYTHON_OUTPUT_DIR
     "${CMAKE_CURRENT_BINARY_DIR}/python/catccos/tla_dist")
 set(TLA_DIST_BC_INPUTS_DIR "${TLA_DIST_PYTHON_OUTPUT_DIR}/bc_src")
-file(MAKE_DIRECTORY "${TLA_DIST_BC_INPUTS_DIR}/shmem/src")
+file(MAKE_DIRECTORY "${TLA_DIST_BC_INPUTS_DIR}")
+# Drop the old build-time configuration and header links on incremental builds.
+file(REMOVE_RECURSE "${TLA_DIST_BC_INPUTS_DIR}/shmem")
+file(REMOVE "${TLA_DIST_BC_INPUTS_DIR}/rdma_flags.txt" "${TLA_DIST_PYTHON_OUTPUT_DIR}/bin/TlaDistCompile.json")
 
 # Hatch packages this tree. Directory links keep the editable build on the live sources.
 file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/bc/Vector" "${TLA_DIST_BC_INPUTS_DIR}/Vector" SYMBOLIC)
 file(CREATE_LINK "${CATCCOS_ROOT}/include" "${TLA_DIST_BC_INPUTS_DIR}/include" SYMBOLIC)
-foreach(subdir IN ITEMS include src/device src/device_simt src/host_device)
-  file(CREATE_LINK "${TLA_DIST_DSL_SHMEM_ROOT}/${subdir}" "${TLA_DIST_BC_INPUTS_DIR}/shmem/${subdir}" SYMBOLIC)
-endforeach()
+# Source-only fallback outside the wheel, for builds without an installed SHMEM package.
+file(CREATE_LINK "${TLA_DIST_DSL_SHMEM_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/shmem_headers" SYMBOLIC)
 
 # Build both the MLIR dispatch and device exports from the frontend type table.
+find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)
 set(rma_types "${TLA_DIST_DSL_ROOT}/catccos/tla_dist/_rma_types.py")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${rma_types}")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${rma_types}"
   OUTPUT_VARIABLE rma_type_entries COMMAND_ERROR_IS_FATAL ANY)
 file(GENERATE OUTPUT "${TLA_DIST_BC_INPUTS_DIR}/RemoteCopyTypes.inc" CONTENT "${rma_type_entries}")
-
-# Save the native pass's device configuration for the import-time SHMEM build.
-set(device_flags "-DTLA_DIST_ENABLE_RDMA=${TLA_DIST_ENABLE_RDMA}" ${TLA_DIST_RDMA_COMPILE_OPTIONS})
-string(JOIN "\n" device_flags ${device_flags})
-file(GENERATE OUTPUT "${TLA_DIST_BC_INPUTS_DIR}/rdma_flags.txt" CONTENT "${device_flags}\n")
 
 # Resolve the shared AscendNPU-IR installation before adding the upstream TLA
 # project. Dependencies discovered in this parent scope are visible to both
@@ -113,7 +109,6 @@ set(ENV{CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR} "${TLA_DIST_ASCENDNPU_IR_INSTALL_D
 set(MLIR_DIR "${TLA_DIST_ASCENDNPU_IR_INSTALL_DIR}/lib/cmake/mlir")
 set(LLVM_DIR "${TLA_DIST_ASCENDNPU_IR_INSTALL_DIR}/lib/cmake/llvm")
 
-find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)
 find_package(pybind11 CONFIG QUIET)
 find_package(MLIR REQUIRED CONFIG)
 if(NOT TARGET LLVM)

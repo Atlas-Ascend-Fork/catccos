@@ -6,8 +6,9 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
-// RUN: %if rdma %{ %tla_dist_compile %s -o - | %filecheck %s %}
-// RUN: %if !rdma %{ not %tla_dist_compile %s -o - 2>&1 | %filecheck %s --check-prefix=DISABLED %}
+// RUN: %tla_dist_compile --rdma-backend=XSCALE %s -o - | %filecheck %s
+// RUN: not %tla_dist_compile %s -o - 2>&1 | %filecheck %s --check-prefix=DISABLED
+// RUN: not %tla_dist_compile --rdma-backend=INVALID %s -o - 2>&1 | %filecheck %s --check-prefix=INVALID
 
 module {
   tla.func @rdma_collectives(%team: i32) {
@@ -27,4 +28,5 @@ module {
 // CHECK: call @tla_dist_rdma_sync_all()
 // CHECK: call @tla_dist_rdma_barrier(%[[TEAM]])
 // CHECK: call @tla_dist_rdma_barrier_all()
-// DISABLED: RDMA is not enabled in this build
+// DISABLED: RDMA is not enabled for this module
+// INVALID: expected tla_dist.rdma_backend to be NONE, XSCALE or HNS_1825

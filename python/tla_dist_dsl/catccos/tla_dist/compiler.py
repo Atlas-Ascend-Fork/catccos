@@ -27,6 +27,7 @@ from catlass.base_dsl.jit_executor import JitCompiledFunction
 from catlass.execution import TlaKernelCompileError, TlaRuntimeUnavailableError
 
 from .._bc_compile import get_bitcode
+from .._rdma import _get_rdma_config
 
 
 def _shmem_bitcode(kind: str) -> Path:
@@ -126,6 +127,9 @@ def _compile_fusion(kernel, samples, compile_option):
             "tla_dist.compile() requires a tla_dist operation in the specialized kernel. "
             "Use tla.compile() for pure compute kernels."
         )
+    lowered.module.operation.attributes["tla_dist.rdma_backend"] = ir.StringAttr.get(
+        _get_rdma_config().backend, context=lowered.module.context
+    )
     extern_compile_specs = lowered.extern_compile_specs
     if compile_option.debug_info:
         # A source-only edit must invalidate a binary carrying the old line table.

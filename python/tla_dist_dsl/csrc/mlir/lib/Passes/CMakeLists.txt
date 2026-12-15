@@ -12,10 +12,6 @@ add_library(TlaDistPasses STATIC
   ../Dialect/TlaDist/IR/TlaDistOps.cpp
 )
 set_target_properties(TlaDistPasses PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_compile_definitions(TlaDistPasses PRIVATE
-  TLA_DIST_ENABLE_RDMA=${TLA_DIST_ENABLE_RDMA}
-  TLA_DIST_RDMA_BACKEND_HNS_1825=$<STREQUAL:${TLA_DIST_RDMA_BACKEND},HNS_1825>
-)
 target_include_directories(TlaDistPasses
   PUBLIC
     "${TLA_DIST_DSL_MLIR_SOURCE_DIR}/include"

@@ -30,10 +30,6 @@ target_link_libraries(TlaDistCompile PRIVATE
 )
 add_dependencies(TlaDistCompile TlaDistCompilePipeline TlaDistPasses)
 
-# Keep the test capability record beside the compiler, including packaged copies.
-file(GENERATE OUTPUT "$<TARGET_FILE:TlaDistCompile>.json"
-  CONTENT "{\"rdma_backend\": \"${TLA_DIST_RDMA_BACKEND}\"}\n")
-
 # Preserve the normal build-tree tool path for diagnostics and also include a
 # copy in the Python package payload used by catccos.tla_dist.compile.
 add_custom_command(TARGET TlaDistCompile POST_BUILD
@@ -41,7 +37,6 @@ add_custom_command(TARGET TlaDistCompile POST_BUILD
           "${TLA_DIST_PYTHON_OUTPUT_DIR}/bin"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
           "$<TARGET_FILE:TlaDistCompile>"
-          "$<TARGET_FILE:TlaDistCompile>.json"
           "${TLA_DIST_PYTHON_OUTPUT_DIR}/bin/"
   VERBATIM
 )

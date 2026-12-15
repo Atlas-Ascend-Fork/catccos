@@ -6,16 +6,15 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
-// UNSUPPORTED: rdma
 // RUN: sed '/tla_dist.quiet/d' %s | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=COPY
 // RUN: sed '/tla_dist.quiet/d; s/tla_dist.get_nbi/tla_dist.put_nbi/' %s | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=COPY
 // RUN: sed '/tla_dist.get_nbi/d' %s | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=QUIET
-// COPY: error: 'tla_dist.{{get|put}}_nbi' op RDMA is not enabled in this build
-// QUIET: error: 'tla_dist.quiet' op RDMA is not enabled in this build
+// COPY: error: 'tla_dist.{{get|put}}_nbi' op RDMA is not enabled for this module
+// QUIET: error: 'tla_dist.quiet' op RDMA is not enabled for this module
 
 !gm = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, gm, 4>>
 !ub = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, ub, 32>>
-module {
+module attributes {tla_dist.rdma_backend = "NONE"} {
   tla.func @rdma_disabled(%dst: !gm, %src: !gm, %pe: i32) {
     "tla.vector"() ({
       %ptr = tla.alloc_ptr{size_bytes = 512} -> !tla.ptr<f32, ub, 32>

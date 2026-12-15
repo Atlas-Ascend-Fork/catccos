@@ -36,6 +36,10 @@ static llvm::cl::opt<std::string> inputFilename(
 static llvm::cl::opt<std::string> outputFilename(
     "o", llvm::cl::desc("Output MLIR file"), llvm::cl::value_desc("filename"), llvm::cl::init("-"));
 
+static llvm::cl::opt<std::string> rdmaBackend(
+    "rdma-backend", llvm::cl::desc("RDMA backend for modules without tla_dist.rdma_backend"),
+    llvm::cl::value_desc("NONE|XSCALE|HNS_1825"));
+
 static llvm::cl::opt<bool> allowUnregistered(
     "allow-unregistered-dialect", llvm::cl::desc("Allow parsing unregistered dialects"), llvm::cl::init(true));
 
@@ -93,6 +97,9 @@ int main(int argc, char** argv)
         llvm::errs() << "Failed to parse input MLIR.\n";
         return 1;
     }
+
+    if (!rdmaBackend.empty() && !(*moduleRef)->hasAttr("tla_dist.rdma_backend"))
+        (*moduleRef)->setAttr("tla_dist.rdma_backend", StringAttr::get(&context, rdmaBackend.getValue()));
 
     if (emitAction == "tlair") {
         std::unique_ptr<llvm::ToolOutputFile> outFile = mlir::openOutputFile(outputFilename, &errorMessage);

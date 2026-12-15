@@ -16,7 +16,7 @@ while (( $# )); do
     -h|--help)
       echo "Usage: bash build.sh [--clean]"
       echo "  --clean    Clean DSL build artifacts and rebuild CATLASS and CATCCOS."
-      echo "RDMA settings are read from TLA_DIST_DSL_SHMEM_ROOT/build (default: 3rdparty/shmem/build)."
+      echo "CATCCOS uses the RDMA backend selected by cann-shmem at runtime."
       exit 0
       ;;
     *) echo "error: unknown argument: $1" >&2; exit 1 ;;

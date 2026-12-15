@@ -6,7 +6,6 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
-// REQUIRES: rdma
 // RUN: split-file %s %t
 
 // GET/PUT and quiet lowering.
@@ -53,15 +52,17 @@
 
 // Automatic flag allocation and communication event reservations.
 // Each module is compiled separately because CATLASS allocates ids module-wide.
-// RUN: %tla_dist_compile %t/flags.mlir -o - | %filecheck %s --check-prefixes=RDMA,%rdma_backend --implicit-check-not=tla.flag
+// RUN: %tla_dist_compile --rdma-backend=XSCALE %t/flags.mlir -o - | %filecheck %s --check-prefixes=RDMA,XSCALE --implicit-check-not=tla.flag
+// RUN: %tla_dist_compile --rdma-backend=HNS_1825 %t/flags.mlir -o - | %filecheck %s --check-prefixes=RDMA,HNS_1825 --implicit-check-not=tla.flag
 // Quiet alone must reserve every required direction.
-// RUN: sed '/tla_dist.get_nbi/d; /tla_dist.put_nbi/d' %t/flags.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefixes=QUIET,%rdma_backend --implicit-check-not=tla.flag
+// RUN: sed '/tla_dist.get_nbi/d; /tla_dist.put_nbi/d' %t/flags.mlir | %tla_dist_compile --rdma-backend=HNS_1825 - -o - | %filecheck %s --check-prefixes=QUIET,HNS_1825 --implicit-check-not=tla.flag
 // Submission alone also needs CQ polling events when its queue fills.
-// RUN: sed '/tla_dist.quiet/d' %t/flags.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefixes=COPY,%rdma_backend --implicit-check-not=tla.flag
+// RUN: sed '/tla_dist.quiet/d' %t/flags.mlir | %tla_dist_compile --rdma-backend=XSCALE - -o - | %filecheck %s --check-prefixes=COPY,XSCALE --implicit-check-not=tla.flag
 // Repeated submissions and quiet share one reservation per direction and ID.
-// RUN: %tla_dist_compile %t/flags.mlir --mlir-print-ir-before=tla-lower-flag-barrier-to-hivm -o /dev/null 2>&1 | %filecheck %s --check-prefix=RESERVE-%rdma_backend
+// RUN: %tla_dist_compile --rdma-backend=XSCALE %t/flags.mlir --mlir-print-ir-before=tla-lower-flag-barrier-to-hivm -o /dev/null 2>&1 | %filecheck %s --check-prefix=RESERVE-XSCALE
+// RUN: %tla_dist_compile --rdma-backend=HNS_1825 %t/flags.mlir --mlir-print-ir-before=tla-lower-flag-barrier-to-hivm -o /dev/null 2>&1 | %filecheck %s --check-prefix=RESERVE-HNS_1825
 // Explicit reuse remains the caller's responsibility.
-// RUN: sed 's/"forward_auto" {/"forward_auto" {id = 0 : i64, /; s/"reverse_auto" {/"reverse_auto" {id = 0 : i64, /; s/"cq_auto" {/"cq_auto" {id = 0 : i64, /' %t/flags.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=REUSE --implicit-check-not=tla.flag --implicit-check-not=EVENT_ID1
+// RUN: sed 's/"forward_auto" {/"forward_auto" {id = 0 : i64, /; s/"reverse_auto" {/"reverse_auto" {id = 0 : i64, /; s/"cq_auto" {/"cq_auto" {id = 0 : i64, /' %t/flags.mlir | %tla_dist_compile --rdma-backend=HNS_1825 - -o - | %filecheck %s --check-prefix=REUSE --implicit-check-not=tla.flag --implicit-check-not=EVENT_ID1
 
 // RDMA: hivm.hir.set_flag[<PIPE_S>, <PIPE_MTE3>, <EVENT_ID1>]
 // RDMA-NEXT: hivm.hir.wait_flag[<PIPE_S>, <PIPE_MTE3>, <EVENT_ID1>]
@@ -99,7 +100,7 @@
 //--- copy.mlir
 !gm = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, gm, 4>>
 !ub = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, ub, 32>>
-module {
+module attributes {tla_dist.rdma_backend = "XSCALE"} {
   tla.func @rdma(%dst: !gm, %src: !gm, %pe: i32, %qp: i32) {
     "tla.vector"() ({
       %ptr = tla.alloc_ptr{size_bytes = 512} -> !tla.ptr<f32, ub, 32>
@@ -118,7 +119,7 @@ module {
 //--- scratch-offset.mlir
 !layout = !tla.layout<!tla.shape<1,32>, !tla.stride<32,1>, !tla.shape<1,32>, RowMajor>
 !ub = !tla.tensor<!layout, !tla.coord<0,1>, !tla.ptr<f32, ub, 32>>
-module {
+module attributes {tla_dist.rdma_backend = "HNS_1825"} {
   tla.func @quiet_offset(%pe: i32) {
     "tla.vector"() ({
       %ptr = tla.alloc_ptr{size_bytes = 256} -> !tla.ptr<f32, ub, 32>

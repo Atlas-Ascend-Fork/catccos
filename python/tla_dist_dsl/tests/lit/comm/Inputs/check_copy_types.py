@@ -16,8 +16,6 @@ fixtures = Path(__file__).resolve().parents[1]
 types = [(f"{p}i{bits}", f"{p}int{bits}_t") for bits in (8, 16, 32, 64) for p in ("", "u")]
 types.append(("f64", "float64_bits_t"))
 for route in ("mte", "rdma", "udma"):
-    if route == "rdma" and sys.argv[2] == "NONE":
-        continue
     if route == "mte":
         ir = (
             (fixtures / "remote-copy.mlir")

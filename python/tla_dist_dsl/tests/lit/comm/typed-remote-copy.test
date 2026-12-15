@@ -6,7 +6,7 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
-// RUN: %python %S/Inputs/check_copy_types.py %tla_dist_compile %rdma_backend
+// RUN: %python %S/Inputs/check_copy_types.py %tla_dist_compile
 // RUN: sed 's/f32/bf16/g; s/, atomic_add//g' %S/remote-copy.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=BF16
 // RUN: sed 's/f32/bf16/g; s/, atomic_add//g; s/{transport = "mte"} : !gm, !ub/{transport = "mte", compact} : !gm, !ub/' %S/remote-copy.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=BF16-COMPACT
 // RUN: sed 's/f32/i32/g; s/, atomic_add//g' %S/remote-copy.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=SIGNED

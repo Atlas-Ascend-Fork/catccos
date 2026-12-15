@@ -8,7 +8,6 @@
 
 """Compile the actual E2E kernels without initializing SHMEM or an NPU."""
 
-import json
 import runpy
 import subprocess
 from pathlib import Path
@@ -19,6 +18,7 @@ import catccos  # noqa: F401
 
 pytest.importorskip("catlass._mlir.ir")
 from catccos import tla_dist
+from catccos._rdma import _get_rdma_config
 from catccos.tla_dist.compiler_bridge import resolve_tla_dist_compile
 from catlass import tla
 
@@ -30,15 +30,8 @@ MODULES = {
 
 @pytest.fixture(scope="module")
 def require_rdma():
-    compiler = resolve_tla_dist_compile()
-    if compiler is None:
-        pytest.skip("build the DSL compiler to run this test")
-    config = Path(str(compiler) + ".json")
-    assert config.is_file(), f"Missing {config}; rebuild the DSL compiler"
-    backend = json.loads(config.read_text())["rdma_backend"]
-    assert backend in ("NONE", "XSCALE", "HNS_1825"), backend
-    if backend == "NONE":
-        pytest.skip("RDMA is not enabled in this build")
+    if _get_rdma_config().backend == "NONE":
+        pytest.skip("SHMEM has no active RDMA backend")
 
 
 def kernel_args(module, test):
@@ -70,16 +63,17 @@ def kernel_args(module, test):
         for test in module["iter_cases"]()
     ],
 )
-def test_e2e_kernel_compiles(tmp_path, transport, test, request):
-    if transport == "rdma":
-        request.getfixturevalue("require_rdma")
+def test_e2e_kernel_compiles(tmp_path, transport, test):
     compiler = resolve_tla_dist_compile()
     if compiler is None:
         pytest.skip("build the DSL compiler to run this test")
     module = MODULES[transport]
     source = tmp_path / "kernel.mlir"
     source.write_text(test.kernel.dump_mlir(type_args=kernel_args(module, test)))
-    result = subprocess.run([str(compiler), str(source), "-o", "-"], check=False, capture_output=True, text=True)
+    command = [str(compiler), str(source), "-o", "-"]
+    if transport == "rdma":
+        command.append("--rdma-backend=XSCALE")
+    result = subprocess.run(command, check=False, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert "tla_dist." not in result.stdout
     quiet_count = 2 if test.kernel is module["get_then_put"] else 3 if test.kernel is module["repeated_quiet"] else 1

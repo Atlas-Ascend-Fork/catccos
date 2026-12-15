@@ -101,8 +101,7 @@ a Python integer or an integer computed in the kernel, such as
   See [scalar and SIMT remote memory access](#scalar-and-simt-remote-memory-access) for group copies and completion.
 
 RDMA and UDMA support GM→GM GET/PUT on AIV and mixed-AIV kernels with explicit
-synchronization. RDMA availability and backend settings are read from the selected
-SHMEM build configuration.
+synchronization. CATCCOS uses the RDMA backend selected by SHMEM in the current process.
 
 | Ascend 950 copy payload | MTE GM→GM GET/PUT and GM↔UB | UDMA GM→GM GET/PUT | RDMA GM→GM GET/PUT |
 | --- | --- | --- | --- |
@@ -188,12 +187,12 @@ git submodule update --init 3rdparty/catlass 3rdparty/shmem
 git -C 3rdparty/catlass submodule update --init --recursive python/tla_dsl/3rdparty/AscendNPU-IR
 ```
 
-Use the Catlass and SHMEM revisions pinned by this repository, and the
-AscendNPU-IR revision pinned by Catlass. Any prebuilt AscendNPU-IR
+Use the Catlass revision pinned by this repository and the AscendNPU-IR
+revision pinned by Catlass. Any prebuilt AscendNPU-IR
 installation must match that pinned revision.
 
-SHMEM device headers, Python package and runtime library must use the same
-revision; build/install the pinned SHMEM package using its own instructions.
+The native build uses headers from the pinned SHMEM submodule. At first import,
+the installed `cann-shmem` wheel supplies the device headers for BC compilation and the host runtime.
 NPU execution also requires compatible PyTorch and `torch_npu` installations.
 
 Build the checked-out AscendNPU-IR following Catlass's
@@ -210,7 +209,7 @@ bridge can resolve LLVM/MLIR symbols. Existing AscendNPU-IR builds configured
 with that flag must be reconfigured, rebuilt and installed after patching.
 
 The `ascend-catccos` distribution provides `catccos.tla_dist` and depends on
-`ascend-catlass`. From `python/tla_dist_dsl`, with the CANN environment activated:
+`ascend-catlass` and `cann-shmem==1.9.0.post20261214`. From `python/tla_dist_dsl`, with CANN activated:
 
 ```bash
 python -m pip install "pybind11==2.13.6"
@@ -232,49 +231,37 @@ Set these before starting Python. On the first `import catccos` with CANN activa
 CATCCOS compiles both SHMEM bitcodes under `catccos/` in the CATLASS BC cache
 (`$CATLASS_DSL_CACHE_DIR/bc` when set). Concurrent ranks share one build.
 Later processes reuse it when the helper sources, explicitly tracked headers, generated type table, RDMA flags and
-toolchain match. The wheel includes the SHMEM compile inputs. CATCCOS uses
+toolchain match. CATCCOS uses
 the same `ccec` and `llvm-link` as CATLASS, both from `$ASCEND_HOME_PATH/bin`.
 If precompilation fails, the package can still be imported. Communication kernel
 compilation requires the cached templates. After fixing the environment, run
 `python -c "import catccos"` in a fresh process to populate the cache.
 
-CATCCOS reads RDMA settings from the selected SHMEM source tree. The default
-is `3rdparty/shmem`; select a third-party SHMEM tree with:
+The same wheel supports XSCALE and HNS_1825 on Ascend 950. Set any SHMEM
+provider configuration (such as `IBV_EXTEND_DRIVERS`) before importing either package.
+CATCCOS reads SHMEM's selected backend once per process and uses it for both
+device bitcode and MLIR lowering. If the backend is unavailable, explicit RDMA
+operations fail during lowering. MTE and direct UDMA remain available.
 
-```bash
-TLA_DIST_DSL_SHMEM_ROOT=/path/to/shmem bash build.sh
-```
-
-The selected tree must contain the device sources. If `build/CMakeCache.txt`
-or `build/compile_commands.json` is missing, CATCCOS prints the missing path
-and builds with RDMA disabled; MTE and UDMA remain available. UDMA helpers
-are compiled with relay disabled and require a matching SHMEM build at runtime.
-To enable RDMA, build SHMEM first and use its matching Host library and Python
-package at runtime.
-CATCCOS reads `ACLSHMEM_RDMA_SUPPORT`, `SOC_TYPE`, and `ACLSHMEM_RDMA_BACKEND`
-from the cache and checks the device compilation definitions against them.
-With RDMA enabled, the supported configurations are Ascend950 with XSCALE or
-HNS_1825. HNS_1825's effective `ACLSHMEMI_HNS_1825_PI_ON_CHIP=0` or `=1`
-is also read from the device commands and applied to both AIV and mixed-AIV
-helpers. Invalid or inconsistent configuration causes a configuration error.
-
-When SHMEM has `ACLSHMEM_RDMA_SUPPORT=OFF`, CATCCOS omits the explicit RDMA
-GET/PUT, quiet, sync and barrier helpers. Lowering these operations reports `RDMA is not enabled in this
-build`. CMake tracks both SHMEM configuration files and reruns configuration
-when they change. `TLA_DIST_RDMA_BACKEND` is an internal detected value.
+For HNS_1825, CATCCOS runs `hinicadm5 info` and `hinicadm5 version -i <card>`.
+Each card uses PI-on-chip when both the NPU firmware and hiroce5 driver versions
+exceed 30.5.1.36. Only a complete set of legacy cards selects
+`ACLSHMEMI_HNS_1825_PI_ON_CHIP=0`. Mixed modes or incomplete detection produce
+a warning and select 1, matching SHMEM's build policy. Use a host runtime
+compatible with the deployed firmware. The mode is part of the BC cache key.
 
 Install the CATLASS wheel built from the pinned submodule together with the
 CATCCOS wheel. The native communication extension uses that CATLASS MLIR runtime.
 By default CATCCOS passes the live module to the CATLASS bridge. The bridge extracts the
 launch ABI and metadata for Python. Use `TlaDistCompile input.mlir -o lowered.mlir`
-for file-based lowering.
+for file-based lowering. For offline RDMA lowering, set the module string
+attribute `tla_dist.rdma_backend` or pass `--rdma-backend=XSCALE` or
+`--rdma-backend=HNS_1825` to the CLI. The module attribute takes precedence.
 
 ### Host-side SHMEM API
 
-Import `shmem` where the application initializes its devices. Install the
-Python wheel from the pinned SHMEM source, and use `shmem-config --diagnose`
-to check the installation. DSL imports and offline compilation do not require
-the SHMEM Python wheel.
+Import `shmem` where the application initializes its devices.
+Use `shmem-config --diagnose` to check the installation.
 
 The `catccos.tla_dist.distributed` module and its runtime and error classes
 were removed. Migrate host calls to these public SHMEM APIs:
@@ -348,12 +335,15 @@ For communication kernels, CATCCOS adds one cached SHMEM bitcode file to
 `AscendC::SyncAll<true>()` while retaining ordinary AIV code generation and
 plain C ABI exports. The final HIVMC invocation performs mixed-kernel code
 generation. In a source checkout, restart Python after editing device helpers.
-Rerun `build.sh` after changing the SHMEM build configuration or the remote-copy type table.
+Rerun `build.sh` after changing the remote-copy type table.
 
 The root CMake build also supports `-DCATCCOS_ENABLE_TLA_DIST_DSL=ON` and target
 `tla_dist-compiler`. CMake accepts `CATLASS_TLA_DSL_ROOT` and
 `TLA_DIST_DSL_SHMEM_ROOT` for compatible external source trees. `build.sh` uses
-the pinned Catlass submodule. A shared `CATLASS_DSL_PREBUILT_ASCENDNPU_IR`
+the pinned Catlass submodule and defaults to `3rdparty/shmem` for native
+headers unless you set `TLA_DIST_DSL_SHMEM_ROOT`.
+Source builds can use the configured headers for offline BC compilation when
+the installed package lacks device headers. A shared `CATLASS_DSL_PREBUILT_ASCENDNPU_IR`
 override is available for a matching external build and forwarded to Catlass's source/install settings; these can also be
 set individually with `CATLASS_DSL_ASCENDNPU_IR_ROOT` and
 `CATLASS_DSL_ASCENDNPU_IR_INSTALL_DIR`. Set `TLA_DIST_DSL_COMPILE` for an external compiler
@@ -532,15 +522,9 @@ python -m pytest -q
 cmake --build csrc/mlir/build --target check-tla-dist-lit
 ```
 
-Pytest automatically skips RDMA kernel compilation and linking tests when the
-build disables RDMA; they run when the selected SHMEM build enables XSCALE or
-HNS_1825. The tests read `TlaDistCompile.json` beside the selected compiler,
-which CMake generates and packages with the executable. Frontend validation
-and build script tests run regardless of the selected backend.
-Lit also selects tests using the build configuration: an RDMA-disabled build checks
-that explicit RDMA GET, PUT, quiet and collective operations fail with `RDMA is not enabled in this build`;
-an RDMA-enabled build runs the RDMA lowering tests instead. UDMA lowering,
-flag reservation, and diagnostic tests run in both configurations.
+Pytest skips RDMA device linking when SHMEM has no active RDMA backend.
+Lit checks both backends, event reservations and disabled-RDMA diagnostics
+with the same compiler on any build host.
 
 Pytest covers communication builders and parameters, compiler/launch ABI, bitcode
 selection, SHMEM lifecycle and Matmul-ReduceScatter frontend IR, buffer geometry,
@@ -575,8 +559,7 @@ CI can build and run both suites from the repository root with
 to select suites, or `CI_DRY_RUN=1` to print commands without running them.
 Pre-smoke builds against the repository's pinned SHMEM submodule, overriding
 `TLA_DIST_DSL_SHMEM_ROOT` for this build, without configuring or building SHMEM.
-Missing SHMEM configuration files disable RDMA in the DSL build. If the DSL
-build fails, pre-smoke stops before running the dependent tests.
+If the DSL build fails, pre-smoke stops before running the dependent tests.
 
 
 ## Scalar and SIMT remote memory access

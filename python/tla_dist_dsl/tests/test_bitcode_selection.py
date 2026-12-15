@@ -19,6 +19,7 @@ import catccos  # noqa: F401
 
 pytest.importorskip("catlass._mlir.ir")
 from catccos import _bc_compile as shmem
+from catccos._rdma import RdmaConfig
 from catccos.tla_dist import compiler
 from catlass import bc_compile
 
@@ -85,6 +86,14 @@ def test_cache_fingerprint_tracks_catccos_artifacts(backend_inputs):
         before = after
 
 
+@pytest.mark.skipif(not os.getenv("ASCEND_HOME_PATH"), reason="requires the configured BC toolchain")
+def test_shmem_cache_separates_backends_and_doorbell_modes():
+    cfg = bc_compile._resolve_config()
+    configs = (RdmaConfig("NONE"), RdmaConfig("XSCALE"), RdmaConfig("HNS_1825", 0), RdmaConfig("HNS_1825", 1))
+    keys = {shmem._cache_key(cfg, shmem._inputs(), shmem._shmem_root(), config.compiler_flags()) for config in configs}
+    assert len(keys) == len(configs)
+
+
 @pytest.mark.skipif(not os.getenv("ASCEND_HOME_PATH"), reason="SHMEM import build needs CANN")
 def test_first_import_builds_and_reuses_shmem_bitcode(tmp_path):
     # Reuse CATLASS's initialized compute templates, but start with no CATCCOS artifacts.
@@ -114,10 +123,9 @@ def test_shmem_compile_preserves_rdma_and_mixed_vector_abi(tmp_path, monkeypatch
         "-DACLSHMEMI_RDMA_K_BACKEND_HNS_1825=1",
         "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=0",
     ]
-    (tmp_path / "rdma_flags.txt").write_text("\n".join(rdma_flags))
     commands = []
     monkeypatch.setattr(subprocess, "run", lambda args, **kwargs: commands.append(args))
-    shmem._build(cfg, tmp_path, tmp_path)
+    shmem._build(cfg, tmp_path, tmp_path, tmp_path, RdmaConfig("HNS_1825", 0).compiler_flags())
 
     compiled = []
     linked = []

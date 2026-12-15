@@ -132,9 +132,8 @@ MTE atomic PUT tests require P2P DMA_ADD support between the selected devices.
 MTE cases include three atomic PUT copy geometries and the PUT
 variant of the atomic-state reset test.
 
-Build CATCCOS with `build.sh` and install the SHMEM Python package from the
-submodule. For RDMA, first build SHMEM with RDMA enabled and its XSCALE or
-HNS_1825 backend selected. CATCCOS reads that configuration automatically,
+Build CATCCOS with `build.sh` and install its pinned `cann-shmem` dependency.
+CATCCOS uses the XSCALE or HNS_1825 backend selected by SHMEM at import time,
 as described in the [build instructions](../../README.md#dependencies-and-build).
 Engine selection and Host barriers use SHMEM's public Python bindings, with
 one transport per process group. From `python/tla_dist_dsl`, using the
