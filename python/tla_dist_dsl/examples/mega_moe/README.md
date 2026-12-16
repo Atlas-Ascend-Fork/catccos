@@ -185,7 +185,7 @@ Host 侧 TLA tensor 辅助在 `host/tensor_utils.py`。
 
 ## 使用示例
 
-请先完成[依赖安装和构建](../../README.md#dependencies-and-build)，并从 `python/tla_dist_dsl` 执行。
+请先完成[依赖安装和构建](../../../../docs/zh/dsl/build.md)，并从 `python/tla_dist_dsl` 执行。
 命令行入口需要 PyTorch 和 NumPy。上板时还需 `torch_npu` 和与运行库匹配的 `shmem` Python 包。
 
 ### 命令行参数

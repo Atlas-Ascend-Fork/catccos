@@ -1,34 +1,35 @@
 # CATCCOS
 
-## 📌 Introduction
+[简体中文](README.md)
 
-CATCCOS (**CA**NN **T**emplates for **C**ompute-**C**ommunication **O**verlap **S**ubroutines), named 昇腾计算-通信融合算子模板库 (Ascend compute-communication fusion operator template library) in Chinese, is a code repository that focuses on providing base templates for high-performance compute-communication fusion operators.
+CATCCOS (**CA**NN **T**emplates for **C**ompute-**C**ommunication **O**verlap **S**ubroutines) provides C++ templates and a Python DSL for Ascend NPUs. Combine matrix operations and inter-device communication in a single kernel so that one block can transfer while another is being computed.
 
-Compute-communication operator code is templated through abstract layering. This simplifies the development of compute-communication fusion operators and improves usability. Memory semantics enable fine-grained parallelism between computation and communication, maximizing the overlap. Based on compute-communication characteristics and the hardware architecture, deep optimization delivers top performance.
-
-This is the CATCCOS code repository. Together with the Ascend ecosystem, it co-designs and develops operator templates, and provides high-performance implementation code samples for typical compute-communication fusion operators.
+[Documentation](docs/README_en.md) · [C++ quick start](docs/en/quickstart.md) · [Python DSL quick start](docs/en/dsl/quickstart.md) · [DSL examples](python/tla_dist_dsl/README_en.md)
 
 ## 🧩 Layered Template Design
 
 ![api_level](docs/en/images/api_level.drawio.svg)
 
-For details of each layer and the APIs of each layer, see [Documentation Index](docs/README_en.md). For the API layer descriptions, see [api/api.md](docs/en/api/api.md). For currently supported operators, see [operators.md](docs/en/operators.md).
+[Layered APIs](docs/en/api/api.md) · [Operators](docs/en/operators.md) · [Communication scheduling](docs/en/comm_swizzle/comm_swizzle_algorithm.md)
 
 ## 📁 Directory Structure
 
-```bash
+```text
 catccos
-├── 3rdparty    # Catlass project files that this repository depends on
-├── docs        # Documentation (index: docs/README.md, operators: docs/operators.md)
+├── 3rdparty    # Dependencies including CATLASS and SHMEM
+├── docs        # Documentation (index: docs/README_en.md, operators: docs/en/operators.md)
 ├── examples    # Kernel usage samples
 ├── include     # Template header files
 ├── pre-commit  # Configuration files for CI code checks and automatic formatting
+├── python      # TLA Dist DSL, fusion examples and tests
 ├── tests       # Unit tests and dynamic tiling tests
 ├── tools       # AscendTimer instrumentation and timing tool
 └── utils       # Common helper code such as operator registration, logging, and shared memory
 ```
 
-## 💻 Software and Hardware Requirements
+## 💻 Requirements for C++ Examples
+
+See the [DSL build guide](docs/en/dsl/build.md) for the Python toolchain and hardware requirements.
 
 - Hardware platforms:
   - **CPU**: `aarch64`/`x86_64`
@@ -59,9 +60,9 @@ If CANN is installed through conda, the toolchain directory layout may differ fr
 `$ASCEND_HOME_PATH/compiler/ccec_compiler/bin/bisheng` instead of
 `$ASCEND_HOME_PATH/tools/bisheng_compiler/bin/bisheng`. The CMake scripts of CATCCOS probe both paths. If they still cannot be found, pass `-DCCEC=/path/to/bisheng` explicitly during CMake configuration.
 
-## 🚀 Quick Start
+## 🚀 C++ Quick Start
 
-Take the `matmul_allreduce` operator sample as an example to quickly get started with CATCCOS operator development:
+The following steps run `matmul_allreduce` on two devices.
 
 1. Install Python dependencies
 

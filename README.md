@@ -1,39 +1,40 @@
 # CATCCOS
 
-## 📌 简介
+[English](README_en.md)
 
-CATCCOS(**CA**NN **T**emplates for **C**ompute-**C**ommunication **O**verlap **S**ubroutines)，中文名为昇腾计算-通信融合算子模板库，是一个聚焦于提供高性能计算通信融合类算子基础模板的代码库。
+CATCCOS（**CA**NN **T**emplates for **C**ompute-**C**ommunication **O**verlap **S**ubroutines）是昇腾计算-通信融合算子模板库。开发者可以用 C++ 模板或 Python DSL 将矩阵计算和跨卡通信编排到同一个 kernel 中，让不同数据块的计算与通信并行执行。
 
-通过抽象分层的方式将计算-通信算子代码模板化。简化通算融合算子开发，解决易用性问题。内存语义实现计算通信细粒度并行，最大化掩盖度；根据计算通信特征，结合硬件架构深度优化，提供极致性能。
-
-本代码仓为CATCCOS代码仓。结合昇腾生态力量，共同设计研发算子模板，并提供典型通算融合算子的高性能实现代码样例。
+[文档索引](docs/README.md) · [C++ 快速上手](docs/zh/quickstart.md) · [Python DSL 快速上手](docs/zh/dsl/quickstart.md) · [DSL 样例](python/tla_dist_dsl/README.md)
 
 ## 🧩 模板分层设计
 
 ![api_level](docs/zh/images/api_level.drawio.svg)
 
-分层详细介绍和各层级 API，见 [文档索引](docs/README.md)；API 分层说明见 [api/api.md](docs/zh/api/api.md))；当前支持算子见 [operators.md](docs/zh/operators.md))。
+[分层 API](docs/zh/api/api.md) · [算子总览](docs/zh/operators.md) · [通信调度](docs/zh/comm_swizzle/comm_swizzle_algorithm.md)
 
 ## 📁 目录结构说明
 
-```bash
+```text
 catccos
-├── 3rdparty    # 依赖的catlass工程文件
-├── docs        # 文档（索引见 docs/README.md，算子见 docs/operators.md）
+├── 3rdparty    # CATLASS、SHMEM 等依赖
+├── docs        # 文档（索引见 docs/README.md，算子见 docs/zh/operators.md）
 ├── examples    # kernel使用样例
 ├── include     # 模板头文件
 ├── pre-commit  # CI 代码检查与自动格式化的配置文件
+├── python      # TLA Dist DSL、通算融合样例和测试
 ├── tests       # 单元测试与动态 tiling 测试
 ├── tools       # AscendTimer 打点计时工具
 └── utils       # 算子注册、日志、共享内存等通用辅助代码
 ```
 
-## 💻 软硬件配套说明
+## 💻 C++ 样例的软硬件要求
+
+Python DSL 的工具链和硬件要求见[源码构建指南](docs/zh/dsl/build.md)。
 
 - 硬件平台:
   - **CPU**: `aarch64`/`x86_64`
   - **NPU**: Atlas A2系列产品、Atlas A3系列产品、Ascend 950PR&950DT系列产品
-  - 各算子的具体硬件支持范围以[算子总览](docs/zh/operators.md))中的“硬件平台”列为准。
+  - 各算子的具体硬件支持范围以[算子总览](docs/zh/operators.md)中的“硬件平台”列为准。
 
   安装 CANN 时，请参考 [CANN 快速安装](https://www.hiascend.com/cann/download?versionId=794&ids=d803%2Ch0501%2Ch0601%2Ch0703&currentTab=1)，按版本、产品系列、CPU 架构和操作系统下载对应软件包，并执行页面提供的安装命令。不确定产品系列时，点击页面中的“我不知道硬件信息”按提示确认。
 
@@ -59,9 +60,9 @@ chmod +x Ascend-cann-toolkit_<version>_linux-<arch>.run
 `$ASCEND_HOME_PATH/compiler/ccec_compiler/bin/bisheng`，而不是
 `$ASCEND_HOME_PATH/tools/bisheng_compiler/bin/bisheng`。CATCCOS 的 CMake 会同时探测上述两种路径；若仍无法找到，可在 CMake 配置时显式传入 `-DCCEC=/path/to/bisheng`。
 
-## 🚀 快速上手
+## 🚀 C++ 快速上手
 
-以`matmul_allreduce`算子样例为例，快速上手CATCCOS算子开发：
+以下步骤在两张卡上运行 `matmul_allreduce`。
 
 1. 安装 Python 依赖
 

@@ -227,7 +227,7 @@ Smoke tests, benchmarks, and the default layout for direct calls disable these t
 
 ## Usage examples
 
-Follow the [dependency and build instructions](../../README.md#dependencies-and-build) and run the examples from
+Follow the [dependency and build instructions](../../../../docs/en/dsl/build.md) and run the examples from
 `python/tla_dist_dsl`. The command-line interface requires PyTorch and NumPy. Running on an NPU also requires
 `torch_npu` and a `shmem` Python package that matches the runtime library.
 
