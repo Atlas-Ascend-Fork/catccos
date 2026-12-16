@@ -1,5 +1,7 @@
 # CATCCOS DGemm组件
 
+Python 通信接口见 [TLA Dist DSL API 参考](../dsl/api.md)。
+
 CATCCOS的分层结构如下所示(以AllGather Matmul为例)，这些组件针对数据类型、数据排布和数学指令进行特化。
 
 | API 层级             | API 类 和/或 函数 名称                   |

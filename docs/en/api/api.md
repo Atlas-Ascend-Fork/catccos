@@ -1,5 +1,7 @@
 # CATCCOS DGemm Components
 
+For Python communication operations, see the [TLA Dist DSL API reference](../dsl/api.md).
+
 The layered structure of CATCCOS is as follows (taking AllGather Matmul as an example). These components are specialized for data types, data layouts, and math instructions.
 
 | API layer           | API class and/or function names        |
