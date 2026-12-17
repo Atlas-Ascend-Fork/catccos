@@ -25,7 +25,7 @@ template <typename T, bool Get, bool Rdma, UDMAAction Action = UDMAAction::Immed
 CATLASS_DEVICE void submitTile(
     memref_t<__gm__ T, 2>* src, memref_t<__gm__ T, 2>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc,
     __ubuf__ uint8_t* scratch, int32_t pe, int32_t qp_idx, int32_t event, aclshmemx_submit_state_t* state = nullptr,
-    uint32_t capacity = 0, uint32_t groupBound = 0)
+    uint32_t capacity = 0)
 {
     uint64_t rows = srcDesc.originShape0 < dstDesc.originShape0 ? srcDesc.originShape0 : dstDesc.originShape0;
     uint64_t columns = srcDesc.originShape1 < dstDesc.originShape1 ? srcDesc.originShape1 : dstDesc.originShape1;
@@ -47,17 +47,12 @@ CATLASS_DEVICE void submitTile(
     constexpr uint64_t maxBytes = Rdma ? UINT32_MAX : 256ULL * 1024 * 1024;
     constexpr uint64_t maxElements = maxBytes / sizeof(T);
     if constexpr (Action != UDMAAction::Immediate) {
-        // Zero selects the checked path. A proven upper bound is constant
-        // after inlining. The pinned SHMEM headers supply the actual SQ depth.
-        if (!groupBound || groupBound >= shm::UDMA_SQ_BASKBLK_CNT) {
-            // Counts include the final request. Check the entire tile before staging
-            // its first WQE. Both original extents are uint32_t, so products fit u64.
-            uint64_t requests = rows * (1 + (columns - 1) / maxElements);
-            uint64_t total = state->pending_count + requests;
-            if (total > capacity || total >= shm::UDMA_SQ_BASKBLK_CNT || (reinterpret_cast<uint64_t>(scratch) & 31)) {
-                aclshmemi_kernel_abort("UDMA submission exceeds UB/SQ capacity or has unaligned scratch\n");
-                return;
-            }
+        // Check the entire tile, including the final request, before staging its first WQE.
+        uint64_t requests = rows * (1 + (columns - 1) / maxElements);
+        uint64_t total = state->pending_count + requests;
+        if (total > capacity || total >= shm::UDMA_SQ_BASKBLK_CNT || (reinterpret_cast<uint64_t>(scratch) & 31)) {
+            aclshmemi_kernel_abort("UDMA submission exceeds UB/SQ capacity or has unaligned scratch\n");
+            return;
         }
     }
     for (uint64_t row = 0; row < rows; ++row) {
@@ -207,28 +202,20 @@ static_assert(ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE == 64);
         aclshmemi_kernel_abort("UDMA DEFER reached quiet or scope exit without SUBMIT\n");
 }
 
-[aicore] __attribute__((always_inline)) void shmem_udma_validate_alignment(int64_t address)
-{
-    if (address & 31)
-        aclshmemi_kernel_abort("UDMA requires 32-byte aligned scratch\n");
-}
-
 [aicore] __attribute__((always_inline)) void shmem_udma_validate_queue(int64_t pe, int64_t qp)
 {
+    // SHMEM's own queue bounds checks are debug-only. Check before narrowing
+    // either operand or making any PE/QP-indexed access.
     auto* device = aclshmemi_get_state();
-    auto* info = aclshmemi_udma_qp_info_fetch();
-    if (!device || !info) {
-        aclshmemi_kernel_abort("UDMA requires initialized resources\n");
+    if (!device || !device->is_aclshmem_initialized || !device->heap_base || pe < 0 || pe >= device->npes ||
+        pe == device->mype) {
+        aclshmemi_kernel_abort("UDMA requires a valid remote PE\n");
         return;
     }
-    // Combine independent metadata checks without serializing the loads.
-    // Validate both indices before narrowing or accessing any queue table.
-    const int invalidPe = static_cast<int>(!device->is_aclshmem_initialized) | !device->heap_base | (pe < 0) |
-                          (pe >= device->npes) | (pe == device->mype);
-    const int invalidQp = static_cast<int>(!info->direct.sq_ptr) | !info->direct.scq_ptr | !info->direct.mem_ptr |
-                          (static_cast<uint64_t>(qp) >= info->qp_num);
-    if (invalidPe | invalidQp)
-        aclshmemi_kernel_abort("UDMA requires a valid remote PE and direct QP\n");
+    auto* info = aclshmemi_udma_qp_info_fetch();
+    if (!info || qp < 0 || static_cast<uint64_t>(qp) >= info->qp_num || !info->direct.sq_ptr || !info->direct.scq_ptr ||
+        !info->direct.mem_ptr)
+        aclshmemi_kernel_abort("UDMA requires a valid direct QP\n");
 }
 
 [aicore] __attribute__((always_inline)) void shmem_udma_check_distinct(
@@ -262,12 +249,12 @@ static_assert(ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE == 64);
 #define REGISTER_UDMA_ACTION(Name, Type, Get, Action)                                                               \
     [aicore] __attribute__((always_inline)) void _mlir_ciface_##Name(                                               \
         memref_t<__gm__ Type, 2>* src, memref_t<__gm__ Type, 2>* dst, memref_t<__ubuf__ uint8_t, 1>* ub,            \
-        DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), int32_t pe, int32_t qpIdx, int32_t event, uint32_t groupBound,  \
+        DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), int32_t pe, int32_t qpIdx, int32_t event,                       \
         aclshmemx_submit_state_t* state)                                                                            \
     {                                                                                                               \
         submitTile<Type, Get, false, UDMAAction::Action>(                                                           \
             src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), reinterpret_cast<__ubuf__ uint8_t*>(localAddr(ub)), \
-            pe, qpIdx, event, state, elementCount(ub) / ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE, groupBound);             \
+            pe, qpIdx, event, state, elementCount(ub) / ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE);                         \
     }
 
 #if TLA_DIST_ENABLE_RDMA

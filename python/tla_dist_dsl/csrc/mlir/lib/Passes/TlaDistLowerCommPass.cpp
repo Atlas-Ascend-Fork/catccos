@@ -24,7 +24,6 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/Interfaces/InferIntRangeInterface.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
@@ -263,87 +262,6 @@ void callUdma(OpBuilder& builder, ModuleOp module, Location loc, StringRef name,
     builder.create<func::CallOp>(loc, getOrCreateAivRuntimeCall(module, name, types), args);
 }
 
-// Zero means the loop is empty or its execution count is not proven.
-uint64_t positiveTrips(scf::ForOp loop)
-{
-    if (!loop)
-        return 0;
-    int64_t lo = constant(loop.getLowerBound()), hi = constant(loop.getUpperBound()), step = constant(loop.getStep());
-    return lo >= 0 && hi > lo && step > 0 ? 1 + (hi - lo - 1) / step : 0;
-}
-
-// Never speculate a validation across a branch, a potentially empty loop
-// or an input defined by the loop. Constants can be rematerialized.
-Operation* validationPoint(Operation* op, ValueRange inputs)
-{
-    while (auto loop = dyn_cast<scf::ForOp>(op->getParentOp())) {
-        if (!positiveTrips(loop) || llvm::any_of(inputs, [&](Value v) {
-                return constant(v) < 0 && loop.getRegion().isAncestor(v.getParentRegion());
-            }))
-            break;
-        op = loop;
-    }
-    return op;
-}
-
-// Use the actual SSA extents after cropping. A signed min with a constant
-// alone does not exclude negative values wrapping to uint32_t in TensorDesc.
-std::optional<ConstantIntRanges> extentRange(Value v, unsigned depth = 0)
-{
-    if (depth > 16)
-        return std::nullopt;
-    if (auto arg = dyn_cast<BlockArgument>(v)) {
-        auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
-        if (!positiveTrips(loop) || loop.getInductionVar() != v)
-            return std::nullopt;
-        unsigned width = ConstantIntRanges::getStorageBitwidth(v.getType());
-        return ConstantIntRanges::fromSigned(
-            llvm::APInt(width, constant(loop.getLowerBound())), llvm::APInt(width, constant(loop.getUpperBound()) - 1));
-    }
-    auto op = dyn_cast<InferIntRangeInterface>(v.getDefiningOp());
-    if (!op || op->getNumResults() != 1 || op->getNumOperands() > 2)
-        return std::nullopt;
-    SmallVector<ConstantIntRanges, 2> inputs;
-    for (Value operand : op->getOperands()) {
-        auto range = extentRange(operand, depth + 1);
-        if (!range)
-            return std::nullopt;
-        inputs.push_back(*range);
-    }
-    std::optional<ConstantIntRanges> result;
-    op.inferResultRanges(inputs, [&](Value output, const ConstantIntRanges& range) {
-        if (v == output)
-            result = range;
-    });
-    return result;
-}
-
-uint64_t maxTileRequests(Operation* op)
-{
-    auto dst = op->getOperand(0).getDefiningOp<::tla::TensorDescOp>();
-    auto src = op->getOperand(1).getDefiningOp<::tla::TensorDescOp>();
-    if (!src || !dst)
-        return 0;
-    auto upper = [](Value extent) -> uint64_t {
-        auto range = extentRange(extent);
-        if (!range || range->smin().isNegative() || range->smax().ugt(UINT32_MAX))
-            return 0;
-        return range->smax().getZExtValue();
-    };
-    uint64_t rows = std::min(upper(src.getOriginShape0()), upper(dst.getOriginShape0()));
-    uint64_t cols = std::min(upper(src.getOriginShape1()), upper(dst.getOriginShape1()));
-    Type element = src.getResult().getType().getPtr().getPointee();
-    if (!rows || !cols || !element.isIntOrFloat())
-        return 0;
-    uint64_t width = element.getIntOrFloatBitWidth();
-    if (width < 8 || width % 8)
-        return 0;
-    // Counting each row separately is also an upper bound for a coalesced
-    // transfer. Each row may itself split into several 256 MiB requests.
-    uint64_t limit = (256ULL << 20) / (width / 8);
-    return rows * (1 + (cols - 1) / limit);
-}
-
 // Track the DEFER sites that can still have live WQEs at a program point.
 // Joins are unions. SUBMIT kills all reaching defers for just its own handle.
 class SubmissionFlow {
@@ -351,7 +269,7 @@ class SubmissionFlow {
     ModuleOp module;
     DenseMap<Value, Value> slots;
     DenseMap<Operation*, ControlRange> buffers;
-    llvm::SmallPtrSet<Operation*, 4> dynamicTiles;
+    llvm::SmallPtrSet<Operation*, 4> dynamicTiles, quiets;
 
     static Value state(Operation* op) { return op->getNumOperands() == 6 ? op->getOperand(5) : Value{}; }
 
@@ -383,15 +301,6 @@ class SubmissionFlow {
         return constant(a) >= 0 && constant(b) >= 0 && constant(a) != constant(b);
     }
 
-    // Queue metadata is fixed throughout a kernel. Reuse a check only if its
-    // insertion point dominates this request in structured control flow.
-    struct QueueCheck {
-        Operation* before;
-        Value pe, qp;
-    };
-    SmallVector<QueueCheck> queueChecks;
-    llvm::SmallPtrSet<Operation*, 4> quiets;
-
     void prepareQueue(Operation* op)
     {
         if (!isa<GetNbiOp, PutNbiOp, QuietOp>(op) || op->getAttrOfType<StringAttr>("transport").getValue() != "udma")
@@ -400,85 +309,15 @@ class SubmissionFlow {
         Value pe = op->getOperand(first), qp = op->getOperand(first + 1);
         if (!state(op) && !quiets.contains(op) && pe.getType().isInteger(32) && qp.getType().isInteger(32))
             return;
-        Operation* before = validationPoint(op, {pe, qp});
-        bool checked = llvm::any_of(queueChecks, [&](const QueueCheck& check) {
-            auto* ancestor = check.before->getBlock()->findAncestorOpInBlock(*op);
-            return ancestor && (ancestor == check.before || check.before->isBeforeInBlock(ancestor)) &&
-                   equal(check.pe, pe) && equal(check.qp, qp);
-        });
-        OpBuilder builder(before);
-        if (!checked) {
-            auto wide = [&](Value value) -> Value {
-                if (constant(value) >= 0)
-                    return builder.create<arith::ConstantIntOp>(op->getLoc(), constant(value), 64);
-                return ::tla::castValueToI64(builder, op->getLoc(), value);
-            };
-            callUdma(builder, module, op->getLoc(), "shmem_udma_validate_queue", {wide(pe), wide(qp)});
-            queueChecks.push_back({before, pe, qp});
-        }
-        builder.setInsertionPoint(op);
+        OpBuilder builder(op);
+        Location loc = op->getLoc();
+        callUdma(
+            builder, module, loc, "shmem_udma_validate_queue",
+            {::tla::castValueToI64(builder, loc, pe), ::tla::castValueToI64(builder, loc, qp)});
         for (unsigned i : {first, first + 1})
             if (op->getOperand(i).getType().isInteger(64))
                 op->setOperand(
                     i, builder.create<arith::TruncIOp>(op->getLoc(), builder.getI32Type(), op->getOperand(i)));
-    }
-
-    // All uses of this state must be in a block ending in an unconditional
-    // SUBMIT, or in fixed-trip DEFER loops inside it. The count starts at zero
-    // after initialization and after every successful execution of that block.
-    void proveCapacity(Value handle)
-    {
-        Operation* last = nullptr;
-        for (Operation* op : handle.getUsers()) {
-            if (op->getAttrOfType<StringAttr>("action").getValue() != "submit")
-                continue;
-            if (last && op->getBlock() != last->getBlock())
-                return;
-            if (!last || last->isBeforeInBlock(op))
-                last = op;
-        }
-        if (!last)
-            return;
-        auto workspace = buffers.lookup(last);
-        uint64_t capacity = std::min<int64_t>(workspace.bytes / 64, INT32_MAX);
-        uint64_t total = 0;
-        Operation* first = last;
-        for (Operation* op : handle.getUsers()) {
-            auto range = buffers.lookup(op);
-            if (range.address != workspace.address || range.offset != workspace.offset ||
-                range.bytes != workspace.bytes)
-                return;
-            uint64_t count = maxTileRequests(op);
-            if (!count || count > capacity - total)
-                return;
-            while (op->getBlock() != last->getBlock()) {
-                auto loop = dyn_cast<scf::ForOp>(op->getParentOp());
-                uint64_t trips = positiveTrips(loop);
-                if (!trips || trips > (capacity - total) / count)
-                    return;
-                count *= trips;
-                op = loop;
-            }
-            if (last->isBeforeInBlock(op))
-                return;
-            if (op->isBeforeInBlock(first))
-                first = op;
-            total += count;
-        }
-        // controlRange already proved that the offset is a multiple of 32.
-        if (!workspace.address.getParentRegion()->isAncestor(first->getParentRegion()))
-            return;
-        int64_t address = constant(workspace.address);
-        if (address < 0) {
-            OpBuilder builder(validationPoint(first, {workspace.address}));
-            callUdma(
-                builder, module, first->getLoc(), "shmem_udma_validate_alignment",
-                {::tla::castValueToI64(builder, first->getLoc(), workspace.address)});
-        } else if (address % 32) {
-            return;
-        }
-        for (Operation* op : handle.getUsers())
-            groupBounds[op] = static_cast<int32_t>(total);
     }
 
     static bool separateAllocations(Value a, Value b)
@@ -554,11 +393,8 @@ class SubmissionFlow {
                 auto descOp = tile.getDefiningOp<::tla::TensorDescOp>();
                 if (!descOp)
                     return op->emitOpError("requires tensor descriptors");
-                auto desc = ::tla::descriptorFromTensorDescOp(descOp);
-                if (failed(desc))
-                    return op->emitOpError("invalid UDMA tensor descriptor");
-                for (unsigned i : {0, 1}) {
-                    int64_t size = constant(desc->originShape[i]);
+                for (Value extent : {descOp.getOriginShape0(), descOp.getOriginShape1()}) {
+                    int64_t size = constant(extent);
                     if (size < 0)
                         dynamicTiles.insert(op);
                     if (!size) {
@@ -690,8 +526,6 @@ class SubmissionFlow {
     }
 
 public:
-    DenseMap<Operation*, int32_t> groupBounds;
-
     explicit SubmissionFlow(ModuleOp module) : module(module) {}
 
     LogicalResult lower()
@@ -721,7 +555,6 @@ public:
         }
         module.walk([&](Operation* op) { prepareQueue(op); });
         for (auto op : states) {
-            proveCapacity(op.getState());
             op.getState().replaceAllUsesWith(slots.lookup(op.getState()));
             op.erase();
         }
@@ -732,9 +565,8 @@ public:
 template <typename NbiOp>
 class LowerNbiPattern final : public OpRewritePattern<NbiOp> {
 public:
-    LowerNbiPattern(
-        MLIRContext* context, DenseMap<Value, Value>& baseMemrefCache, const DenseMap<Operation*, int32_t>& bounds)
-        : OpRewritePattern<NbiOp>(context, /*benefit=*/3), baseMemrefCache(baseMemrefCache), bounds(bounds)
+    LowerNbiPattern(MLIRContext* context, DenseMap<Value, Value>& baseMemrefCache)
+        : OpRewritePattern<NbiOp>(context, /*benefit=*/3), baseMemrefCache(baseMemrefCache)
     {}
 
     LogicalResult matchAndRewrite(NbiOp operation, PatternRewriter& rewriter) const override
@@ -895,10 +727,8 @@ public:
             operands.push_back(operation.getQpIdx());
         if (gmToGm)
             operands.push_back(rewriter.create<arith::ConstantIntOp>(operation.getLoc(), eventId.getInt(), 32));
-        if (action) {
-            operands.push_back(rewriter.create<arith::ConstantIntOp>(operation.getLoc(), bounds.lookup(operation), 32));
+        if (action)
             operands.push_back(resources.back());
-        }
         SmallVector<Type, 40> operandTypes;
         for (Value value : operands)
             operandTypes.push_back(value.getType());
@@ -922,7 +752,6 @@ public:
 
 private:
     DenseMap<Value, Value>& baseMemrefCache;
-    const DenseMap<Operation*, int32_t>& bounds;
 };
 
 static std::string getRmaElementTypeSuffix(Type ty)
@@ -1379,8 +1208,7 @@ public:
             LowerLinearRmaCopyPattern<SimtGetOp>, LowerLinearRmaCopyPattern<SimtPutNbiOp>,
             LowerLinearRmaCopyPattern<SimtGetNbiOp>>(&getContext());
         patterns.add<LowerSimtQuietPattern>(&getContext());
-        patterns.add<LowerNbiPattern<GetNbiOp>, LowerNbiPattern<PutNbiOp>>(
-            &getContext(), baseMemrefCache, flow.groupBounds);
+        patterns.add<LowerNbiPattern<GetNbiOp>, LowerNbiPattern<PutNbiOp>>(&getContext(), baseMemrefCache);
         patterns.add<
             LowerQuietPattern, LowerCollectivePattern<SyncOp>, LowerCollectivePattern<SyncAllOp>,
             LowerCollectivePattern<BarrierOp>, LowerCollectivePattern<BarrierAllOp>>(&getContext());

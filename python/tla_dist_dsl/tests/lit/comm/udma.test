@@ -27,10 +27,8 @@
 // BF16: call @shmem_udma_get_bfloat16_t(
 // BF16: call @shmem_udma_put_bfloat16_t(
 
-// Seven DEFERs plus SUBMIT exactly fill the workspace each round. One more
-// request must keep runtime checks (zero bound) on both calls.
-// RUN: %tla_dist_compile %t/action.mlir -o - | %filecheck %s --check-prefix=ACTION --implicit-check-not='call @shmem_udma_validate_queue'
-// RUN: sed 's/constant 7 : index/constant 8 : index/' %t/action.mlir | %tla_dist_compile - -o - | %filecheck %s --check-prefix=FALLBACK
+// DEFER and SUBMIT validate their queues and share one device state.
+// RUN: %tla_dist_compile %t/action.mlir -o - | %filecheck %s --check-prefix=ACTION
 // RUN: sed '/action = "submit"/d' %t/action.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=OPEN
 // RUN: sed '/action = "submit"/d; /tla_dist.quiet/d' %t/action.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=OPEN
 // RUN: sed '/action = "submit"/s/%%qp, %%ub/%%pe, %%ub/' %t/action.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=MIXED
@@ -40,18 +38,15 @@
 // RUN: awk '/action = "submit"/ { print "\"tla_dist.get\"(%%dst, %%src, %%pe, %%pe) : (!gm, !gm, i32, i32) -> ()" } { print }' %t/action.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=OPEN
 // RUN: awk '/action = "submit"/ { print "tla_dist.barrier_all" } { print }' %t/action.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=OPEN
 // ACTION-LABEL: func.func @action(
-// ACTION-DAG: %[[BOUND:[a-zA-Z0-9_]+]] = llvm.mlir.constant(8 : i32)
-// ACTION-DAG: call @shmem_udma_init(%[[STATE:[a-zA-Z0-9_]+]])
+// ACTION: call @shmem_udma_init(%[[STATE:[a-zA-Z0-9_]+]])
 // ACTION: call @shmem_udma_validate_queue(
-// ACTION: call @shmem_udma_validate_alignment(
-// ACTION: cf.br
-// ACTION: call @shmem_udma_get_defer({{.*}}, %[[BOUND]], %[[STATE]])
-// ACTION: call @shmem_udma_get_submit({{.*}}, %[[BOUND]], %[[STATE]])
+// ACTION: call @shmem_udma_get_defer({{.*}}, %[[STATE]])
+// ACTION-SAME: : ({{.*}}>, {{((i64, ){24})}}i32, i32, i32, !llvm.ptr) -> ()
+// ACTION: call @shmem_udma_validate_queue(
+// ACTION: call @shmem_udma_get_submit({{.*}}, %[[STATE]])
+// ACTION-SAME: : ({{.*}}>, {{((i64, ){24})}}i32, i32, i32, !llvm.ptr) -> ()
+// ACTION: call @shmem_udma_validate_queue(
 // ACTION: call @shmem_udma_quiet(
-// FALLBACK-LABEL: func.func @action(
-// FALLBACK: %[[ZERO:[a-zA-Z0-9_]+]] = llvm.mlir.constant(0 : i32)
-// FALLBACK: call @shmem_udma_get_defer({{.*}}, %[[ZERO]], %{{.*}})
-// FALLBACK: call @shmem_udma_get_submit({{.*}}, %[[ZERO]], %{{.*}})
 // OPEN: unsubmitted UDMA DEFER
 // MIXED: active SubmitState requires the same direction, PE, QP, UB and event
 
@@ -111,17 +106,9 @@ module {
       %ptr = tla.alloc_ptr{size_bytes = 512} -> !tla.ptr<f32, ub, 32>
       %ub = tla.make_tensor_like %ptr like %src layoutTag(<RowMajor>) : !tla.ptr<f32, ub, 32>, !gm -> !ub
       %state = tla_dist.submit_state
-      %zero = arith.constant 0 : index
-      %one = arith.constant 1 : index
-      %rounds = arith.constant 3 : index
-      %count = arith.constant 7 : index
-      scf.for %r = %zero to %rounds step %one {
-        scf.for %i = %zero to %count step %one {
-          tla_dist.get_nbi %dst, %src, %pe, %qp, %ub, %state {action = "defer", event_id = 0 : i32, transport = "udma"} : !gm, !gm, i32, i32, !ub, i64
-        }
-        tla_dist.get_nbi %dst, %src, %pe, %qp, %ub, %state {action = "submit", event_id = 0 : i32, transport = "udma"} : !gm, !gm, i32, i32, !ub, i64
-        tla_dist.quiet %pe, %qp {transport = "udma"} : i32, i32
-      }
+      tla_dist.get_nbi %dst, %src, %pe, %qp, %ub, %state {action = "defer", event_id = 0 : i32, transport = "udma"} : !gm, !gm, i32, i32, !ub, i64
+      tla_dist.get_nbi %dst, %src, %pe, %qp, %ub, %state {action = "submit", event_id = 0 : i32, transport = "udma"} : !gm, !gm, i32, i32, !ub, i64
+      tla_dist.quiet %pe, %qp {transport = "udma"} : i32, i32
     }) : () -> ()
     tla.return
   }
