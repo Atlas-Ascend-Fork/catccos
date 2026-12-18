@@ -24,16 +24,12 @@ enum class UDMAAction { Immediate, Defer, Submit };
 template <typename T, bool Get, bool Rdma, UDMAAction Action = UDMAAction::Immediate>
 CATLASS_DEVICE void submitTile(
     memref_t<__gm__ T, 2>* src, memref_t<__gm__ T, 2>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc,
-    __ubuf__ uint8_t* scratch, int32_t pe, int32_t qp_idx, int32_t event, aclshmemx_submit_state_t* state = nullptr,
-    uint32_t capacity = 0)
+    __ubuf__ uint8_t* scratch, int32_t pe, int32_t qp_idx, int32_t event, aclshmemx_submit_state_t* state = nullptr)
 {
     uint64_t rows = srcDesc.originShape0 < dstDesc.originShape0 ? srcDesc.originShape0 : dstDesc.originShape0;
     uint64_t columns = srcDesc.originShape1 < dstDesc.originShape1 ? srcDesc.originShape1 : dstDesc.originShape1;
-    if (!rows || !columns) {
-        if constexpr (Action == UDMAAction::Submit)
-            aclshmemi_kernel_abort("UDMA SUBMIT requires a non-empty tile\n");
+    if (!rows || !columns)
         return;
-    }
     if (srcDesc.stride0 == columns && dstDesc.stride0 == columns) {
         columns *= rows;
         rows = 1;
@@ -46,15 +42,6 @@ CATLASS_DEVICE void submitTile(
     // to 256 MiB. SHMEM's typed API takes elements, including for each chunk.
     constexpr uint64_t maxBytes = Rdma ? UINT32_MAX : 256ULL * 1024 * 1024;
     constexpr uint64_t maxElements = maxBytes / sizeof(T);
-    if constexpr (Action != UDMAAction::Immediate) {
-        // Check the entire tile, including the final request, before staging its first WQE.
-        uint64_t requests = rows * (1 + (columns - 1) / maxElements);
-        uint64_t total = state->pending_count + requests;
-        if (total > capacity || total >= shm::UDMA_SQ_BASKBLK_CNT || (reinterpret_cast<uint64_t>(scratch) & 31)) {
-            aclshmemi_kernel_abort("UDMA submission exceeds UB/SQ capacity or has unaligned scratch\n");
-            return;
-        }
-    }
     for (uint64_t row = 0; row < rows; ++row) {
         auto from = source + row * srcDesc.stride0;
         auto to = target + row * dstDesc.stride0;
@@ -188,42 +175,10 @@ extern "C" {
 
 #if ((defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510) || (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510))
 
+// LowerComm initializes both 32-bit fields with one zero store.
+static_assert(aclshmemx_submit_state_t{}.pending_count == 0 && aclshmemx_submit_state_t{}.reserved == 0);
 static_assert(sizeof(aclshmemx_submit_state_t) == 8 && alignof(aclshmemx_submit_state_t) == 4);
 static_assert(ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE == 64);
-
-[aicore] __attribute__((always_inline)) void shmem_udma_init(aclshmemx_submit_state_t* state)
-{
-    *state = aclshmemx_submit_state_t{};
-}
-
-[aicore] __attribute__((always_inline)) void shmem_udma_require_submitted(aclshmemx_submit_state_t* state)
-{
-    if (state->pending_count)
-        aclshmemi_kernel_abort("UDMA DEFER reached quiet or scope exit without SUBMIT\n");
-}
-
-[aicore] __attribute__((always_inline)) void shmem_udma_validate_queue(int64_t pe, int64_t qp)
-{
-    // SHMEM's own queue bounds checks are debug-only. Check before narrowing
-    // either operand or making any PE/QP-indexed access.
-    auto* device = aclshmemi_get_state();
-    if (!device || !device->is_aclshmem_initialized || !device->heap_base || pe < 0 || pe >= device->npes ||
-        pe == device->mype) {
-        aclshmemi_kernel_abort("UDMA requires a valid remote PE\n");
-        return;
-    }
-    auto* info = aclshmemi_udma_qp_info_fetch();
-    if (!info || qp < 0 || static_cast<uint64_t>(qp) >= info->qp_num || !info->direct.sq_ptr || !info->direct.scq_ptr ||
-        !info->direct.mem_ptr)
-        aclshmemi_kernel_abort("UDMA requires a valid direct QP\n");
-}
-
-[aicore] __attribute__((always_inline)) void shmem_udma_check_distinct(
-    aclshmemx_submit_state_t* other, int64_t pe, int64_t qp, int64_t otherPe, int64_t otherQp)
-{
-    if (other->pending_count && pe == otherPe && qp == otherQp)
-        aclshmemi_kernel_abort("UDMA queue already has deferred requests\n");
-}
 
 #define REGISTER_SHMEM_REMOTE_COPY(Name, Direction, Transport, DType)                                                \
     [aicore]                                                                                                         \
@@ -254,7 +209,7 @@ static_assert(ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE == 64);
     {                                                                                                               \
         submitTile<Type, Get, false, UDMAAction::Action>(                                                           \
             src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), reinterpret_cast<__ubuf__ uint8_t*>(localAddr(ub)), \
-            pe, qpIdx, event, state, elementCount(ub) / ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE);                         \
+            pe, qpIdx, event, state);                                                                               \
     }
 
 #if TLA_DIST_ENABLE_RDMA

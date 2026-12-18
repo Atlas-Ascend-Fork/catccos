@@ -429,7 +429,9 @@ Direct UDMA supports three actions for [`put_nbi`](#put_nbi) and [`get_nbi`](#ge
 - `DEFER` stages all segments of the tile in UB. Empty tiles have no effect.
 - `SUBMIT` adds a nonempty tile, submits the group on its last segment and resets the state for reuse.
 
-Reserve 64 B per work queue entry (WQE), including the final tile. Count each physical request after row splitting and 256 MiB chunking. The group must contain fewer WQEs than the send queue depth. A full workspace never triggers submission.
+An empty `SUBMIT` has no effect. If you omit a nonempty `SUBMIT`, the deferred requests remain unpublished even at `quiet` or scope exit.
+
+The caller must provide a valid remote PE, QP and enough contiguous UB for the whole group. Reserve 64 B per work queue entry (WQE), including the final tile. Count each physical request after row splitting and 256 MiB chunking. Keep the total below the send queue depth. The DSL does not check group capacity or submit automatically.
 
 ### `SubmitState`
 
@@ -452,7 +454,7 @@ with tla.vector():
     direct.quiet(pe, submit)
 ```
 
-- Keep the direction, PE, QP, event and contiguous 32-byte aligned UB workspace fixed until `SUBMIT` returns. Reserve the workspace exclusively. Concurrent groups need distinct queues, states, events and disjoint workspaces.
+- Keep the direction, PE, QP, event and contiguous 32-byte aligned UB workspace fixed until `SUBMIT` returns. Reserve the workspace exclusively. Concurrent groups need distinct queues, states, events and disjoint workspaces. The caller must prevent conflicts.
 - In a device loop, choose between fixed parameter objects and submit the last nonempty tile. Finish the group before blocking GET/PUT, an automatic barrier that can wait on QP 0, or scope exit.
 - Call [`quiet`](direct.md#quiet) after submission before reading GET results or reusing PUT sources.
 

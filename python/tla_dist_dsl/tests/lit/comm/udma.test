@@ -27,28 +27,16 @@
 // BF16: call @shmem_udma_get_bfloat16_t(
 // BF16: call @shmem_udma_put_bfloat16_t(
 
-// DEFER and SUBMIT validate their queues and share one device state.
+// DEFER and SUBMIT share one device state.
 // RUN: %tla_dist_compile %t/action.mlir -o - | %filecheck %s --check-prefix=ACTION
-// RUN: sed '/action = "submit"/d' %t/action.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=OPEN
-// RUN: sed '/action = "submit"/d; /tla_dist.quiet/d' %t/action.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=OPEN
-// RUN: sed '/action = "submit"/s/%%qp, %%ub/%%pe, %%ub/' %t/action.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=MIXED
-// RUN: awk '/action = "submit"/ { print "tla.copy %%ub, %%src : !ub, !gm" } { print }' %t/action.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=CLOBBER
-// CLOBBER: write may clobber a deferred UDMA workspace
-// Blocking RMA and automatic barriers can implicitly quiet the default UDMA queue.
-// RUN: awk '/action = "submit"/ { print "\"tla_dist.get\"(%%dst, %%src, %%pe, %%pe) : (!gm, !gm, i32, i32) -> ()" } { print }' %t/action.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=OPEN
-// RUN: awk '/action = "submit"/ { print "tla_dist.barrier_all" } { print }' %t/action.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=OPEN
 // ACTION-LABEL: func.func @action(
-// ACTION: call @shmem_udma_init(%[[STATE:[a-zA-Z0-9_]+]])
-// ACTION: call @shmem_udma_validate_queue(
+// ACTION: %[[STATE:[a-zA-Z0-9_]+]] = llvm.alloca
+// ACTION: llvm.store {{.*}}, %[[STATE]]
 // ACTION: call @shmem_udma_get_defer({{.*}}, %[[STATE]])
 // ACTION-SAME: : ({{.*}}>, {{((i64, ){24})}}i32, i32, i32, !llvm.ptr) -> ()
-// ACTION: call @shmem_udma_validate_queue(
 // ACTION: call @shmem_udma_get_submit({{.*}}, %[[STATE]])
 // ACTION-SAME: : ({{.*}}>, {{((i64, ){24})}}i32, i32, i32, !llvm.ptr) -> ()
-// ACTION: call @shmem_udma_validate_queue(
 // ACTION: call @shmem_udma_quiet(
-// OPEN: unsubmitted UDMA DEFER
-// MIXED: active SubmitState requires the same direction, PE, QP, UB and event
 
 // Operand and synchronization diagnostics.
 // RUN: sed 's/size_bytes = 512/size_bytes = 64/g' %t/copy.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=CAPACITY

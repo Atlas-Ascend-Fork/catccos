@@ -84,8 +84,6 @@ template <typename Op>
 mlir::LogicalResult verifyNbi(Op op)
 {
     auto action = op.getActionAttr();
-    if (op.getTransport() != "udma" && (!op.getPe().getType().isInteger(32) || !op.getQpIdx().getType().isInteger(32)))
-        return op.emitOpError("requires i32 PE and QP indices");
     auto resources = op.getResources();
     if (action) {
         if (op.getTransport() != "udma" || (action.getValue() != "defer" && action.getValue() != "submit"))

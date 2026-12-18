@@ -23,7 +23,6 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
@@ -33,7 +32,6 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -181,14 +179,10 @@ LogicalResult checkMteScratch(
     return success();
 }
 
-struct ControlRange {
-    Value address;
-    int64_t offset;
-    int64_t bytes;
-};
-
-// A zero requested size selects all contiguous WQE slots in the scratch tile.
-FailureOr<ControlRange> controlRange(Operation* op, const ::tla::TensorDescriptor& desc, int64_t bytes)
+// SHMEM uses the scratch as raw storage. Pass a byte memref whose start is
+// the actual tile address, including the offset from its backing allocation.
+FailureOr<Value> buildControlBuffer(
+    Operation* op, const ::tla::TensorDescriptor& desc, int64_t bytes, PatternRewriter& rewriter)
 {
     auto capacity = ::tla::getStaticAllocationElementCount(desc.base);
     if (failed(capacity) || desc.addrspace != "ub" || desc.layoutTag != ::LayoutTag::RowMajor ||
@@ -202,14 +196,6 @@ FailureOr<ControlRange> controlRange(Operation* op, const ::tla::TensorDescripto
         constant(desc.stride[1]) != 1)
         return op->emitOpError("requires a statically known contiguous UB scratch region"), failure();
     int64_t elementBytes = bits / 8;
-    if (!bytes) {
-        int64_t contiguousRows = stride == cols ? rows : 1;
-        if (contiguousRows > *capacity / cols)
-            return op->emitOpError("UDMA workspace exceeds allocation"), failure();
-        bytes = contiguousRows * cols * elementBytes / 64 * 64;
-        if (!bytes)
-            return op->emitOpError("UDMA requires at least one 64-byte WQE slot"), failure();
-    }
     int64_t requiredElements = (bytes + elementBytes - 1) / elementBytes;
     int64_t requiredRows = (requiredElements - 1) / cols + 1;
     if (rows < requiredRows || (requiredRows > 1 && stride != cols))
@@ -225,23 +211,14 @@ FailureOr<ControlRange> controlRange(Operation* op, const ::tla::TensorDescripto
     if (offsetBytes % 32 != 0)
         return op->emitOpError("UB scratch tile start must be 32-byte aligned"), failure();
 
-    auto ptr = desc.base.getDefiningOp<::tla::IntToPtrOp>();
-    return ControlRange{ptr.getAddr(), offsetBytes, bytes};
-}
-
-FailureOr<Value> buildControlBuffer(
-    Operation* op, const ::tla::TensorDescriptor& desc, int64_t bytes, PatternRewriter& rewriter)
-{
-    auto range = controlRange(op, desc, bytes);
-    if (failed(range))
-        return failure();
     Location loc = op->getLoc();
-    Value address = ::tla::castValueToI64(rewriter, loc, range->address);
-    if (range->offset)
+    auto ptr = desc.base.getDefiningOp<::tla::IntToPtrOp>();
+    Value address = ::tla::castValueToI64(rewriter, loc, ptr.getAddr());
+    if (offsetBytes)
         address =
-            rewriter.create<arith::AddIOp>(loc, address, rewriter.create<arith::ConstantIntOp>(loc, range->offset, 64));
+            rewriter.create<arith::AddIOp>(loc, address, rewriter.create<arith::ConstantIntOp>(loc, offsetBytes, 64));
     auto space = cast<MemRefType>(desc.bridgedBaseMemrefType).getMemorySpace();
-    auto bufferType = MemRefType::get({range->bytes}, rewriter.getI8Type(), AffineMap(), space);
+    auto bufferType = MemRefType::get({bytes}, rewriter.getI8Type(), AffineMap(), space);
     Value buffer = rewriter.create<hivm::PointerCastOp>(loc, bufferType, address).getResult();
     // Match the descriptor ABI of the device helper. A fully static memref
     // would let HIVMC select its bare-pointer calling convention for quiet.
@@ -256,311 +233,20 @@ bool usesAutoSync(Operation* op)
     return false;
 }
 
-void callUdma(OpBuilder& builder, ModuleOp module, Location loc, StringRef name, ValueRange args)
+// Allocate once per site, even in a loop. Initialize each time the constructor runs.
+void lowerSubmitState(SubmitStateOp op, func::FuncOp function)
 {
-    SmallVector<Type> types(args.getTypes());
-    builder.create<func::CallOp>(loc, getOrCreateAivRuntimeCall(module, name, types), args);
+    OpBuilder builder = OpBuilder::atBlockBegin(&function.front());
+    Location loc = op.getLoc();
+    Value one = builder.create<LLVM::ConstantOp>(loc, builder.getI32IntegerAttr(1));
+    Value slot =
+        builder.create<LLVM::AllocaOp>(loc, LLVM::LLVMPointerType::get(op.getContext()), builder.getI64Type(), one, 8);
+    builder.setInsertionPoint(op);
+    Value zero = builder.create<LLVM::ConstantOp>(loc, builder.getI64IntegerAttr(0));
+    builder.create<LLVM::StoreOp>(loc, zero, slot);
+    op.getState().replaceAllUsesWith(slot);
+    op.erase();
 }
-
-// Track the DEFER sites that can still have live WQEs at a program point.
-// Joins are unions. SUBMIT kills all reaching defers for just its own handle.
-class SubmissionFlow {
-    using Pending = llvm::SetVector<Operation*>;
-    ModuleOp module;
-    DenseMap<Value, Value> slots;
-    DenseMap<Operation*, ControlRange> buffers;
-    llvm::SmallPtrSet<Operation*, 4> dynamicTiles, quiets;
-
-    static Value state(Operation* op) { return op->getNumOperands() == 6 ? op->getOperand(5) : Value{}; }
-
-    // The frontend can emit a fresh integer conversion at every call site,
-    // before CSE. Compare identical casts of the same input, never truncations.
-    static Operation* indexCast(Value v)
-    {
-        Operation* op = v.getDefiningOp();
-        if (!op || op->getNumOperands() != 1 || op->getNumResults() != 1)
-            return nullptr;
-        if (isa<arith::ExtSIOp, arith::ExtUIOp, UnrealizedConversionCastOp>(op) ||
-            (isa<arith::IndexCastOp>(op) && v.getType().isInteger(64)))
-            return op;
-        return nullptr;
-    }
-
-    static bool equal(Value a, Value b)
-    {
-        if (a == b || (constant(a) >= 0 && constant(a) == constant(b)))
-            return true;
-        auto* lhs = indexCast(a);
-        auto* rhs = indexCast(b);
-        return lhs && rhs && lhs->getName() == rhs->getName() && a.getType() == b.getType() &&
-               equal(lhs->getOperand(0), rhs->getOperand(0));
-    }
-
-    static bool distinct(Value a, Value b)
-    {
-        return constant(a) >= 0 && constant(b) >= 0 && constant(a) != constant(b);
-    }
-
-    void prepareQueue(Operation* op)
-    {
-        if (!isa<GetNbiOp, PutNbiOp, QuietOp>(op) || op->getAttrOfType<StringAttr>("transport").getValue() != "udma")
-            return;
-        unsigned first = isa<QuietOp>(op) ? 0 : 2;
-        Value pe = op->getOperand(first), qp = op->getOperand(first + 1);
-        if (!state(op) && !quiets.contains(op) && pe.getType().isInteger(32) && qp.getType().isInteger(32))
-            return;
-        OpBuilder builder(op);
-        Location loc = op->getLoc();
-        callUdma(
-            builder, module, loc, "shmem_udma_validate_queue",
-            {::tla::castValueToI64(builder, loc, pe), ::tla::castValueToI64(builder, loc, qp)});
-        for (unsigned i : {first, first + 1})
-            if (op->getOperand(i).getType().isInteger(64))
-                op->setOperand(
-                    i, builder.create<arith::TruncIOp>(op->getLoc(), builder.getI32Type(), op->getOperand(i)));
-    }
-
-    static bool separateAllocations(Value a, Value b)
-    {
-        // Do not assume disjointness for addresses selected by control flow.
-        auto allocation = [](Value v) {
-            return v.getDefiningOp() && v.getDefiningOp()->hasAttr(::tla::kAllocSizeBytesMetadataAttrName);
-        };
-        return !equal(a, b) && allocation(a) && allocation(b);
-    }
-
-    static bool overlap(ControlRange a, ControlRange b)
-    {
-        if (a.address == b.address)
-            return a.offset < b.offset + b.bytes && b.offset < a.offset + a.bytes;
-        return !separateAllocations(a.address, b.address);
-    }
-
-    LogicalResult checkWrite(Operation* op, Value dst, const Pending& pending)
-    {
-        auto type = dyn_cast<::tla::TlaTensorType>(dst.getType());
-        if (!type || type.getPtr().getAddrspace() != ::AddressSpace::ub)
-            return success();
-        auto desc = dst.getDefiningOp<::tla::TensorDescOp>();
-        auto ptr = desc ? desc.getBase().getDefiningOp<::tla::IntToPtrOp>() : ::tla::IntToPtrOp{};
-        for (Operation* prior : pending)
-            if (!ptr || !separateAllocations(ptr.getAddr(), buffers.lookup(prior).address) ||
-                op->getAttr("event_id") == prior->getAttr("event_id"))
-                return op->emitOpError("write may clobber a deferred UDMA workspace or event");
-        return success();
-    }
-
-    LogicalResult requireSubmitted(Operation* prior, OpBuilder& builder, bool emit)
-    {
-        // A conditional submit inside a runtime loop can close the group
-        // on its last iteration. Check the actual native count on that path.
-        auto loop = prior->getParentOfType<scf::ForOp>();
-        bool conditionalSubmit = loop && llvm::any_of(state(prior).getUsers(), [&](Operation* user) {
-                                     auto action = user->getAttrOfType<StringAttr>("action");
-                                     return loop->isAncestor(user) && action && action.getValue() == "submit";
-                                 });
-        if (!conditionalSubmit && !dynamicTiles.contains(prior))
-            return prior->emitOpError("unsubmitted UDMA DEFER at quiet or scope exit");
-        if (emit)
-            callUdma(builder, module, prior->getLoc(), "shmem_udma_require_submitted", {slots.lookup(state(prior))});
-        return success();
-    }
-
-    LogicalResult check(Operation* op, Pending& pending, bool emit)
-    {
-        bool quiet = isa<QuietOp>(op);
-        bool udma = op->getAttrOfType<StringAttr>("transport").getValue() == "udma";
-        Value handle = state(op);
-        auto action = op->getAttrOfType<StringAttr>("action");
-        if (!quiet && (handle || !pending.empty())) {
-            if (!udma)
-                return op->emitOpError("cannot mix transports while UDMA requests are deferred");
-            if (op->getNumOperands() < 5)
-                return op->emitOpError("requires a UDMA workspace");
-            auto ub = op->getOperand(4).getDefiningOp<::tla::TensorDescOp>();
-            if (!ub)
-                return op->emitOpError("requires a UDMA workspace descriptor");
-            auto desc = ::tla::descriptorFromTensorDescOp(ub);
-            if (failed(desc))
-                return op->emitOpError("invalid UDMA workspace descriptor");
-            auto range = controlRange(op, *desc, handle ? 0 : 256);
-            if (failed(range))
-                return failure();
-            buffers[op] = *range;
-        }
-        if (handle) {
-            for (Value tile : op->getOperands().take_front(2)) {
-                auto descOp = tile.getDefiningOp<::tla::TensorDescOp>();
-                if (!descOp)
-                    return op->emitOpError("requires tensor descriptors");
-                for (Value extent : {descOp.getOriginShape0(), descOp.getOriginShape1()}) {
-                    int64_t size = constant(extent);
-                    if (size < 0)
-                        dynamicTiles.insert(op);
-                    if (!size) {
-                        if (action.getValue() == "submit")
-                            return op->emitOpError("UDMA SUBMIT requires a non-empty tile");
-                        return success();
-                    }
-                }
-            }
-        }
-        if (!udma) {
-            if (quiet && !pending.empty() && op->getNumOperands() == 3)
-                return checkWrite(op, op->getOperand(2), pending);
-            return success();
-        }
-        Value pe = op->getOperand(quiet ? 0 : 2), qp = op->getOperand(quiet ? 1 : 3);
-        OpBuilder builder(op);
-        for (Operation* prior : pending.getArrayRef()) {
-            Value other = state(prior), oldPe = prior->getOperand(2), oldQp = prior->getOperand(3);
-            bool same = equal(pe, oldPe) && equal(qp, oldQp);
-            bool sameEvent = op->getAttr("event_id") == prior->getAttr("event_id");
-            if (handle == other) {
-                auto a = buffers.lookup(op), b = buffers.lookup(prior);
-                if (!same || !sameEvent || op->getName() != prior->getName() || a.address != b.address ||
-                    a.offset != b.offset || a.bytes != b.bytes)
-                    return op->emitOpError("active SubmitState requires the same direction, PE, QP, UB and event");
-                continue;
-            }
-            if (!quiet && (sameEvent || overlap(buffers.lookup(op), buffers.lookup(prior))))
-                return op->emitOpError("deferred UDMA requests require distinct events and non-overlapping UB");
-            if (same) {
-                if (!quiet)
-                    return op->emitOpError("UDMA queue already has deferred requests on another SubmitState");
-                if (failed(requireSubmitted(prior, builder, emit)))
-                    return failure();
-            } else if (emit && !distinct(pe, oldPe) && !distinct(qp, oldQp)) {
-                // Different runtime PE/QP inputs can still select the same physical queue.
-                SmallVector<Value> args{slots.lookup(other)};
-                for (Value v : {pe, qp, oldPe, oldQp}) {
-                    if (constant(v) >= 0)
-                        args.push_back(builder.create<arith::ConstantIntOp>(op->getLoc(), constant(v), 64));
-                    else if (v.getParentRegion()->isAncestor(op->getParentRegion()))
-                        args.push_back(::tla::castValueToI64(builder, op->getLoc(), v));
-                    else
-                        return op->emitOpError("requires loop-invariant UDMA PE and QP inputs");
-                }
-                callUdma(builder, module, op->getLoc(), "shmem_udma_check_distinct", args);
-            }
-        }
-        if (quiet) {
-            if (emit)
-                quiets.insert(op);
-            pending.remove_if(
-                [&](Operation* prior) { return equal(pe, prior->getOperand(2)) && equal(qp, prior->getOperand(3)); });
-        } else if (handle) {
-            if (action.getValue() == "submit")
-                pending.remove_if([&](Operation* prior) { return state(prior) == handle; });
-            else
-                pending.insert(op);
-        }
-        return success();
-    }
-
-    LogicalResult visit(Block& block, Pending& pending, bool emit)
-    {
-        for (Operation& op : block) {
-            if (auto branch = dyn_cast<scf::IfOp>(op)) {
-                Pending other = pending;
-                if (failed(visit(branch.getThenRegion().front(), pending, emit)) ||
-                    (!branch.getElseRegion().empty() && failed(visit(branch.getElseRegion().front(), other, emit))))
-                    return failure();
-                pending.insert(other.begin(), other.end());
-            } else if (auto loop = dyn_cast<scf::ForOp>(op)) {
-                // The transfer only generates or kills sites. One union with
-                // the backedge reaches the fixed point, including zero trips.
-                Pending backedge = pending;
-                if (failed(visit(*loop.getBody(), backedge, false)))
-                    return failure();
-                for (Operation* prior : backedge)
-                    for (Value v : {prior->getOperand(2), prior->getOperand(3), buffers.lookup(prior).address}) {
-                        while (auto* cast = indexCast(v))
-                            v = cast->getOperand(0);
-                        if (constant(v) < 0 && loop.getRegion().isAncestor(v.getParentRegion()))
-                            return prior->emitOpError("deferred UDMA resources must be loop invariant");
-                    }
-                pending.insert(backedge.begin(), backedge.end());
-                if (emit) {
-                    backedge = pending;
-                    if (failed(visit(*loop.getBody(), backedge, true)))
-                        return failure();
-                }
-            } else if (isa<GetNbiOp, PutNbiOp, QuietOp>(op)) {
-                if (failed(check(&op, pending, emit)))
-                    return failure();
-            } else if (!pending.empty() && isa<GetOp, PutOp, BarrierOp, BarrierAllOp>(op)) {
-                // Blocking copies may use SHMEM's configured scratch and event.
-                // Automatic barriers can quiet the default direct queue (QP 0).
-                auto transport = op.getAttrOfType<StringAttr>("transport");
-                auto conflicts = [&](Operation* prior) {
-                    return isa<GetOp, PutOp>(op) ||
-                           ((!transport || transport.getValue() == "auto") && constant(prior->getOperand(3)) <= 0);
-                };
-                OpBuilder builder(&op);
-                for (Operation* prior : pending)
-                    if (conflicts(prior) && failed(requireSubmitted(prior, builder, emit)))
-                        return failure();
-                pending.remove_if(conflicts);
-            } else if (!pending.empty() && isa<::tla::CopyOp, ::tla::ScalarStoreOp>(op)) {
-                if (failed(checkWrite(&op, op.getOperand(0), pending)))
-                    return failure();
-            } else if (op.getNumRegions()) {
-                auto nestedAction = op.walk([](Operation* nested) {
-                    if (isa<SubmitStateOp>(nested) || (isa<GetNbiOp, PutNbiOp>(nested) && state(nested)))
-                        return WalkResult::interrupt();
-                    return WalkResult::advance();
-                });
-                if (!pending.empty() || nestedAction.wasInterrupted())
-                    return op.emitOpError("unsupported UDMA submission control flow");
-            }
-        }
-        OpBuilder builder = OpBuilder::atBlockEnd(&block);
-        if (block.mightHaveTerminator())
-            builder.setInsertionPoint(block.getTerminator());
-        for (Operation* prior : pending)
-            if (state(prior).getParentBlock() == &block && failed(requireSubmitted(prior, builder, emit)))
-                return failure();
-        pending.remove_if([&](Operation* prior) { return state(prior).getParentBlock() == &block; });
-        return success();
-    }
-
-public:
-    explicit SubmissionFlow(ModuleOp module) : module(module) {}
-
-    LogicalResult lower()
-    {
-        SmallVector<SubmitStateOp> states;
-        llvm::SetVector<Block*> bodies;
-        module.walk([&](SubmitStateOp op) { states.push_back(op); });
-        for (auto op : states) {
-            auto function = op->getParentOfType<func::FuncOp>();
-            if (!function || function.empty())
-                return op.emitOpError("requires an AIV function");
-            bodies.insert(&op->getParentOfType<::tla::VectorOp>().getBody().front());
-            // Exactly one 8-byte object per site, even inside device loops.
-            OpBuilder builder = OpBuilder::atBlockBegin(&function.getBody().front());
-            Location loc = op.getLoc();
-            auto one = builder.create<LLVM::ConstantOp>(loc, builder.getI32Type(), builder.getI32IntegerAttr(1));
-            Value slot = builder.create<LLVM::AllocaOp>(
-                loc, LLVM::LLVMPointerType::get(module.getContext()), builder.getI64Type(), one, 4);
-            slots[op.getState()] = slot;
-            builder.setInsertionPoint(op);
-            callUdma(builder, module, loc, "shmem_udma_init", {slot});
-        }
-        for (Block* body : bodies) {
-            Pending pending;
-            if (failed(visit(*body, pending, true)))
-                return failure();
-        }
-        module.walk([&](Operation* op) { prepareQueue(op); });
-        for (auto op : states) {
-            op.getState().replaceAllUsesWith(slots.lookup(op.getState()));
-            op.erase();
-        }
-        return success();
-    }
-};
 
 template <typename NbiOp>
 class LowerNbiPattern final : public OpRewritePattern<NbiOp> {
@@ -705,13 +391,10 @@ public:
 
         SmallVector<Value, 40> operands = {*srcMemref, *dstMemref};
         if (ubDesc) {
+            // Explicit UDMA uses the base address of the first 64-byte WQE.
+            int64_t bytes = action ? 64 : (transport == "rdma" ? 128 : 256);
             auto ubMemref = transport == "mte" ? buildRuntimeMemref(*ubDesc) :
-                                                 buildControlBuffer(
-                                                     operation, *ubDesc,
-                                                     action              ? 0 :
-                                                     transport == "rdma" ? 128 :
-                                                                           256,
-                                                     rewriter);
+                                                 buildControlBuffer(operation, *ubDesc, bytes, rewriter);
             if (failed(ubMemref))
                 return operation->emitOpError("failed to materialize the UB scratch runtime memref"), failure();
             operands.push_back(*ubMemref);
@@ -1007,8 +690,6 @@ public:
             return op.emitOpError("RDMA is not enabled for this module"), failure();
         SmallVector<Value> args{op.getPe(), op.getQpIdx()};
         if (transport == "rdma") {
-            if (!args[0].getType().isInteger(32) || !args[1].getType().isInteger(32))
-                return op.emitOpError("requires i32 PE and QP indices");
             if (!op.getUbTensor() || !op.getEventIdAttr())
                 return op.emitOpError("requires both a UB scratch tensor and event_id"), failure();
             auto tile = op.getUbTensor().getDefiningOp<::tla::TensorDescOp>();
@@ -1173,7 +854,9 @@ public:
             if (!function->removeAttr(kCommKernelAttr) && !containsCommunication(function))
                 continue;
             hasCommunication = true;
-            function.walk([](Operation* copy) {
+            function.walk([&](Operation* copy) {
+                if (auto state = dyn_cast<SubmitStateOp>(copy))
+                    return lowerSubmitState(state, function);
                 if (!isa<::tla::CopyOp, GetNbiOp, PutNbiOp>(copy))
                     return;
                 OpBuilder builder(copy);
@@ -1186,11 +869,6 @@ public:
         }
         if (!hasCommunication) {
             module->removeAttr(kRdmaBackendAttr);
-            return;
-        }
-        SubmissionFlow flow(module);
-        if (failed(flow.lower())) {
-            signalPassFailure();
             return;
         }
         DenseMap<Value, Value> baseMemrefCache;

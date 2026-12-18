@@ -26,7 +26,6 @@ from ._comm import (
     _build_simt_udma_qp_idx_operand,
     _create_dist_op,
     _event_id_attr,
-    _queue_operands,
     _require_scalar_or_simt_region,
     _tensor_descriptor,
 )
@@ -327,7 +326,8 @@ def _build_nbi(
     operands = [
         dst_value,
         src_value,
-        *_queue_operands(pe, qp_idx, udma=transport == "udma", loc=loc),
+        _as_integer_value(pe, 32, loc=loc),
+        _as_integer_value(qp_idx, 32, loc=loc),
     ]
     operands.extend(
         _build_scratch_operands(

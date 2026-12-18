@@ -230,7 +230,7 @@ def test_udma_action_contract():
         ordinary.action = params.Action.SUBMIT
 
 
-def test_udma_share_state_and_preserve_wide_indices():
+def test_udma_share_submit_state():
     params = tla_dist.params
 
     @tla.kernel
@@ -255,8 +255,8 @@ def test_udma_share_state_and_preserve_wide_indices():
     assert len(copies) == 2 and all(_operands(line)[-1] == handle for line in copies)
     assert 'action = "defer"' in copies[0] and 'action = "submit"' in copies[1]
     quiet = next(line for line in text.splitlines() if "tla_dist.quiet" in line)
-    assert "action" not in quiet and "i64, i64" in quiet
-    assert "arith.trunci" not in text
+    assert "action" not in quiet and "i32, i32" in quiet
+    assert all("i32, i32" in line for line in copies)
 
 
 @pytest.mark.parametrize("transport", ["rdma", "udma"])

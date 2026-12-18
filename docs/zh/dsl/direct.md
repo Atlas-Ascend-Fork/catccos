@@ -72,7 +72,7 @@ quiet(
 | `pe` | `IndexLike` | 对端的 WORLD rank，取值为 `[0, n_pes())`。 |
 | `params` | `UDMARemoteCopyParams \| RDMARemoteCopyParams` | 后端与 `qp_idx` 须和提交时相同。UDMA 仅读取队列编号，RDMA 还需 128 B UB 和 `event_id`。 |
 
-使用 [UDMA 显式提交](rma.md#submitstate)时，先用 `SUBMIT` 提交整组请求，再调用 `quiet`。等待仍有暂存请求的队列会报错。等待时可复用提交参数。
+使用 [UDMA 显式提交](rma.md#submitstate)时，最后一个非空 tile 使用 `SUBMIT`，随后可复用提交参数调用 `quiet`。`quiet` 只等待已提交的请求，暂存在 UB 中的请求仍未提交。
 
 由提交请求的 AIV 在复用本地缓冲区前调用。多队列场景下逐一等待所有相关的 `(pe, qp_idx)`。如需对端开始消费数据，完成后再[发送信号](#signal_op)或参加约定的集合操作。参见[参数与事件](rma.md#remotecopyparams)。
 

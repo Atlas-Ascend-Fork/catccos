@@ -72,7 +72,7 @@ quiet(
 | `pe` | `IndexLike` | Peer rank in WORLD in the range `[0, n_pes())`. |
 | `params` | `UDMARemoteCopyParams \| RDMARemoteCopyParams` | Match the submission backend and `qp_idx`. UDMA only uses the queue index. RDMA also requires 128 B of UB and an `event_id`. |
 
-For [explicit UDMA groups](rma.md#submitstate), use `SUBMIT` on the last tile before calling `quiet`. Waiting on a queue with deferred requests is an error. You can reuse the submission parameters for the wait.
+For [explicit UDMA groups](rma.md#submitstate), use `SUBMIT` on the last nonempty tile before calling `quiet`. You can reuse the submission parameters. `quiet` waits only for submitted requests and leaves deferred requests in UB.
 
 Call from the issuing AIV before reusing local storage. Wait on each active `(pe, qp_idx)` pair. To coordinate remote consumption, [send a signal](#signal_op) or join an agreed collective after completion. See [parameters and events](rma.md#remotecopyparams).
 
