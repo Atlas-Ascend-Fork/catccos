@@ -14,8 +14,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -41,49 +39,30 @@ def test_top_level_build_is_opt_in() -> None:
     assert "if(CATCCOS_ENABLE_TLA_DIST_DSL)" in top_level
 
 
-@pytest.mark.parametrize("pinned,preloaded", [(True, False), (False, False), (True, True)])
-def test_catlass_source_selection_preserves_other_imports(tmp_path, pinned, preloaded) -> None:
-    source_root = tmp_path / "project/python/tla_dist_dsl"
-    package = source_root / "catccos"
-    package.mkdir(parents=True)
-    (package / "__init__.py").write_text(_text("catccos/__init__.py"), encoding="utf-8")
-    installed_root = tmp_path / "installed"
-    installed_catlass = installed_root / "catlass"
-    installed_catlass.mkdir(parents=True)
-    (installed_catlass / "__init__.py").write_text('origin = "installed"\n', encoding="utf-8")
-    (installed_root / "import_probe.py").write_text('origin = "installed"\n', encoding="utf-8")
-    if pinned:
-        pinned_root = tmp_path / "project/3rdparty/catlass/python/tla_dsl"
-        pinned_catlass = pinned_root / "catlass"
-        pinned_catlass.mkdir(parents=True)
-        (pinned_catlass / "__init__.py").write_text('from . import sibling\norigin = "pinned"\n', encoding="utf-8")
-        (pinned_catlass / "sibling.py").write_text('origin = "pinned"\n', encoding="utf-8")
-        (pinned_root / "import_probe.py").write_text('origin = "pinned"\n', encoding="utf-8")
-    expected = "pinned" if pinned and not preloaded else "installed"
+def test_import_uses_environment_catlass_even_with_populated_submodule(tmp_path) -> None:
+    package = tmp_path / "python/tla_dist_dsl/catccos"
+    pinned = tmp_path / "3rdparty/catlass/python/tla_dsl/catlass"
+    installed = tmp_path / "site-packages/catlass"
+    for directory in (package, pinned, installed):
+        directory.mkdir(parents=True)
+    (package / "__init__.py").write_text(_text("catccos/__init__.py"))
+    (pinned / "__init__.py").write_text('raise AssertionError("unexpected submodule import")')
+    (installed / "__init__.py").touch()
     script = f"""
 import sys
-sys.path.extend([{str(source_root)!r}, {str(installed_root)!r}])
-if {preloaded!r}:
-    import catlass
-original_path = sys.path.copy()
+sys.path.extend([{str(package.parent)!r}, {str(installed.parent)!r}])
+before = sys.path.copy(), sys.meta_path.copy()
 import catccos
-assert sys.path == original_path
-assert ('catlass' in sys.modules) == {preloaded!r}
+assert (sys.path, sys.meta_path) == before
+assert "catlass" not in sys.modules
 import catlass
-assert catlass.origin == {expected!r}
-if catlass.origin == 'pinned':
-    assert catlass.sibling.origin == 'pinned'
-import import_probe
-assert import_probe.origin == 'installed'
+assert catlass.__file__ == {str(installed / "__init__.py")!r}
 """
-    result = subprocess.run(
+    subprocess.run(
         [sys.executable, "-I", "-S", "-c", script],
         env={k: v for k, v in os.environ.items() if k != "ASCEND_HOME_PATH"},
-        check=False,
-        capture_output=True,
-        text=True,
+        check=True,
     )
-    assert result.returncode == 0, result.stderr
 
 
 def test_namespace_import_survives_unavailable_catlass() -> None:

@@ -31,10 +31,11 @@ def static_tensor_type(rank, padded=False):
 
 class LaunchAbiTests(unittest.TestCase):
     def assert_abi_matches_catlass(self, types, *, require_abi=True):
-        from catccos.tla_dist.compiler import _native_pipeline
         from catlass import _tla_type_bridge
         from catlass._mlir import ir
         from catlass.compiler_bridge import lower_tlair_module_to_mlir
+
+        from catccos.tla_dist.compiler import _native_pipeline
 
         args = ", ".join(f"%arg{i}: {ty}" for i, ty in enumerate(types))
         arg_attrs = ", ".join("{tla.dynamic_gm}" if ty.startswith("memref") else "{}" for ty in types)
@@ -116,6 +117,22 @@ class LaunchAbiTests(unittest.TestCase):
         ):
             with self.subTest(ty=ty):
                 self.assert_abi_matches_catlass([ty, "index", "index"], require_abi=False)
+
+
+def test_cli_uses_only_package_binary(tmp_path, monkeypatch):
+    from catccos.tla_dist import compiler_bridge
+
+    package = tmp_path / "catccos/tla_dist"
+    external = tmp_path / "TlaDistCompile"
+    external.touch(mode=0o755)
+    monkeypatch.setenv("TLA_DIST_DSL_COMPILE", str(external))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(compiler_bridge, "__file__", str(package / "compiler_bridge.py"))
+    assert compiler_bridge.resolve_tla_dist_compile() is None
+    bundled = package / "bin/TlaDistCompile"
+    bundled.parent.mkdir(parents=True)
+    bundled.touch(mode=0o755)
+    assert compiler_bridge.resolve_tla_dist_compile() == bundled
 
 
 def test_cli_returns_lowered_ir_and_pass_dump(tmp_path, monkeypatch):

@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import subprocess
 import sys
 from functools import lru_cache
@@ -28,27 +27,23 @@ _MODULES = ("amo", "collective", "direct", "mem", "rma")
 
 
 def _inputs() -> Path:
-    package = Path(__file__).resolve().parent
-    bundled = package / "tla_dist/bc_src"
-    if bundled.is_dir():
-        return bundled
-    build = Path(os.environ.get("TLA_DIST_DSL_BUILD_DIR", package.parent / "csrc/mlir/build"))
-    inputs = build / "python/catccos/tla_dist/bc_src"
+    inputs = Path(__file__).parent / "tla_dist/bc_src"
     if not (inputs / "Vector").is_dir():
-        raise RuntimeError("Run build.sh to prepare the CATCCOS bitcode sources.")
+        raise RuntimeError(f"Missing CATCCOS bitcode sources at {inputs}. Reinstall ascend-catccos or run build.sh.")
     return inputs
 
 
 @lru_cache(maxsize=1)
 def _shmem_root() -> Path:
     spec = find_spec("shmem")
+    roots = [_inputs() / "shmem"]
     if spec and spec.origin:
-        root = Path(spec.origin).resolve().parent
-        if all((root / "src" / subdir).is_dir() for subdir in ("device", "device_simt", "host_device")):
+        roots.insert(0, Path(spec.origin).parent)
+    for root in roots:
+        if (root / "include/shmem.h").is_file() and all(
+            (root / "src" / subdir).is_dir() for subdir in ("device", "device_simt", "host_device")
+        ):
             return root
-    build = Path(os.environ.get("TLA_DIST_DSL_BUILD_DIR", Path(__file__).resolve().parents[1] / "csrc/mlir/build"))
-    if (build / "shmem_headers/include/shmem.h").is_file():
-        return (build / "shmem_headers").resolve()
     raise RuntimeError("Install cann-shmem with the device, device_simt and host_device headers.")
 
 

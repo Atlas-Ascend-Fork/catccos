@@ -10,8 +10,6 @@
 
 from __future__ import annotations
 
-import os
-import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,35 +20,10 @@ from catlass.execution import TlaKernelCompileError, TlaRuntimeUnavailableError
 from .._rdma import _get_rdma_config
 
 
-def _project_root() -> Path:
-    return Path(__file__).resolve().parents[2]
-
-
 def resolve_tla_dist_compile() -> Path | None:
-    """Locate the TLA_DIST command-line compiler without requiring an env script."""
-    candidates: list[Path] = []
-    explicit = os.getenv("TLA_DIST_DSL_COMPILE")
-    if explicit:
-        candidates.append(Path(explicit).expanduser())
-
-    package_dir = Path(__file__).resolve().parent
-    project_root = _project_root()
-    candidates.extend(
-        (
-            package_dir / "bin" / "TlaDistCompile",
-            project_root / "csrc" / "mlir" / "build" / "python" / "catccos" / "tla_dist" / "bin" / "TlaDistCompile",
-            project_root / "csrc" / "mlir" / "build" / "tools" / "tla_dist-compile" / "TlaDistCompile",
-        )
-    )
-    which = shutil.which("TlaDistCompile")
-    if which:
-        candidates.append(Path(which))
-
-    for candidate in candidates:
-        resolved = candidate.resolve()
-        if resolved.is_file():
-            return resolved
-    return None
+    """Return the file compiler distributed with this package."""
+    compiler = Path(__file__).parent / "bin" / "TlaDistCompile"
+    return compiler if compiler.is_file() else None
 
 
 @dataclass(frozen=True)
@@ -69,8 +42,7 @@ def lower_tlair_to_mlir_cli(
     compiler = resolve_tla_dist_compile()
     if compiler is None:
         raise TlaRuntimeUnavailableError(
-            "TlaDistCompile was not found. Run python/tla_dist_dsl/build.sh or set "
-            "TLA_DIST_DSL_COMPILE to the TlaDistCompile executable."
+            "Missing catccos/tla_dist/bin/TlaDistCompile. Reinstall ascend-catccos or run build.sh."
         )
 
     input_path = mlir_path.with_suffix(".tlair.mlir")
@@ -95,7 +67,6 @@ def lower_tlair_to_mlir_cli(
             check=True,
             capture_output=True,
             text=True,
-            env=os.environ.copy(),
         )
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr or ""

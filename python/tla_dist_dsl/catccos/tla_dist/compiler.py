@@ -11,10 +11,7 @@
 from __future__ import annotations
 
 import hashlib
-import importlib
-import importlib.util
 import json
-import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -51,27 +48,10 @@ def _fingerprint_file(path):
     return str(path), _file_digest(path, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns))
 
 
-@lru_cache(maxsize=1)
 def _native_pipeline():
-    try:
-        return importlib.import_module(f"{__package__}._pipeline")
-    except ModuleNotFoundError as exc:
-        if exc.name != f"{__package__}._pipeline":
-            raise
-        # A source checkout stores the module beside the build-tree CLI.
-        native_dir = Path(
-            os.environ.get(
-                "TLA_DIST_DSL_BUILD_DIR",
-                Path(__file__).resolve().parents[2] / "csrc/mlir/build",
-            )
-        )
-        modules = list((native_dir / "python/catccos/tla_dist").glob("_pipeline*.so"))
-        if len(modules) != 1:
-            raise
-        spec = importlib.util.spec_from_file_location(f"{__package__}._pipeline", modules[0])
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
+    from . import _pipeline
+
+    return _pipeline
 
 
 def _pipeline_extension():

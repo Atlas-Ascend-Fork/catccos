@@ -4,4 +4,6 @@ __pycache__/
 .artifacts/
 /examples/fusion_ops/artifacts/
 csrc/mlir/build/
+/catccos/tla_dist/bc_src
+/catccos/tla_dist/bin/TlaDistCompile
 dist/

@@ -21,8 +21,6 @@ import pytest
 
 @pytest.fixture(scope="module")
 def example():
-    import catccos  # noqa: F401 - bootstrap the pinned Catlass package
-
     pytest.importorskip("catlass._mlir.ir")
     source = Path(__file__).resolve().parents[1] / "examples/fusion_ops/matmul_reduce_scatter.py"
     spec = importlib.util.spec_from_file_location("mmrs_stages_example", source)

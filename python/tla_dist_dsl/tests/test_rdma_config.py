@@ -36,6 +36,24 @@ def test_non_hns_does_not_probe_firmware(selection, monkeypatch, selected, backe
     probe.assert_not_called()
 
 
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_default_hns_without_devices_skips_firmware_probe(selection, monkeypatch):
+    selection.update(selection_source="package_default", probe_status="sysfs_no_devices")
+    probe = Mock()
+    monkeypatch.setattr(_rdma, "_hinicadm5", probe)
+    assert _rdma._get_rdma_config() == _rdma.RdmaConfig("HNS_1825", 1)
+    probe.assert_not_called()
+
+
+def test_default_hns_with_incomplete_probe_still_checks_firmware(selection, monkeypatch):
+    selection.update(selection_source="package_default", probe_status="sysfs_incomplete")
+    probe = Mock(side_effect=FileNotFoundError("hinicadm5"))
+    monkeypatch.setattr(_rdma, "_hinicadm5", probe)
+    with pytest.warns(RuntimeWarning, match="firmware detection failed"):
+        assert _rdma._get_rdma_config() == _rdma.RdmaConfig("HNS_1825", 1)
+    probe.assert_called_once_with("info")
+
+
 def test_missing_selection_disables_rdma(selection):
     selection.clear()
     with pytest.warns(RuntimeWarning, match="Unknown SHMEM backend"):

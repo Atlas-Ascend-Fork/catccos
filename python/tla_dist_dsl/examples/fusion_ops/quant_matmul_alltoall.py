@@ -16,10 +16,10 @@ import sys
 from contextlib import ExitStack
 from pathlib import Path
 
-from catccos import tla_dist  # Bootstrap the pinned Catlass before importing it.
 from catlass import tla
 from catlass.core_api import _remap_tensor_like_prefix_fields_for_layout_trees, _resolve_arch_layout_tag
 
+from catccos import tla_dist
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 from common import WORKSPACE_STAGES, TilingParams

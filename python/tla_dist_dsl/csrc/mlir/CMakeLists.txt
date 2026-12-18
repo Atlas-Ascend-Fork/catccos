@@ -53,15 +53,12 @@ set(TLA_DIST_PYTHON_OUTPUT_DIR
     "${CMAKE_CURRENT_BINARY_DIR}/python/catccos/tla_dist")
 set(TLA_DIST_BC_INPUTS_DIR "${TLA_DIST_PYTHON_OUTPUT_DIR}/bc_src")
 file(MAKE_DIRECTORY "${TLA_DIST_BC_INPUTS_DIR}")
-# Drop the old build-time configuration and header links on incremental builds.
-file(REMOVE_RECURSE "${TLA_DIST_BC_INPUTS_DIR}/shmem")
-file(REMOVE "${TLA_DIST_BC_INPUTS_DIR}/rdma_flags.txt" "${TLA_DIST_PYTHON_OUTPUT_DIR}/bin/TlaDistCompile.json")
 
-# Hatch packages this tree. Directory links keep the editable build on the live sources.
+# Keep editable builds on the live sources.
 file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/bc/Vector" "${TLA_DIST_BC_INPUTS_DIR}/Vector" SYMBOLIC)
 file(CREATE_LINK "${CATCCOS_ROOT}/include" "${TLA_DIST_BC_INPUTS_DIR}/include" SYMBOLIC)
-# Source-only fallback outside the wheel, for builds without an installed SHMEM package.
-file(CREATE_LINK "${TLA_DIST_DSL_SHMEM_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/shmem_headers" SYMBOLIC)
+# Offline source builds can compile bitcode without a SHMEM wheel.
+file(CREATE_LINK "${TLA_DIST_DSL_SHMEM_ROOT}" "${TLA_DIST_BC_INPUTS_DIR}/shmem" SYMBOLIC)
 
 # Build both the MLIR dispatch and device exports from the frontend type table.
 find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)

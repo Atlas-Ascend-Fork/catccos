@@ -31,7 +31,7 @@ target_link_libraries(TlaDistCompile PRIVATE
 add_dependencies(TlaDistCompile TlaDistCompilePipeline TlaDistPasses)
 
 # Preserve the normal build-tree tool path for diagnostics and also include a
-# copy in the Python package payload used by catccos.tla_dist.compile.
+# copy in the Python package for file-based lowering.
 add_custom_command(TARGET TlaDistCompile POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E make_directory
           "${TLA_DIST_PYTHON_OUTPUT_DIR}/bin"

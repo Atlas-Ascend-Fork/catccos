@@ -43,7 +43,9 @@ Check that `native_load.ok` is `true` and `multi_so_conflict.detected` is `false
 
 CATCCOS reads the backend selected by SHMEM once per process and uses it for both bitcode compilation and MLIR lowering. If the backend is unavailable, explicit RDMA operations fail during lowering. MTE and direct UDMA remain available. Restart Python after changing the configuration.
 
-For HNS_1825, CATCCOS uses `hinicadm5` to check each card's NPU firmware and hiroce5 driver. A card uses on-chip PI when both versions exceed `30.5.1.36`. CATCCOS sets `ACLSHMEMI_HNS_1825_PI_ON_CHIP` to 0 only when detection succeeds on all cards and none uses on-chip PI. Mixed modes or incomplete detection trigger a warning and select 1. This setting contributes to the bitcode cache key.
+When SHMEM finds no RDMA devices in sysfs and defaults to HNS_1825, CATCCOS skips the firmware check and uses `ACLSHMEMI_HNS_1825_PI_ON_CHIP=1` for offline compilation.
+
+For other HNS_1825 configurations, CATCCOS uses `hinicadm5` to check each card's NPU firmware and hiroce5 driver. A card uses on-chip PI when both versions exceed `30.5.1.36`. CATCCOS sets `ACLSHMEMI_HNS_1825_PI_ON_CHIP` to 0 only when detection succeeds on all cards and none uses on-chip PI. Mixed modes or incomplete detection trigger a warning and select 1. This setting contributes to the bitcode cache key.
 
 ## 3. Build AscendNPU-IR
 
@@ -90,11 +92,26 @@ Run from the CATCCOS root. To choose a cache directory, set `CATLASS_DSL_CACHE_D
 
 `bash build.sh` builds the CATLASS type bridge, the CATCCOS `_pipeline` extension and `TlaDistCompile`. It prints `CATCCOS TLA_DIST build complete` on success.
 
+The build script links the extension, `bc_src` and CLI into the editable package. When the installed SHMEM device headers are unavailable, offline source builds use the headers linked from the SHMEM submodule. The wheel excludes that link.
+
+`build.sh` installs the pinned `3rdparty/catlass/python/tla_dsl` submodule in editable mode in the active Python environment. At runtime, Python resolves `catlass` normally in either import order. Build and run in the same environment. To check the loaded path, run `python -c "import catlass; print(catlass.__file__)"`.
+
 On the first import of `catccos` with CANN active, CATCCOS uses `ccec` and `llvm-link` from `$ASCEND_HOME_PATH/bin` to build two SHMEM bitcode files. The compiler links `shmem.aiv.c310.bc` for AIV communication kernels and `shmem.mix_aiv.c310.bc` for MIX kernels.
 
-CATCCOS stores both files in the CATLASS bitcode cache. If you set `CATLASS_DSL_CACHE_DIR`, the path is `$CATLASS_DSL_CACHE_DIR/bc/catccos/<key>/`. Ranks sharing the cache build the files once. Later processes reuse them while the device sources, tracked headers, type table, RDMA settings and toolchain stay the same. For offline compilation in a source checkout, the DSL can fall back to the SHMEM headers configured in the build tree.
+CATCCOS stores both files in the CATLASS bitcode cache. If you set `CATLASS_DSL_CACHE_DIR`, the path is `$CATLASS_DSL_CACHE_DIR/bc/catccos/<key>/`. Ranks sharing the cache build the files once. Later processes reuse them while the device sources, tracked headers, type table, RDMA settings and toolchain stay the same.
 
 From the repository root, [generate IR and verify two-device results](quickstart.md).
+
+### Verify the combined wheel
+
+The release wheel bundles `catccos` with `catlass` built from the same pinned submodule, including native extensions and compilation resources for both. The CATCCOS `pyproject.toml` therefore omits the `ascend-catlass` dependency. A wheel built from `python/tla_dist_dsl` alone contains only `catccos` and requires a matching CATLASS installation.
+
+To verify the release, put only the combined wheel and [wheel_smoke.py](../../../python/tla_dist_dsl/tests/wheel_smoke.py) in an empty directory outside the checkout. Activate a fresh Python environment, load CANN and run the commands below in that directory. The test checks that both modules come from the same wheel and verifies both import orders, cold-cache bitcode builds and compilation of AIV and MIX communication kernels.
+
+```bash
+python -m pip install ./*.whl
+python -I wheel_smoke.py
+```
 
 ## Troubleshooting and options
 
@@ -106,7 +123,7 @@ From the repository root, [generate IR and verify two-device results](quickstart
 | Clean and rebuild the DSL | In `python/tla_dist_dsl`, run `bash build.sh --clean` to remove local DSL build and packaging artifacts and rebuild both CATLASS DSL and CATCCOS DSL. |
 | Configure the compiler cache or print IR | Set `CATLASS_DSL_CACHE`, `CATLASS_DSL_CACHE_DIR`, `CATLASS_DSL_FORCE_RECOMPILE` or `CATLASS_DSL_PRINT_IR` before starting Python. |
 | Build through the top-level CMake project | Configure `-DCATCCOS_ENABLE_TLA_DIST_DSL=ON` and build `tla_dist-compiler`. |
-| Lower MLIR offline | Run `TlaDistCompile input.mlir -o lowered.mlir`. For RDMA, add `--rdma-backend=XSCALE` or `--rdma-backend=HNS_1825`. The module attribute `tla_dist.rdma_backend` takes precedence over the CLI option. Set `TLA_DIST_DSL_COMPILE` for an external CLI. |
+| Lower MLIR offline | Run `TlaDistCompile input.mlir -o lowered.mlir`. For RDMA, add `--rdma-backend=XSCALE` or `--rdma-backend=HNS_1825`. The module attribute `tla_dist.rdma_backend` takes precedence over the CLI option. The Python file compiler only uses the bundled `bin/TlaDistCompile`. |
 
 ## Developer tests
 

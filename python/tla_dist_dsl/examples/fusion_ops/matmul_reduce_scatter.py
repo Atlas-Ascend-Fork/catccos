@@ -50,11 +50,10 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-# Import TLA_DIST first so it bootstraps the pinned Catlass package and unified
-# native type bridge before the compute DSL is imported directly.
-from catccos import tla_dist  # isort: skip
 from catlass import bc_compile, tla
 from catlass import types as tla_types
+
+from catccos import tla_dist
 
 # Support direct execution from the fusion_ops directory.
 sys.path.append(str(Path(__file__).resolve().parents[1]))

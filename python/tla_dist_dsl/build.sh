@@ -110,6 +110,25 @@ fi
 cmake "${cmake_args[@]}"
 cmake --build "${build_dir}" --target tla_dist-compiler
 
+# Editable imports and wheel packaging use the same artifacts, even for a custom build directory.
+# create symlinks to the build artifacts in the package directory so that developer can use the
+# same import path as the installed package.
+native_dir="$(cd "${build_dir}/python/catccos/tla_dist" && pwd)"
+package_dir="${tla_dist_root}/catccos/tla_dist"
+pipeline="_pipeline$(python -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')"
+mkdir -p "${package_dir}/bin"
+for artifact in "${pipeline}" bc_src bin/TlaDistCompile; do
+  if [[ ! -e "${native_dir}/${artifact}" ]]; then
+    echo "error: missing build artifact: ${native_dir}/${artifact}" >&2
+    exit 1
+  fi
+  if [[ -e "${package_dir}/${artifact}" && ! -L "${package_dir}/${artifact}" ]]; then
+    echo "error: refusing to replace ${package_dir}/${artifact}" >&2
+    exit 1
+  fi
+  ln -sfnT "${native_dir}/${artifact}" "${package_dir}/${artifact}"
+done
+
 echo "CATCCOS TLA_DIST build complete: ${build_dir}"
 echo "Built the CATLASS bridge, CATCCOS _pipeline extension and TlaDistCompile."
 echo "Install the CATCCOS Python package:"

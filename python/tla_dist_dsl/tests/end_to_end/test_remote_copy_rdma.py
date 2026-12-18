@@ -19,9 +19,9 @@ from datetime import timedelta
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-# Bootstrap pinned Catlass before importing it.
-from catccos import tla_dist  # isort: skip
 from catlass import bc_compile, tla
+
+from catccos import tla_dist
 
 # (rows, columns, source row stride, destination row stride, dynamic ABI)
 GEOMETRIES = {

@@ -13,8 +13,6 @@ import runpy
 
 import pytest
 
-import catccos  # noqa: F401 - bootstrap the pinned Catlass package
-
 pytest.importorskip("catlass._mlir.ir", reason="the native MLIR Python package is not installed")
 
 

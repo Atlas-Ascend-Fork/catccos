@@ -78,6 +78,12 @@ def _get_rdma_config() -> RdmaConfig:
     if selected == "950_xscale":
         return RdmaConfig("XSCALE")
     if selected == "950_hns1825":
+        # SHMEM also selects HNS_1825 for offline compilation without a visible RDMA device.
+        if (
+            selection.get("selection_source") == "package_default"
+            and selection.get("probe_status") == "sysfs_no_devices"
+        ):
+            return RdmaConfig("HNS_1825", 1)
         return RdmaConfig("HNS_1825", _detect_pi_on_chip())
     if selected not in ("950", "910"):
         warnings.warn(f"Unknown SHMEM backend {selected!r}. RDMA disabled.", RuntimeWarning)

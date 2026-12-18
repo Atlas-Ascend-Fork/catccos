@@ -17,10 +17,15 @@ from packaging.tags import sys_tags
 
 class NativeWheelTag(BuildHookInterface):
     def initialize(self, version, build_data):
-        native_dir = Path(self.root) / "csrc/mlir/build/python/catccos/tla_dist"
-        suffix = sysconfig.get_config_var("EXT_SUFFIX")
-        if not (native_dir / f"_pipeline{suffix}").is_file():
-            raise RuntimeError("Run build.sh with the wheel's Python interpreter before packaging CATCCOS.")
+        package = Path(self.root) / "catccos/tla_dist"
+        pipeline = f"_pipeline{sysconfig.get_config_var('EXT_SUFFIX')}"
+        # Only package CATCCOS inputs. The source-only shmem link points to a full checkout.
+        for name in (pipeline, "bin/TlaDistCompile", "bc_src/Vector", "bc_src/include", "bc_src/RemoteCopyTypes.inc"):
+            source = package / name
+            if not source.exists():
+                raise RuntimeError(f"Missing {name}. Run build.sh with the wheel's Python interpreter.")
+            if version != "editable":
+                build_data["force_include"][str(source.resolve())] = f"catccos/tla_dist/{name}"
         tag = next(sys_tags())
         platform = sysconfig.get_platform().replace("-", "_").replace(".", "_")
         build_data["pure_python"] = False

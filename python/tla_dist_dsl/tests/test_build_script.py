@@ -58,6 +58,13 @@ def build_harness(tmp_path):
                     "role": role, "args": args,
                     "env": {key: os.environ.get(key) for key in keys},
                 }) + "\\n")
+            if role == "cmake" and args[0] == "--build":
+                import sysconfig
+                native = Path(args[1]) / "python/catccos/tla_dist"
+                (native / "bin").mkdir(parents=True, exist_ok=True)
+                (native / "bc_src").mkdir(exist_ok=True)
+                (native / "bin/TlaDistCompile").touch()
+                (native / ("_pipeline" + sysconfig.get_config_var("EXT_SUFFIX"))).touch()
             if role == "catlass":
                 status = int(os.environ.get("BUILD_TEST_CATLASS_EXIT", "0"))
                 if status:
@@ -153,6 +160,20 @@ def test_build_uses_repository_catlass_before_downstream_cmake(build_harness, br
     assert f"-DTLA_DIST_DSL_SHMEM_ROOT={harness.shmem}" in configure
     assert f"-Dpybind11_DIR={harness.pybind_dir}" in configure
     assert calls[2]["args"] == ["--build", str(harness.build_dir), "--target", "tla_dist-compiler"]
+
+
+def test_rebuild_updates_package_links_when_build_directory_changes(build_harness):
+    harness = build_harness
+    package = harness.dsl / "catccos/tla_dist"
+    for directory in (harness.build_dir, harness.tmp_path / "other build"):
+        harness.env["TLA_DIST_DSL_BUILD_DIR"] = str(directory.relative_to(harness.tmp_path))
+        result, _ = harness.run()
+        assert result.returncode == 0, result.stderr
+        native = directory / "python/catccos/tla_dist"
+        (pipeline,) = package.glob("_pipeline*.so")
+        for artifact in (pipeline, package / "bc_src", package / "bin/TlaDistCompile"):
+            assert artifact.is_symlink()
+            assert artifact.samefile(native / artifact.relative_to(package))
 
 
 def test_build_defaults_to_shmem_submodule_even_with_installed_wheel(build_harness):

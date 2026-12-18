@@ -18,10 +18,11 @@ import pytest
 import catccos  # noqa: F401
 
 pytest.importorskip("catlass._mlir.ir")
+from catlass import bc_compile
+
 from catccos import _bc_compile as shmem
 from catccos._rdma import RdmaConfig
 from catccos.tla_dist import compiler
-from catlass import bc_compile
 
 
 @pytest.fixture
@@ -52,6 +53,20 @@ def test_missing_bitcode_fails_without_rebuilding(backend_inputs, monkeypatch):
     monkeypatch.setattr(shmem, "_build_if_missing", lambda cfg: pytest.fail("unexpected rebuild"))
     with pytest.raises(compiler.TlaRuntimeUnavailableError, match="Missing SHMEM bitcode.*import catccos"):
         compiler._additional_bitcodes("aiv")
+
+
+def test_offline_build_uses_linked_headers_only_when_missing_from_package(tmp_path, monkeypatch):
+    inputs = tmp_path / "bc_src"
+    installed = tmp_path / "installed"
+    monkeypatch.setattr(shmem, "_inputs", lambda: inputs)
+    monkeypatch.setattr(shmem, "find_spec", lambda name: SimpleNamespace(origin=installed / "__init__.py"))
+    with pytest.raises(RuntimeError, match="Install cann-shmem"):
+        shmem._shmem_root.__wrapped__()
+    for root in (inputs / "shmem", installed):
+        for subdir in ("include", "src/device", "src/device_simt", "src/host_device"):
+            (root / subdir).mkdir(parents=True)
+        (root / "include/shmem.h").touch()
+        assert shmem._shmem_root.__wrapped__() == root
 
 
 def test_unavailable_toolchain_is_deferred_to_compile(monkeypatch):

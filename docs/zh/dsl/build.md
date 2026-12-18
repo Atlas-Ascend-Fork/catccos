@@ -43,7 +43,9 @@ shmem-config --diagnose
 
 CATCCOS 在每个进程中读取一次 SHMEM 选定的后端，bitcode 编译和 MLIR 转换共用该选择。后端不可用时，显式 RDMA 操作会在 MLIR 转换时报错，MTE 和直连 UDMA 仍可用。更改配置后请重启 Python 进程。
 
-使用 HNS_1825 时，CATCCOS 通过 `hinicadm5` 检查各卡的 NPU 固件和 hiroce5 驱动版本。两者都高于 `30.5.1.36` 时该卡使用片上 PI。只有所有卡均检测成功且均使用非片上 PI 时，`ACLSHMEMI_HNS_1825_PI_ON_CHIP` 才取 0。检测不完整或模式混用时会告警并取 1。该配置参与 bitcode 缓存匹配。
+当 SHMEM 在 sysfs 中未发现 RDMA 设备并默认选择 HNS_1825 时，CATCCOS 跳过固件检测，使用 `ACLSHMEMI_HNS_1825_PI_ON_CHIP=1` 进行离线编译。
+
+其他 HNS_1825 环境下，CATCCOS 通过 `hinicadm5` 检查各卡的 NPU 固件和 hiroce5 驱动版本。两者都高于 `30.5.1.36` 时该卡使用片上 PI。只有所有卡均检测成功且均使用非片上 PI 时，`ACLSHMEMI_HNS_1825_PI_ON_CHIP` 才取 0。检测不完整或模式混用时会告警并取 1。该配置参与 bitcode 缓存匹配。
 
 ## 3. 构建 AscendNPU-IR
 
@@ -90,11 +92,26 @@ export CATLASS_DSL_ASCENDNPU_IR_ROOT="$PWD/3rdparty/catlass/python/tla_dsl/3rdpa
 
 `bash build.sh` 构建 CATLASS 类型桥接模块、CATCCOS 的 `_pipeline` 扩展和 `TlaDistCompile`，成功后打印 `CATCCOS TLA_DIST build complete`。
 
+构建脚本将扩展、`bc_src` 和命令行工具链接到开发包中。源码环境缺少 SHMEM 设备头文件时，离线编译使用构建时链接的子模块头文件。这个链接不会打入 wheel。
+
+`build.sh` 会把仓库锁定的 `3rdparty/catlass/python/tla_dsl` 以可编辑模式安装到当前 Python 环境。运行时按 Python 的标准导入顺序加载 `catlass`，无需先导入 `catccos`。请在同一环境中构建和运行，可用 `python -c "import catlass; print(catlass.__file__)"` 查看实际加载路径。
+
 加载 CANN 环境后，首次导入 `catccos` 时，CATCCOS 使用 `$ASCEND_HOME_PATH/bin` 下的 `ccec` 和 `llvm-link` 编译两份 SHMEM bitcode。编译通信 kernel 时，AIV 使用 `shmem.aiv.c310.bc`，MIX 使用 `shmem.mix_aiv.c310.bc`。
 
-两份文件保存在 CATLASS 的 bitcode 缓存下。设置 `CATLASS_DSL_CACHE_DIR` 后，路径为 `$CATLASS_DSL_CACHE_DIR/bc/catccos/<key>/`。使用同一缓存的多个 rank 只需编译一次。设备源码、受跟踪的头文件、类型表、RDMA 配置和工具链不变时，后续进程复用缓存。源码构建在离线编译时可回退到构建目录中配置的 SHMEM 头文件。
+两份文件保存在 CATLASS 的 bitcode 缓存下。设置 `CATLASS_DSL_CACHE_DIR` 后，路径为 `$CATLASS_DSL_CACHE_DIR/bc/catccos/<key>/`。使用同一缓存的多个 rank 只需编译一次。设备源码、受跟踪的头文件、类型表、RDMA 配置和工具链不变时，后续进程复用缓存。
 
 从仓库根目录继续[生成 IR 并验证双卡精度](quickstart.md)。
+
+### 验证合包
+
+发布时，将 `catccos` 与同一子模块构建的 `catlass` 连同各自的原生扩展和编译资源打入同一个 wheel。因此，CATCCOS 的 `pyproject.toml` 不声明 `ascend-catlass` 依赖。单独从 `python/tla_dist_dsl` 构建的 wheel 只包含 `catccos`，需要另行安装匹配的 CATLASS。
+
+验证合包时，在仓库外的空目录中放入合包 wheel 和 [wheel_smoke.py](../../../python/tla_dist_dsl/tests/wheel_smoke.py)。激活全新 Python 环境并加载 CANN 后，执行以下命令，检查两个模块是否来自同一个 wheel，并验证两种导入顺序、空缓存 BC 构建及 AIV、MIX 通信内核编译。
+
+```bash
+python -m pip install ./*.whl
+python -I wheel_smoke.py
+```
 
 ## 常见问题
 
@@ -106,7 +123,7 @@ export CATLASS_DSL_ASCENDNPU_IR_ROOT="$PWD/3rdparty/catlass/python/tla_dsl/3rdpa
 | 清理并重新构建 DSL | 在 `python/tla_dist_dsl` 下执行 `bash build.sh --clean`，清理本地 DSL 构建和打包产物，重新构建 CATLASS DSL 和 CATCCOS DSL。 |
 | 查看编译缓存或打印 IR | 在启动 Python 前设置 `CATLASS_DSL_CACHE`、`CATLASS_DSL_CACHE_DIR`、`CATLASS_DSL_FORCE_RECOMPILE` 或 `CATLASS_DSL_PRINT_IR`。 |
 | 从顶层 CMake 启用 DSL | 配置 `-DCATCCOS_ENABLE_TLA_DIST_DSL=ON`，构建目标 `tla_dist-compiler`。 |
-| 离线转换 MLIR | 运行 `TlaDistCompile input.mlir -o lowered.mlir`。使用 RDMA 时追加 `--rdma-backend=XSCALE` 或 `--rdma-backend=HNS_1825`。模块属性 `tla_dist.rdma_backend` 优先于命令行选项。`TLA_DIST_DSL_COMPILE` 可指定外部 CLI。 |
+| 离线转换 MLIR | 运行 `TlaDistCompile input.mlir -o lowered.mlir`。使用 RDMA 时追加 `--rdma-backend=XSCALE` 或 `--rdma-backend=HNS_1825`。模块属性 `tla_dist.rdma_backend` 优先于命令行选项。Python 文件编译接口只调用包内的 `bin/TlaDistCompile`。 |
 
 ## 开发者测试
 
