@@ -19,10 +19,12 @@
 #include "catccos/detail/remote_copy_type.hpp"
 #include "shmem.h"
 
-template <typename T, bool Get, bool Rdma>
+enum class UDMAAction { Immediate, Defer, Submit };
+
+template <typename T, bool Get, bool Rdma, UDMAAction Action = UDMAAction::Immediate>
 CATLASS_DEVICE void submitTile(
     memref_t<__gm__ T, 2>* src, memref_t<__gm__ T, 2>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc,
-    __ubuf__ uint8_t* scratch, int32_t pe, int32_t qp_idx, int32_t event)
+    __ubuf__ uint8_t* scratch, int32_t pe, int32_t qp_idx, int32_t event, aclshmemx_submit_state_t* state = nullptr)
 {
     uint64_t rows = srcDesc.originShape0 < dstDesc.originShape0 ? srcDesc.originShape0 : dstDesc.originShape0;
     uint64_t columns = srcDesc.originShape1 < dstDesc.originShape1 ? srcDesc.originShape1 : dstDesc.originShape1;
@@ -49,7 +51,23 @@ CATLASS_DEVICE void submitTile(
             auto srcBytes = reinterpret_cast<__gm__ uint8_t*>(from + offset);
             auto dstBytes = reinterpret_cast<__gm__ uint8_t*>(to + offset);
             uint32_t bytes = count * sizeof(T);
-            if constexpr (Rdma && Get)
+            if constexpr (Action != UDMAAction::Immediate) {
+                if (Action == UDMAAction::Submit && row + 1 == rows && count == remaining) {
+                    if constexpr (Get)
+                        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_SUBMIT_DEFAULT>(
+                            dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event, aclshmemx_submit_t{*state});
+                    else
+                        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_SUBMIT_DEFAULT>(
+                            dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event, aclshmemx_submit_t{*state});
+                } else {
+                    if constexpr (Get)
+                        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_NO_CQE>(
+                            dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event, aclshmemx_defer_t{*state});
+                    else
+                        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_NO_CQE>(
+                            dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event, aclshmemx_defer_t{*state});
+                }
+            } else if constexpr (Rdma && Get)
                 aclshmemx_roce_qp_get_nbi<uint8_t>(dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event);
             else if constexpr (Rdma)
                 aclshmemx_roce_qp_put_nbi<uint8_t>(dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event);
@@ -157,6 +175,11 @@ extern "C" {
 
 #if ((defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510) || (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510))
 
+// LowerComm initializes both 32-bit fields with one zero store.
+static_assert(aclshmemx_submit_state_t{}.pending_count == 0 && aclshmemx_submit_state_t{}.reserved == 0);
+static_assert(sizeof(aclshmemx_submit_state_t) == 8 && alignof(aclshmemx_submit_state_t) == 4);
+static_assert(ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE == 64);
+
 #define REGISTER_SHMEM_REMOTE_COPY(Name, Direction, Transport, DType)                                                \
     [aicore]                                                                                                         \
         __attribute__((always_inline)) void _mlir_ciface_shmem_remote_##Name##_gm_row_major_to_gm_row_major_##DType( \
@@ -176,6 +199,17 @@ extern "C" {
         submitTile<Type, Get, Rdma>(                                                                                \
             src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), reinterpret_cast<__ubuf__ uint8_t*>(localAddr(ub)), \
             pe, qpIdx, event);                                                                                      \
+    }
+
+#define REGISTER_UDMA_ACTION(Name, Type, Get, Action)                                                               \
+    [aicore] __attribute__((always_inline)) void _mlir_ciface_##Name(                                               \
+        memref_t<__gm__ Type, 2>* src, memref_t<__gm__ Type, 2>* dst, memref_t<__ubuf__ uint8_t, 1>* ub,            \
+        DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), int32_t pe, int32_t qpIdx, int32_t event,                       \
+        aclshmemx_submit_state_t* state)                                                                            \
+    {                                                                                                               \
+        submitTile<Type, Get, false, UDMAAction::Action>(                                                           \
+            src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), reinterpret_cast<__ubuf__ uint8_t*>(localAddr(ub)), \
+            pe, qpIdx, event, state);                                                                               \
     }
 
 #if TLA_DIST_ENABLE_RDMA
@@ -207,17 +241,22 @@ extern "C" {
         shmemRemotePutUbToGm<T, true>(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), pe);                        \
     }
 
-#define RMA_TYPE(mlirName, T, suffix)                              \
-    REGISTER_SHMEM_REMOTE_COPY(get, Get, Mte, T)                   \
-    REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, T)                   \
-    REGISTER_SHMEM_DIRECT_COPY(T)                                  \
-    REGISTER_NETWORK_COPY(shmem_udma_get##suffix, T, true, false)  \
-    REGISTER_NETWORK_COPY(shmem_udma_put##suffix, T, false, false) \
+#define RMA_TYPE(mlirName, T, suffix)                                     \
+    REGISTER_SHMEM_REMOTE_COPY(get, Get, Mte, T)                          \
+    REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, T)                          \
+    REGISTER_SHMEM_DIRECT_COPY(T)                                         \
+    REGISTER_NETWORK_COPY(shmem_udma_get##suffix, T, true, false)         \
+    REGISTER_NETWORK_COPY(shmem_udma_put##suffix, T, false, false)        \
+    REGISTER_UDMA_ACTION(shmem_udma_get_defer##suffix, T, true, Defer)    \
+    REGISTER_UDMA_ACTION(shmem_udma_get_submit##suffix, T, true, Submit)  \
+    REGISTER_UDMA_ACTION(shmem_udma_put_defer##suffix, T, false, Defer)   \
+    REGISTER_UDMA_ACTION(shmem_udma_put_submit##suffix, T, false, Submit) \
     REGISTER_RDMA_COPIES(T, suffix)
 #include "RemoteCopyTypes.inc"
 #undef RMA_TYPE
 #undef REGISTER_SHMEM_REMOTE_COPY
 #undef REGISTER_NETWORK_COPY
+#undef REGISTER_UDMA_ACTION
 #undef REGISTER_RDMA_COPIES
 #undef REGISTER_SHMEM_DIRECT_COPY
 

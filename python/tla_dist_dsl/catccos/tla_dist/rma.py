@@ -31,6 +31,7 @@ from ._comm import (
 )
 from ._rma_types import supports_remote_copy
 from .params import (
+    Action,
     MTERemoteCopyParams,
     RDMARemoteCopyParams,
     RemoteCopyParams,
@@ -341,6 +342,10 @@ def _build_nbi(
     attributes: dict[str, mlir_ir.Attribute] = {
         "transport": mlir_ir.StringAttr.get(transport),
     }
+    if isinstance(params, UDMARemoteCopyParams) and params.action is not Action.IMMEDIATE:
+        action = {Action.DEFER: "defer", Action.SUBMIT: "submit"}[params.action]
+        attributes["action"] = mlir_ir.StringAttr.get(action)
+        operands.append(params.submit_state._operand())
     if params.event_id is not None:
         attributes["event_id"] = _event_id_attr(operation_name, params.event_id)
     if params.atomic_mode == AtomicMode.ADD:

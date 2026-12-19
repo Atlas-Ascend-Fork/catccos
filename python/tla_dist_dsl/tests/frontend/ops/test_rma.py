@@ -215,6 +215,50 @@ def test_mte_routes_reject_conflicting_explicit_mode(src_space, dst_space, reque
         )
 
 
+def test_udma_action_contract():
+    params = tla_dist.params
+    ordinary = params.UDMARemoteCopyParams(tla.params.AtomicMode.NONE, 1, None, None)
+    assert ordinary.action is params.Action.IMMEDIATE and ordinary.submit_state is None
+    for invalid in (1, True, "defer", tla.Int32(1)):
+        with pytest.raises(TypeError, match="Action"):
+            params.UDMARemoteCopyParams(action=invalid)
+    with pytest.raises(ValueError, match="IMMEDIATE"):
+        params.UDMARemoteCopyParams(submit_state=object())
+    with pytest.raises(TypeError, match="SubmitState"):
+        params.UDMARemoteCopyParams(action=params.Action.DEFER)
+    with pytest.raises(AttributeError, match="fixed"):
+        ordinary.action = params.Action.SUBMIT
+
+
+def test_udma_share_submit_state():
+    params = tla_dist.params
+
+    @tla.kernel
+    def kernel(dst: tla.Tensor, src: tla.Tensor, ub: tla.Tensor, pe: tla.Int64, qp: tla.Int64):
+        with tla.vector():
+            state = params.SubmitState()
+            defer = params.UDMARemoteCopyParams(
+                qp_idx=qp, ub_workspace=ub, event_id=0, action=params.Action.DEFER, submit_state=state
+            )
+            submit = params.UDMARemoteCopyParams(
+                qp_idx=qp, ub_workspace=ub, event_id=0, action=params.Action.SUBMIT, submit_state=state
+            )
+            tla_dist.put_nbi(dst, src, pe, defer)
+            tla_dist.put_nbi(dst, src, pe, submit)
+            tla_dist.quiet(pe, submit)
+
+    text = kernel.dump_mlir(
+        type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub), tla.Int64(1), tla.Int64(0))
+    )
+    handle = next(line.split()[0] for line in text.splitlines() if "tla_dist.submit_state" in line)
+    copies = [line for line in text.splitlines() if "tla_dist.put_nbi " in line]
+    assert len(copies) == 2 and all(_operands(line)[-1] == handle for line in copies)
+    assert 'action = "defer"' in copies[0] and 'action = "submit"' in copies[1]
+    quiet = next(line for line in text.splitlines() if "tla_dist.quiet" in line)
+    assert "action" not in quiet and "i32, i32" in quiet
+    assert all("i32, i32" in line for line in copies)
+
+
 @pytest.mark.parametrize("transport", ["rdma", "udma"])
 def test_non_mte_frontend_accepts_byte_workspace(transport):
     line = _copy_line(_ir(params_type=_NETWORK_PARAMS[transport], scratch_dtype=tla.UInt8))

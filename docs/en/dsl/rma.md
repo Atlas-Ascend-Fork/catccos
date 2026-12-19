@@ -19,7 +19,7 @@ The enclosing region selects the IR operation. For example, `put` emits `tla_dis
 - Scalar reads and writes and linear copies accept `Float16`, `BFloat16`, `Float32`, `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `UInt16`, `UInt32` and `UInt64` elements. `Char` aliases `tla.Int8`.
 - AIV scalar `put_nbi` and `get_nbi` operate on 2D tiles and also accept `Float64`. Use matching dtypes and row-major views with a column stride of 1. Row padding and dynamic row strides are supported. Take the smaller extent of the two views on each axis. Ordinary copies preserve the bit pattern.
 
-Every signature accepts the keyword-only argument `loc` of type `mlir_ir.Location | None`. It defaults to `None`. Omit it unless you need to supply a source location for MLIR.
+Device functions accept the keyword-only argument `loc` of type `mlir_ir.Location | None`. It defaults to `None`. Omit it unless you need to supply a source location for MLIR.
 
 ## `p`
 
@@ -403,7 +403,14 @@ For AIV scalar GM-to-GM copies set both `ub_workspace` and `event_id`. Omit both
 
 ## `UDMARemoteCopyParams`
 
-Select a UDMA queue for GM-to-GM transfers.
+Select a UDMA queue for GM-to-GM transfers. In the AIV scalar body, supply both `ub_workspace` and `event_id`.
+
+```text
+params.UDMARemoteCopyParams(
+    atomic_mode=tla.params.AtomicMode.NONE, qp_idx=0, ub_workspace=None, event_id=None,
+    *, action=params.Action.IMMEDIATE, submit_state=None,
+)
+```
 
 | Parameter | Type | Description |
 | --- | --- | --- |
@@ -411,8 +418,47 @@ Select a UDMA queue for GM-to-GM transfers.
 | `qp_idx` | `IndexLike` | Queue index, default 0. Use a nonnegative index below the configured QP count. |
 | `ub_workspace` | `Tensor \| None` | Defaults to `None`. Align the control scratch address to 32 bytes. |
 | `event_id` | `int \| None` | Defaults to `None`. Supply a compile-time integer from 0 to 7 when required. |
+| `action` | [`params.Action`](#action) | Keyword-only. Defaults to `IMMEDIATE`. Pass an enum member. |
+| `submit_state` | [`params.SubmitState`](#submitstate) \| `None` | Keyword-only. Use `None` for `IMMEDIATE` and the same device state for `DEFER` and `SUBMIT` in a group. |
 
-In the AIV scalar body, supply 256 B of UB and an event for submission. [`quiet`](direct.md#quiet) only uses the queue index.
+### `Action`
+
+Direct UDMA supports three actions for [`put_nbi`](#put_nbi) and [`get_nbi`](#get_nbi) in the AIV scalar body.
+
+- `IMMEDIATE` submits each request as it is built, using 256 B of UB.
+- `DEFER` stages all segments of the tile in UB. Empty tiles have no effect.
+- `SUBMIT` adds a nonempty tile, submits the group on its last segment and resets the state for reuse.
+
+An empty `SUBMIT` has no effect. If you omit a nonempty `SUBMIT`, the deferred requests remain unpublished even at `quiet` or scope exit.
+
+The caller must provide a valid remote PE, QP and enough contiguous UB for the whole group. Reserve 64 B per work queue entry (WQE), including the final tile. Count each physical request after row splitting and 256 MiB chunking. Keep the total below the send queue depth. The DSL does not check group capacity or submit automatically.
+
+### `SubmitState`
+
+Create `params.SubmitState()` inside `tla.vector()`. The example groups two PUTs. For GETs, use `rma.get_nbi` at both call sites.
+
+```python
+from catccos.tla_dist import direct, params, rma
+from catlass import tla
+
+with tla.vector():
+    state = params.SubmitState()
+    defer = params.UDMARemoteCopyParams(
+        qp_idx=qp, ub_workspace=control, event_id=0, action=params.Action.DEFER, submit_state=state
+    )
+    submit = params.UDMARemoteCopyParams(
+        qp_idx=qp, ub_workspace=control, event_id=0, action=params.Action.SUBMIT, submit_state=state
+    )
+    rma.put_nbi(dst0, src0, pe, defer)
+    rma.put_nbi(dst1, src1, pe, submit)
+    direct.quiet(pe, submit)
+```
+
+- Keep the direction, PE, QP, event and contiguous 32-byte aligned UB workspace fixed until `SUBMIT` returns. Reserve the workspace exclusively. Concurrent groups need distinct queues, states, events and disjoint workspaces. The caller must prevent conflicts.
+- In a device loop, choose between fixed parameter objects and submit the last nonempty tile. Finish the group before blocking GET/PUT, an automatic barrier that can wait on QP 0, or scope exit.
+- Call [`quiet`](direct.md#quiet) after submission before reading GET results or reusing PUT sources.
+
+### SIMT groups
 
 SIMT groups on Ascend 950 require direct mode. Set only `qp_idx`. Configure the same `qp_num` on each host before SHMEM initialization, with `0 <= qp_idx < qp_num <= 56`. Give concurrent groups driving the same PE distinct queues, including separate queues for SIMD and SIMT. All threads must participate and each driving warp needs at least 16 active lanes.
 
@@ -448,7 +494,7 @@ Select an RDMA queue for GM-to-GM transfers.
 | MTE GM↔UB | None | — |
 | RDMA GM→GM / quiet (XSCALE) | 128 B | SCALAR→MTE3, MTE3→SCALAR |
 | RDMA GM→GM / quiet (HNS_1825) | 128 B | SCALAR→MTE3, MTE3→SCALAR, MTE2→SCALAR |
-| UDMA GM→GM | 256 B | SCALAR→MTE3, MTE3→SCALAR |
+| UDMA GM→GM | 256 B for `IMMEDIATE`, 64 B per WQE for explicit groups | SCALAR→MTE3, MTE3→SCALAR |
 | UDMA quiet | None | — |
 
 Pass both workspace and a compile-time `event_id` (0–7) for GM→GM and RDMA quiet. Network control workspaces can use UInt8. Provide 32-byte alignment and enough contiguous capacity. Omit both arguments for MTE GM↔UB. Automatic flags skip reserved IDs per pipe direction. Avoid collisions when assigning flags explicitly.
@@ -466,6 +512,6 @@ with tla.vector():
 
 ## Network request limits for AIV scalar NBI
 
-Large contiguous transfers are split into requests of at most `UINT32_MAX / sizeof(T)` whole elements for RDMA or 256 MiB for UDMA. When both row strides equal the copy width, the backend merges all rows before splitting. Otherwise it splits each row separately. Use quiet to wait for all submitted chunks on that QP.
+Large contiguous transfers are split into requests of at most `UINT32_MAX / sizeof(T)` whole elements for RDMA or 256 MiB for UDMA. When both row strides equal the copy width, the backend merges all rows before splitting. Otherwise it splits each row separately. Use `quiet` to wait for all submitted chunks on that QP.
 
 [Wait for completion and notify a receiver](synchronization.md#quiet) · [Parameter definitions](../../../python/tla_dist_dsl/catccos/tla_dist/params.py) · [Hierarchical copy example](../../../python/tla_dist_dsl/examples/common/comm/tile/remote_copy.py)

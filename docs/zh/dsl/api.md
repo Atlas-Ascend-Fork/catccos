@@ -80,4 +80,6 @@ Host 侧用 [`compile`](host.md#compile) 编译通信 kernel，用 [SHMEM Python
 | [`RemoteCopyParams`](rma.md#remotecopyparams) | 搬运参数基类，按通信引擎选用具体参数类。 | 参数类 |
 | [`MTERemoteCopyParams`](rma.md#mteremotecopyparams) | 指定 MTE 搬运的中转空间、事件和写入方式。 | AIV 标量区、SIMT 协作 |
 | [`UDMARemoteCopyParams`](rma.md#udmaremotecopyparams) | 选择 GM→GM 搬运的 UDMA 队列。 | AIV 标量区、SIMT 协作 |
+| [`params.Action`](rma.md#action) | 设置 UDMA 直连请求的提交时机。 | AIV 标量区 |
+| [`params.SubmitState`](rma.md#submitstate) | 在同组 UDMA 请求间共享设备端状态。 | AIV 标量区 |
 | [`RDMARemoteCopyParams`](rma.md#rdmaremotecopyparams) | 选择 GM→GM 搬运的 RDMA 队列。 | AIV 标量区 |

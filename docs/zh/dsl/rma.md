@@ -403,7 +403,14 @@ AIV 标量区 GM→GM 须同时传 `ub_workspace` 和 `event_id`。GM→UB GET �
 
 ## `UDMARemoteCopyParams`
 
-选择 GM→GM 搬运的 UDMA 队列。
+选择 GM→GM 搬运的 UDMA 队列。AIV 标量区提交请求时须同时传入 `ub_workspace` 和 `event_id`。
+
+```text
+params.UDMARemoteCopyParams(
+    atomic_mode=tla.params.AtomicMode.NONE, qp_idx=0, ub_workspace=None, event_id=None,
+    *, action=params.Action.IMMEDIATE, submit_state=None,
+)
+```
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
@@ -411,8 +418,47 @@ AIV 标量区 GM→GM 须同时传 `ub_workspace` 和 `event_id`。GM→UB GET �
 | `qp_idx` | `IndexLike` | 队列编号，默认 0。取值须小于配置的 QP 数且非负。 |
 | `ub_workspace` | `Tensor \| None` | 默认 `None`。控制用 UB 的起点按 32 B 对齐。 |
 | `event_id` | `int \| None` | 默认 `None`。显式指定时传入 0 至 7 的编译期整数。 |
+| `action` | [`params.Action`](#action) | 仅限关键字。传入枚举成员，默认 `IMMEDIATE`。 |
+| `submit_state` | [`params.SubmitState`](#submitstate) \| `None` | 仅限关键字。`IMMEDIATE` 使用 `None`，同组的 `DEFER` 和 `SUBMIT` 共用一个设备端状态。 |
 
-AIV 标量区提交请求时传入 256 B UB 和事件，调用 [`quiet`](direct.md#quiet) 时只需队列编号。
+### `Action`
+
+AIV 标量区的 [`put_nbi`](#put_nbi) 和 [`get_nbi`](#get_nbi) 在 UDMA 直连模式下支持三种提交方式。
+
+- `IMMEDIATE` 使用 256 B UB，逐条构建并提交请求。
+- `DEFER` 将当前 tile 的所有分段暂存在 UB 中，空 tile 不产生请求。
+- `SUBMIT` 加入当前非空 tile，在其最后一段提交整组请求并重置状态，供下一组复用。
+
+空 tile 上的 `SUBMIT` 不产生操作。若未在非空 tile 上执行 `SUBMIT`，调用 `quiet` 或退出作用域也不会提交暂存的请求。
+
+调用方须保证对端 PE 和 QP 有效，并为整组请求预留足够的连续 UB。每个工作队列项（WQE）占 64 B。按逐行拆分和 256 MiB 分段后的实际请求数计算，计入最后一个 tile。组内 WQE 总数须小于发送队列深度。DSL 不检查整组容量，也不会自动提交。
+
+### `SubmitState`
+
+在 `tla.vector()` 内创建 `params.SubmitState()`。以下示例将两次 PUT 合并提交。对 GET 使用相同流程，将两处搬运都改为 `rma.get_nbi`。
+
+```python
+from catccos.tla_dist import direct, params, rma
+from catlass import tla
+
+with tla.vector():
+    state = params.SubmitState()
+    defer = params.UDMARemoteCopyParams(
+        qp_idx=qp, ub_workspace=control, event_id=0, action=params.Action.DEFER, submit_state=state
+    )
+    submit = params.UDMARemoteCopyParams(
+        qp_idx=qp, ub_workspace=control, event_id=0, action=params.Action.SUBMIT, submit_state=state
+    )
+    rma.put_nbi(dst0, src0, pe, defer)
+    rma.put_nbi(dst1, src1, pe, submit)
+    direct.quiet(pe, submit)
+```
+
+- 从首个 `DEFER` 到 `SUBMIT` 返回，保持搬运方向、PE、QP、事件和 UB 工作区不变。工作区须连续、按 32 B 对齐并独占。调用方须为并发组分配不同的队列、状态和事件，确保工作区互不重叠。
+- 在设备循环中选择预先构造的固定参数对象，最后一个非空 tile 使用 `SUBMIT`。在阻塞式 GET/PUT、可能等待 QP 0 的自动屏障或退出作用域前提交本组。
+- 提交后调用 [`quiet`](direct.md#quiet)，等待完成再读取 GET 结果或复用 PUT 源缓冲区。
+
+### SIMT 协作
 
 在 Ascend 950 的 SIMT 协作调用中，UDMA 使用直连模式，仅设置 `qp_idx`。各 Host 在初始化 SHMEM 前配置相同的 `qp_num`，满足 `0 <= qp_idx < qp_num <= 56`。并发驱动同一 PE 的组分别使用独立队列，SIMD 和 SIMT 也要分开。所有线程都要参与，每个驱动请求的 warp 至少有 16 个活跃 lane。
 
@@ -448,7 +494,7 @@ with tla.vec.func(mode="simt", thread_block_dim=32):
 | MTE GM↔UB | 无 | — |
 | RDMA GM→GM / quiet (XSCALE) | 128 B | SCALAR→MTE3, MTE3→SCALAR |
 | RDMA GM→GM / quiet (HNS_1825) | 128 B | SCALAR→MTE3, MTE3→SCALAR, MTE2→SCALAR |
-| UDMA GM→GM | 256 B | SCALAR→MTE3, MTE3→SCALAR |
+| UDMA GM→GM | `IMMEDIATE` 使用 256 B，显式提交每个 WQE 使用 64 B | SCALAR→MTE3, MTE3→SCALAR |
 | UDMA quiet | 无 | — |
 
 GM→GM 和 RDMA quiet 同时传入 workspace 与编译期整数 `event_id`（0–7）。网络控制 workspace 可用 UInt8，起点须 32 B 对齐且连续容量充足。MTE GM↔UB 两项均省略。自动分配的 flag 会避开各方向上预留的事件 ID，手工分配时须自行避免冲突。
@@ -466,6 +512,6 @@ with tla.vector():
 
 ## AIV 标量区 NBI 的网络请求拆分
 
-大块连续传输会拆为多条请求。RDMA 每条最多 `UINT32_MAX / sizeof(T)` 个完整元素，UDMA 每条最多 256 MiB。源和目的的行步长都等于实际搬运列数时，先合并为连续区间再拆分。否则按行拆分。调用方用 quiet 等待该 QP 上的全部请求。
+大块连续传输会拆为多条请求。RDMA 每条最多 `UINT32_MAX / sizeof(T)` 个完整元素，UDMA 每条最多 256 MiB。源和目的的行步长都等于实际搬运列数时，先合并为连续区间再拆分。否则按行拆分。调用方用 `quiet` 等待该 QP 上已提交的请求。
 
 [如何等待完成并通知接收端](synchronization.md#quiet) · [参数定义](../../../python/tla_dist_dsl/catccos/tla_dist/params.py) · [分层搬运样例](../../../python/tla_dist_dsl/examples/common/comm/tile/remote_copy.py)

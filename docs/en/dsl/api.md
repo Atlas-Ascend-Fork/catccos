@@ -80,4 +80,6 @@ The `amo` module exports no standalone functions. Choose an entry below by the v
 | [`RemoteCopyParams`](rma.md#remotecopyparams) | Base type for transport-specific copy parameters. | Parameter type |
 | [`MTERemoteCopyParams`](rma.md#mteremotecopyparams) | Configure MTE staging, events and write mode. | AIV scalar and SIMT groups |
 | [`UDMARemoteCopyParams`](rma.md#udmaremotecopyparams) | Select a UDMA queue for GM-to-GM transfers. | AIV scalar and SIMT groups |
+| [`params.Action`](rma.md#action) | Choose when to submit direct UDMA requests. | AIV scalar |
+| [`params.SubmitState`](rma.md#submitstate) | Share device state across a UDMA submission group. | AIV scalar |
 | [`RDMARemoteCopyParams`](rma.md#rdmaremotecopyparams) | Select an RDMA queue for GM-to-GM transfers. | AIV scalar |

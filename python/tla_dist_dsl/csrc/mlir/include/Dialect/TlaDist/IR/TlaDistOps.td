@@ -44,19 +44,27 @@ def TlaDist_SimtNPesOp : TlaDist_PeQuery<"simt_n_pes", (ins)>;
 def TlaDist_SimtTeamMyPeOp : TlaDist_PeQuery<"simt_team_my_pe", (ins I32:$team)>;
 def TlaDist_SimtTeamNPesOp : TlaDist_PeQuery<"simt_team_n_pes", (ins I32:$team)>;
 
+def TlaDist_SubmitStateOp : TlaDist_Op<"submit_state", [MemoryEffects<[MemWrite]>]> {
+  let summary = "Create one AIV-local SHMEM submission state";
+  let results = (outs I64:$state);
+  let assemblyFormat = "attr-dict";
+  let hasVerifier = 1;
+}
+
 class TlaDist_NbiOp<string mnemonic>
     : TlaDist_Op<mnemonic, [MemoryEffects<[MemRead, MemWrite]>]> {
   let hasVerifier = 1;
   let arguments = (ins AnyType:$dst, AnyType:$src, I32:$pe, I32:$qp_idx,
-                       Optional<AnyType>:$ub_tensor,
+                       Variadic<AnyType>:$resources,
+                       OptionalAttr<StrAttr>:$action,
                        OptionalAttr<ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<7>]>>:$event_id,
                        StrAttr:$transport,
                        OptionalAttr<UnitAttr>:$atomic_add,
                        OptionalAttr<UnitAttr>:$compact);
   let assemblyFormat = [{
-    $dst `,` $src `,` $pe `,` $qp_idx (`,` $ub_tensor^)? attr-dict
+    $dst `,` $src `,` $pe `,` $qp_idx (`,` $resources^)? attr-dict
     `:` type($dst) `,` type($src) `,` type($pe) `,` type($qp_idx)
-    (`,` type($ub_tensor)^)?
+    (`,` type($resources)^)?
   }];
 }
 

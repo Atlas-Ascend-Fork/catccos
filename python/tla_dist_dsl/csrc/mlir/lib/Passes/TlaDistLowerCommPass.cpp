@@ -21,6 +21,7 @@
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Matchers.h"
@@ -232,6 +233,21 @@ bool usesAutoSync(Operation* op)
     return false;
 }
 
+// Allocate once per site, even in a loop. Initialize each time the constructor runs.
+void lowerSubmitState(SubmitStateOp op, func::FuncOp function)
+{
+    OpBuilder builder = OpBuilder::atBlockBegin(&function.front());
+    Location loc = op.getLoc();
+    Value one = builder.create<LLVM::ConstantOp>(loc, builder.getI32IntegerAttr(1));
+    Value slot =
+        builder.create<LLVM::AllocaOp>(loc, LLVM::LLVMPointerType::get(op.getContext()), builder.getI64Type(), one, 8);
+    builder.setInsertionPoint(op);
+    Value zero = builder.create<LLVM::ConstantOp>(loc, builder.getI64IntegerAttr(0));
+    builder.create<LLVM::StoreOp>(loc, zero, slot);
+    op.getState().replaceAllUsesWith(slot);
+    op.erase();
+}
+
 template <typename NbiOp>
 class LowerNbiPattern final : public OpRewritePattern<NbiOp> {
 public:
@@ -314,7 +330,9 @@ public:
         if (enableAtomicAdd && (transport != "mte" || dstDesc.addrspace != "gm"))
             return operation->emitOpError("atomic ADD requires MTE and a GM destination"), failure();
 
-        Value ubTile = operation.getUbTensor();
+        auto resources = operation.getResources();
+        Value ubTile = resources.empty() ? Value{} : resources.front();
+        auto action = operation.getActionAttr();
         IntegerAttr eventId = operation.getEventIdAttr();
         std::optional<::tla::TensorDescriptor> ubDesc;
         if (gmToGm) {
@@ -348,6 +366,8 @@ public:
 
         if (transport != "mte") {
             calleeName = "shmem_" + transport.str() + "_" + direction.str();
+            if (action)
+                calleeName += "_" + action.getValue().str();
             if (!srcDesc.elementType.isF32())
                 calleeName += "_" + dtype.str();
         }
@@ -371,9 +391,10 @@ public:
 
         SmallVector<Value, 40> operands = {*srcMemref, *dstMemref};
         if (ubDesc) {
-            auto ubMemref = transport == "mte" ?
-                                buildRuntimeMemref(*ubDesc) :
-                                buildControlBuffer(operation, *ubDesc, transport == "rdma" ? 128 : 256, rewriter);
+            // Explicit UDMA uses the base address of the first 64-byte WQE.
+            int64_t bytes = action ? 64 : (transport == "rdma" ? 128 : 256);
+            auto ubMemref = transport == "mte" ? buildRuntimeMemref(*ubDesc) :
+                                                 buildControlBuffer(operation, *ubDesc, bytes, rewriter);
             if (failed(ubMemref))
                 return operation->emitOpError("failed to materialize the UB scratch runtime memref"), failure();
             operands.push_back(*ubMemref);
@@ -389,6 +410,8 @@ public:
             operands.push_back(operation.getQpIdx());
         if (gmToGm)
             operands.push_back(rewriter.create<arith::ConstantIntOp>(operation.getLoc(), eventId.getInt(), 32));
+        if (action)
+            operands.push_back(resources.back());
         SmallVector<Type, 40> operandTypes;
         for (Value value : operands)
             operandTypes.push_back(value.getType());
@@ -815,7 +838,7 @@ public:
     {
         registry.insert<
             TlaDistDialect, arith::ArithDialect, func::FuncDialect, memref::MemRefDialect, ::tla::TlaDialect,
-            hivm::HIVMDialect, hivm_regbaseintrins::HIVMRegbaseIntrinsDialect, hacc::HACCDialect>();
+            hivm::HIVMDialect, hivm_regbaseintrins::HIVMRegbaseIntrinsDialect, hacc::HACCDialect, LLVM::LLVMDialect>();
     }
 
     void runOnOperation() override
@@ -831,7 +854,9 @@ public:
             if (!function->removeAttr(kCommKernelAttr) && !containsCommunication(function))
                 continue;
             hasCommunication = true;
-            function.walk([](Operation* copy) {
+            function.walk([&](Operation* copy) {
+                if (auto state = dyn_cast<SubmitStateOp>(copy))
+                    return lowerSubmitState(state, function);
                 if (!isa<::tla::CopyOp, GetNbiOp, PutNbiOp>(copy))
                     return;
                 OpBuilder builder(copy);

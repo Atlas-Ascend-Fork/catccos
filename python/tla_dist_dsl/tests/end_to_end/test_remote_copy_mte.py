@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from itertools import product
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -383,11 +384,12 @@ def initialized_runtime():
 
     torch.distributed.init_process_group(backend="gloo", timeout=timedelta(seconds=180))
     try:
+        template_cache = bc_compile._resolve_cache_dir()
         with (
             TemporaryDirectory(prefix="mte-e2e-") as cache_dir,
             patch.dict(os.environ, CATLASS_DSL_CACHE_DIR=cache_dir),
         ):
-            bc_compile.init()
+            (Path(cache_dir) / "bc").symlink_to(template_cache, target_is_directory=True)
             runtime = Runtime(torch)
             shmem_initialized = False
             error = None

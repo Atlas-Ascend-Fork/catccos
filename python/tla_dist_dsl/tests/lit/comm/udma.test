@@ -27,6 +27,17 @@
 // BF16: call @shmem_udma_get_bfloat16_t(
 // BF16: call @shmem_udma_put_bfloat16_t(
 
+// DEFER and SUBMIT share one device state.
+// RUN: %tla_dist_compile %t/action.mlir -o - | %filecheck %s --check-prefix=ACTION
+// ACTION-LABEL: func.func @action(
+// ACTION: %[[STATE:[a-zA-Z0-9_]+]] = llvm.alloca
+// ACTION: llvm.store {{.*}}, %[[STATE]]
+// ACTION: call @shmem_udma_get_defer({{.*}}, %[[STATE]])
+// ACTION-SAME: : ({{.*}}>, {{((i64, ){24})}}i32, i32, i32, !llvm.ptr) -> ()
+// ACTION: call @shmem_udma_get_submit({{.*}}, %[[STATE]])
+// ACTION-SAME: : ({{.*}}>, {{((i64, ){24})}}i32, i32, i32, !llvm.ptr) -> ()
+// ACTION: call @shmem_udma_quiet(
+
 // Operand and synchronization diagnostics.
 // RUN: sed 's/size_bytes = 512/size_bytes = 64/g' %t/copy.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=CAPACITY
 // RUN: sed 's/ub, 32/ub, 16/g' %t/copy.mlir | not %tla_dist_compile - -o - 2>&1 | %filecheck %s --check-prefix=ALIGNMENT
@@ -68,6 +79,23 @@ module {
       %ub = tla.make_tensor_like %ptr like %src layoutTag(<RowMajor>) : !tla.ptr<f32, ub, 32>, !gm -> !ub
       tla_dist.get_nbi %dst, %src, %pe, %qp, %ub {event_id = 0 : i32, transport = "udma"} : !gm, !gm, i32, i32, !ub
       tla_dist.put_nbi %dst, %src, %pe, %qp, %ub {event_id = 0 : i32, transport = "udma"} : !gm, !gm, i32, i32, !ub
+      tla_dist.quiet %pe, %qp {transport = "udma"} : i32, i32
+    }) : () -> ()
+    tla.return
+  }
+}
+
+//--- action.mlir
+!gm = !tla.tensor<!tla.layout<!tla.shape<1,128>, !tla.stride<128,1>, !tla.shape<1,128>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, gm, 4>>
+!ub = !tla.tensor<!tla.layout<!tla.shape<1,128>, !tla.stride<128,1>, !tla.shape<1,128>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, ub, 32>>
+module {
+  tla.func @action(%dst: !gm, %src: !gm, %pe: i32, %qp: i32) {
+    "tla.vector"() ({
+      %ptr = tla.alloc_ptr{size_bytes = 512} -> !tla.ptr<f32, ub, 32>
+      %ub = tla.make_tensor_like %ptr like %src layoutTag(<RowMajor>) : !tla.ptr<f32, ub, 32>, !gm -> !ub
+      %state = tla_dist.submit_state
+      tla_dist.get_nbi %dst, %src, %pe, %qp, %ub, %state {action = "defer", event_id = 0 : i32, transport = "udma"} : !gm, !gm, i32, i32, !ub, i64
+      tla_dist.get_nbi %dst, %src, %pe, %qp, %ub, %state {action = "submit", event_id = 0 : i32, transport = "udma"} : !gm, !gm, i32, i32, !ub, i64
       tla_dist.quiet %pe, %qp {transport = "udma"} : i32, i32
     }) : () -> ()
     tla.return
