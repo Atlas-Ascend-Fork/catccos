@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, IntEnum
 
 from catlass import core_api as _core
 from catlass import params as _catlass_params
@@ -21,6 +21,26 @@ from catlass.base_dsl.op import dsl_user_op
 from catlass.core_api import IndexLike
 from catlass.execution_lowering import TlaLoweringError
 from catlass.tla.typing import Tensor
+
+
+class UDMAOrder(IntEnum):
+    NO = 0b000
+    RO = 0b101
+    SO = 0b110
+
+
+@dataclass(frozen=True)
+class UDMAOpConfig:
+    """Compile-time WQE ordering controls for vector UDMA GET and PUT."""
+
+    order: UDMAOrder = UDMAOrder.NO
+    fence: bool = False
+
+    def __post_init__(self):
+        if type(self.order) is not UDMAOrder:
+            raise TypeError("order must be a params.UDMAOrder member")
+        if type(self.fence) is not bool:
+            raise TypeError("fence must be a bool")
 
 
 class Action(Enum):
@@ -77,8 +97,11 @@ class UDMARemoteCopyParams(RemoteCopyParams):
     event_id: int | None = None
     action: Action = field(default=Action.IMMEDIATE, kw_only=True)
     submit_state: SubmitState | None = field(default=None, kw_only=True)
+    op_config: UDMAOpConfig = field(default_factory=UDMAOpConfig, kw_only=True)
 
     def __post_init__(self):
+        if type(self.op_config) is not UDMAOpConfig:
+            raise TypeError("op_config must be a params.UDMAOpConfig")
         if type(self.action) is not Action:
             raise TypeError("action must be a params.Action member")
         if self.action is Action.IMMEDIATE:
@@ -89,7 +112,7 @@ class UDMARemoteCopyParams(RemoteCopyParams):
 
     # A Python assignment inside a device branch would mutate both traced paths.
     def __setattr__(self, name, value):
-        if name in ("action", "submit_state") and name in self.__dict__:
+        if name in ("action", "submit_state", "op_config") and name in self.__dict__:
             raise AttributeError(f"{name} is fixed at construction; use separate UDMA parameters")
         super().__setattr__(name, value)
 
@@ -108,5 +131,7 @@ __all__ = [
     "RDMARemoteCopyParams",
     "RemoteCopyParams",
     "SubmitState",
+    "UDMAOpConfig",
+    "UDMAOrder",
     "UDMARemoteCopyParams",
 ]

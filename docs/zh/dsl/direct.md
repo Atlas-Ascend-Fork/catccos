@@ -54,6 +54,30 @@ team_n_pes(team: IndexLike, *, loc: mlir_ir.Location | None = None) -> Int32
 
 **返回值**　`Int32`，组内 PE 总数。传入 `ACLSHMEM_TEAM_INVALID` 时返回 `-1`。
 
+## `has_credit`
+
+`tla_dist.has_credit(pe, params, wqe_bb_cnt)` 在 AIV 标量区和 SIMT 中均返回设备端 `Bool`。只支持 `UDMARemoteCopyParams`。查询不等待、不回收、不预留，也不表示远端缓冲区可复用。
+
+`wqe_bb_cnt` 接受正整数常量或设备端整数，单位为发送队列基本块（WQEBB）。调用方按实际请求计数，无需另加 SHMEM 安全余量。
+
+| 调用区域 | 每条普通 GET/PUT 的占用 | 参数及完成等待 |
+|---|---|---|
+| AIV 标量区 | 分行、分块后每条 WQE 占 1 BB | 查询只读取 `qp_idx`。计入已暂存的 WQE 和控制请求。 |
+| SIMT | 每条协作提交的 DWQE 占 2 BB，按请求计数，与线程数无关 | 仅可设置 `qp_idx`。 |
+
+SIMT 查询由各线程独立执行。用结果控制协作操作时，所有参与线程必须使用相同的队列、请求量并进入相同分支。以下示例假定只有一个 block 访问该队列。
+
+```python
+with tla.vector():
+    with tla.vec.func(mode="simt", thread_block_dim=32):
+        params = tla_dist.params.UDMARemoteCopyParams(qp_idx=0)
+        if tla_dist.has_credit(pe, params, wqe_bb_cnt=2):
+            tla_dist.put_nbi_block(dst, src, pe, params)
+            tla_dist.quiet_block(pe, params)
+```
+
+对同一物理 SQ 的访问须串行。当前 SHMEM 要求 Vector 与 SIMT 使用不同的 QP。额度不足时可切换队列，或等待已提交请求完成后重查。超出容量的批次须拆分。
+
 ## `quiet`
 
 等待发往指定 PE 的 UDMA 或 RDMA 队列完成已提交的请求。

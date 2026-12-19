@@ -84,6 +84,13 @@ template <typename Op>
 mlir::LogicalResult verifyNbi(Op op)
 {
     auto action = op.getActionAttr();
+    if ((op.getOrderAttr() || op.getFenceAttr()) && op.getTransport() != "udma")
+        return op.emitOpError("order and fence require UDMA");
+    if (auto order = op.getOrderAttr()) {
+        auto value = order.getInt();
+        if (value != 0b000 && value != 0b101 && value != 0b110)
+            return op.emitOpError("expected UDMA order NO (0), RO (5) or SO (6)");
+    }
     auto resources = op.getResources();
     if (action) {
         if (op.getTransport() != "udma" || (action.getValue() != "defer" && action.getValue() != "submit"))
@@ -184,6 +191,10 @@ mlir::LogicalResult tla_dist::SubmitStateOp::verify()
             return emitOpError("may only be used as a UDMA submission state");
     return mlir::success();
 }
+
+mlir::LogicalResult tla_dist::HasCreditOp::verify() { return verifyScalarOrSimtRegion(*this, false); }
+
+mlir::LogicalResult tla_dist::SimtHasCreditOp::verify() { return verifyScalarOrSimtRegion(*this, true); }
 
 mlir::LogicalResult tla_dist::GetNbiOp::verify() { return verifyNbi(*this); }
 

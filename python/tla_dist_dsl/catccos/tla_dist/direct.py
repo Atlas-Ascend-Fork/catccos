@@ -16,7 +16,7 @@ from catlass import core_api as _core
 from catlass import runtime as _runtime
 from catlass._mlir import ir as mlir_ir  # type: ignore[import-not-found]
 from catlass.base_dsl.op import dsl_user_op
-from catlass.base_dsl.typing import Float32, Int32, as_numeric
+from catlass.base_dsl.typing import Bool, Float32, Int32, Numeric, as_numeric
 from catlass.core_api import IndexLike
 from catlass.execution_lowering import TlaLoweringError
 from catlass.tla.typing import Tensor
@@ -70,6 +70,7 @@ __all__ = [  # noqa: PLE0604 - enum member names are strings.
     "n_pes",
     "team_my_pe",
     "team_n_pes",
+    "has_credit",
     "quiet",
     "quiet_block",
     "quiet_warp",
@@ -111,6 +112,37 @@ def team_my_pe(team: IndexLike, *, loc=None) -> Int32:
 def team_n_pes(team: IndexLike, *, loc=None) -> Int32:
     """Return the number of PEs in team, or -1 for ACLSHMEM_TEAM_INVALID."""
     return _pe_query("team_n_pes", team, loc=loc)
+
+
+def _credit_count_operand(count: IndexLike, loc: mlir_ir.Location | None) -> mlir_ir.Value:
+    count = _core._resolve_bound_value(count)
+    value = count.value if isinstance(count, Numeric) else count
+    if (
+        isinstance(count, Bool)
+        or isinstance(value, bool)
+        or (isinstance(value, mlir_ir.Value) and value.type == mlir_ir.IntegerType.get_signless(1))
+    ):
+        raise TlaLoweringError("wqe_bb_cnt must be an integer, got a boolean")
+    if isinstance(value, int) and not 0 < value < 1 << 31:
+        raise TlaLoweringError("wqe_bb_cnt must be an integer in [1, 2^31)")
+    # Check dynamic counts against the SQ depth on device before narrowing.
+    return _as_integer_value(count, 64, loc=loc)
+
+
+@dsl_user_op
+def has_credit(pe: IndexLike, params: UDMARemoteCopyParams, wqe_bb_cnt: IndexLike, *, loc=None) -> Bool:
+    """Query UDMA SQ space without polling or reserving it. SIMT uses two BBs per DWQE."""
+    name = "tla_dist.has_credit"
+    if _require_scalar_or_simt_region(name):
+        qp = _build_simt_udma_qp_idx_operand(name, params, loc)
+        name = "tla_dist.simt_has_credit"
+    else:
+        if not isinstance(params, UDMARemoteCopyParams):
+            raise TlaLoweringError(f"{name} requires UDMARemoteCopyParams")
+        qp = _as_integer_value(params.qp_idx, 32, loc=loc)
+    operands = [_as_integer_value(pe, 32, loc=loc), qp, _credit_count_operand(wqe_bb_cnt, loc)]
+    op = _create_dist_op(name, operands=operands, results=[mlir_ir.IntegerType.get_signless(1)], loc=loc)
+    return Bool(op.results[0])
 
 
 @dsl_user_op

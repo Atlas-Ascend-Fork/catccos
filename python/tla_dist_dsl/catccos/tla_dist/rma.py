@@ -35,6 +35,7 @@ from .params import (
     MTERemoteCopyParams,
     RDMARemoteCopyParams,
     RemoteCopyParams,
+    UDMAOrder,
     UDMARemoteCopyParams,
 )
 
@@ -342,10 +343,16 @@ def _build_nbi(
     attributes: dict[str, mlir_ir.Attribute] = {
         "transport": mlir_ir.StringAttr.get(transport),
     }
-    if isinstance(params, UDMARemoteCopyParams) and params.action is not Action.IMMEDIATE:
-        action = {Action.DEFER: "defer", Action.SUBMIT: "submit"}[params.action]
-        attributes["action"] = mlir_ir.StringAttr.get(action)
-        operands.append(params.submit_state._operand())
+    if isinstance(params, UDMARemoteCopyParams):
+        config = params.op_config
+        if config.order is not UDMAOrder.NO:
+            attributes["order"] = mlir_ir.IntegerAttr.get(mlir_ir.IntegerType.get_signless(32), config.order.value)
+        if config.fence:
+            attributes["fence"] = mlir_ir.UnitAttr.get()
+        if params.action is not Action.IMMEDIATE:
+            action = {Action.DEFER: "defer", Action.SUBMIT: "submit"}[params.action]
+            attributes["action"] = mlir_ir.StringAttr.get(action)
+            operands.append(params.submit_state._operand())
     if params.event_id is not None:
         attributes["event_id"] = _event_id_attr(operation_name, params.event_id)
     if params.atomic_mode == AtomicMode.ADD:

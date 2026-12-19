@@ -368,6 +368,10 @@ public:
             calleeName = "shmem_" + transport.str() + "_" + direction.str();
             if (action)
                 calleeName += "_" + action.getValue().str();
+            if (auto order = operation.getOrderAttr(); order && order.getInt() != 0)
+                calleeName += order.getInt() == 0b101 ? "_ro" : "_so";
+            if (operation.getFenceAttr())
+                calleeName += "_fence";
             if (!srcDesc.elementType.isF32())
                 calleeName += "_" + dtype.str();
         }
@@ -678,6 +682,23 @@ public:
     }
 };
 
+template <typename Op>
+class LowerHasCreditPattern final : public OpRewritePattern<Op> {
+public:
+    using OpRewritePattern<Op>::OpRewritePattern;
+    LogicalResult matchAndRewrite(Op op, PatternRewriter& rewriter) const override
+    {
+        auto module = op->template getParentOfType<ModuleOp>();
+        SmallVector<Type> inputs(op->getOperandTypes());
+        auto available = op.getAvailable().getType();
+        auto callee = std::is_same_v<Op, SimtHasCreditOp> ?
+                          getOrCreateSimtCallableFunc(module, "dist_simt_udma_has_credit", inputs, {available}) :
+                          getOrCreateAivRuntimeCall(module, "shmem_udma_has_credit", inputs, {available});
+        rewriter.replaceOpWithNewOp<func::CallOp>(op, callee, op->getOperands());
+        return success();
+    }
+};
+
 class LowerQuietPattern final : public OpRewritePattern<QuietOp> {
 public:
     using OpRewritePattern::OpRewritePattern;
@@ -758,7 +779,7 @@ public:
     {
         WalkResult result = getOperation().walk([&](Operation* operation) {
             auto transport = operation->getAttrOfType<StringAttr>("transport");
-            bool needsExplicitSync = isa<QuietOp>(operation) ||
+            bool needsExplicitSync = isa<QuietOp, HasCreditOp>(operation) ||
                                      (isa<GetNbiOp, PutNbiOp>(operation) && transport && transport.getValue() != "mte");
             if (needsExplicitSync && usesAutoSync(operation)) {
                 operation->emitOpError("RDMA/UDMA requires explicit synchronization");
@@ -885,6 +906,7 @@ public:
             LowerLinearRmaCopyPattern<PutOp>, LowerLinearRmaCopyPattern<GetOp>, LowerLinearRmaCopyPattern<SimtPutOp>,
             LowerLinearRmaCopyPattern<SimtGetOp>, LowerLinearRmaCopyPattern<SimtPutNbiOp>,
             LowerLinearRmaCopyPattern<SimtGetNbiOp>>(&getContext());
+        patterns.add<LowerHasCreditPattern<HasCreditOp>, LowerHasCreditPattern<SimtHasCreditOp>>(&getContext());
         patterns.add<LowerSimtQuietPattern>(&getContext());
         patterns.add<LowerNbiPattern<GetNbiOp>, LowerNbiPattern<PutNbiOp>>(&getContext(), baseMemrefCache);
         patterns.add<

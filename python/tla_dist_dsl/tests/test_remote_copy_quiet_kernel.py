@@ -17,10 +17,11 @@ import pytest
 import catccos  # noqa: F401
 
 pytest.importorskip("catlass._mlir.ir")
+from catlass import tla
+
 from catccos import tla_dist
 from catccos._rdma import _get_rdma_config
 from catccos.tla_dist.compiler_bridge import resolve_tla_dist_compile
-from catlass import tla
 
 MODULES = {
     transport: runpy.run_path(str(Path(__file__).parent / f"end_to_end/test_remote_copy_{transport}.py"))
@@ -48,6 +49,10 @@ def kernel_args(module, test):
     args = [tensor(test.dst_stride), tensor(test.src_stride)]
     if test.kernel in (module["quiet_observe"], module["get_then_put"]):
         args.append(tensor(test.dst_stride))
+    if test.name.startswith("credit/"):
+        args.append(
+            tla.make_fake_tensor(tla.Int32, (1, 5), (5, 1), addrspace=tla.AddressSpace.gm, layout_tag=tla.arch.RowMajor)
+        )
     args.append(tla.Int32(1))
     if test.kernel is module["empty_copy"]:
         args.append(tla.Int32(0))
@@ -76,10 +81,17 @@ def test_e2e_kernel_compiles(tmp_path, transport, test):
     result = subprocess.run(command, check=False, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert "tla_dist." not in result.stdout
+    if test.name.startswith("credit/"):
+        assert result.stdout.count("call @shmem_udma_has_credit(") == 4
+        assert result.stdout.index("call @shmem_udma_put_ro(") < result.stdout.index("call @shmem_udma_put_so(")
+        assert result.stdout.count("call @shmem_udma_quiet(") == 1
+        return
     quiet_count = 2 if test.kernel is module["get_then_put"] else 3 if test.kernel is module["repeated_quiet"] else 1
     assert result.stdout.count(f"call @shmem_{transport}_quiet(") == quiet_count
     expected = {"get", "put"} if test.kernel in (module["mixed_get_put"], module["get_then_put"]) else {test.case.mode}
-    suffixes = ("_defer", "_submit") if test.name.startswith("action/") else ("",)
+    suffixes = ("",)
+    if test.name.startswith("action/"):
+        suffixes = ("_defer_ro", "_submit_so_fence") if test.case.ordered else ("_defer", "_submit")
     for suffix in suffixes:
         directions = {
             direction
@@ -95,7 +107,7 @@ def test_e2e_kernel_compiles(tmp_path, transport, test):
         pytest.param(transport, test, id=f"{transport}/{test.name}")
         for transport, module in MODULES.items()
         for test in module["iter_cases"]()
-        if transport == "rdma" or test.name.startswith(("basic/", "multi-qp/", "action/"))
+        if transport == "rdma" or test.name.startswith(("basic/", "multi-qp/", "action/", "credit/"))
     ],
 )
 def test_e2e_kernel_links(kernel_cache, transport, test, request):
@@ -106,4 +118,27 @@ def test_e2e_kernel_links(kernel_cache, transport, test, request):
     if execution._find_hivmc_a5() is None:
         pytest.skip("configure CANN to check device linkage")
     artifact = tla_dist.compile(test.kernel, *kernel_args(MODULES[transport], test))
+    assert artifact.kernel_binary_path.is_file()
+
+
+@pytest.mark.parametrize("scope", ["warp", "block", "multi-qp"])
+def test_simt_credit_kernel_links(kernel_cache, scope):
+    from catlass import execution
+
+    if execution._find_hivmc_a5() is None:
+        pytest.skip("configure CANN to check device linkage")
+    module = runpy.run_path(str(Path(__file__).parent / "end_to_end/test_simt_remote_access.py"))
+    if scope == "multi-qp":
+        kernel = module["multi_queue_get"]
+        rows, dtype = 2, tla.Int32
+    else:
+        kernel = module["make_kernel"]("put_nbi", scope, "udma")
+        rows, dtype = 1, tla.Float32
+
+    def tensor(columns):
+        return tla.make_fake_tensor(
+            dtype, (rows, columns), (columns, 1), addrspace=tla.AddressSpace.gm, layout_tag=tla.arch.RowMajor
+        )
+
+    artifact = tla_dist.compile(kernel, tensor(64), tensor(47), tla.Int32(1))
     assert artifact.kernel_binary_path.is_file()

@@ -43,6 +43,7 @@ Host 侧用 [`compile`](host.md#compile) 编译通信 kernel，用 [SHMEM Python
 | [`n_pes`](direct.md#n_pes) | 查询 WORLD 的 PE 数量。 | AIV 标量区、SIMT |
 | [`team_my_pe`](direct.md#team_my_pe) | 查询当前 PE 在指定 team 中的编号。 | AIV 标量区、SIMT |
 | [`team_n_pes`](direct.md#team_n_pes) | 查询指定 team 的 PE 数量。 | AIV 标量区、SIMT |
+| [`has_credit`](direct.md#has_credit) | 非阻塞查询 UDMA 发送队列的可用容量。 | AIV 标量区、SIMT |
 | [`quiet`](direct.md#quiet) | 等待发往指定 PE 的 UDMA 或 RDMA 队列完成已提交的请求。 | AIV 标量区 |
 | [`quiet_warp`](direct.md#quiet_warp) | 等待 warp 协作提交的 UDMA 请求完成。 | SIMT warp |
 | [`quiet_block`](direct.md#quiet_block) | 等待 block 协作提交的 UDMA 请求完成。 | SIMT block |
@@ -81,5 +82,6 @@ Host 侧用 [`compile`](host.md#compile) 编译通信 kernel，用 [SHMEM Python
 | [`MTERemoteCopyParams`](rma.md#mteremotecopyparams) | 指定 MTE 搬运的中转空间、事件和写入方式。 | AIV 标量区、SIMT 协作 |
 | [`UDMARemoteCopyParams`](rma.md#udmaremotecopyparams) | 选择 GM→GM 搬运的 UDMA 队列。 | AIV 标量区、SIMT 协作 |
 | [`params.Action`](rma.md#action) | 设置 UDMA 直连请求的提交时机。 | AIV 标量区 |
+| [`params.UDMAOpConfig`](rma.md#udmaopconfig) | 配置 UDMA 排序与 Fence 位。 | AIV 标量区 |
 | [`params.SubmitState`](rma.md#submitstate) | 在同组 UDMA 请求间共享设备端状态。 | AIV 标量区 |
 | [`RDMARemoteCopyParams`](rma.md#rdmaremotecopyparams) | 选择 GM→GM 搬运的 RDMA 队列。 | AIV 标量区 |

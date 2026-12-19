@@ -43,6 +43,7 @@ The `amo` module exports no standalone functions. Choose an entry below by the v
 | [`n_pes`](direct.md#n_pes) | Query the number of PEs in WORLD. | AIV scalar and SIMT |
 | [`team_my_pe`](direct.md#team_my_pe) | Query the calling PE’s rank in the specified team. | AIV scalar and SIMT |
 | [`team_n_pes`](direct.md#team_n_pes) | Query the number of PEs in the specified team. | AIV scalar and SIMT |
+| [`has_credit`](direct.md#has_credit) | Check UDMA send queue capacity without waiting. | AIV scalar, SIMT |
 | [`quiet`](direct.md#quiet) | Wait for outstanding requests to one PE on one UDMA or RDMA queue. | AIV scalar |
 | [`quiet_warp`](direct.md#quiet_warp) | Wait for UDMA requests issued by a warp. | SIMT warp |
 | [`quiet_block`](direct.md#quiet_block) | Wait for UDMA requests issued by a block. | SIMT block |
@@ -81,5 +82,6 @@ The `amo` module exports no standalone functions. Choose an entry below by the v
 | [`MTERemoteCopyParams`](rma.md#mteremotecopyparams) | Configure MTE staging, events and write mode. | AIV scalar and SIMT groups |
 | [`UDMARemoteCopyParams`](rma.md#udmaremotecopyparams) | Select a UDMA queue for GM-to-GM transfers. | AIV scalar and SIMT groups |
 | [`params.Action`](rma.md#action) | Choose when to submit direct UDMA requests. | AIV scalar |
+| [`params.UDMAOpConfig`](rma.md#udmaopconfig) | Configure UDMA ordering and the fence bit. | AIV scalar |
 | [`params.SubmitState`](rma.md#submitstate) | Share device state across a UDMA submission group. | AIV scalar |
 | [`RDMARemoteCopyParams`](rma.md#rdmaremotecopyparams) | Select an RDMA queue for GM-to-GM transfers. | AIV scalar |

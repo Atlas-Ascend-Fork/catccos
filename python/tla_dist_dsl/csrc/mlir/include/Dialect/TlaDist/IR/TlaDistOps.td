@@ -51,12 +51,28 @@ def TlaDist_SubmitStateOp : TlaDist_Op<"submit_state", [MemoryEffects<[MemWrite]
   let hasVerifier = 1;
 }
 
+class TlaDist_CreditQuery<string mnemonic>
+    : TlaDist_Op<mnemonic, [MemoryEffects<[MemRead]>]> {
+  let summary = "Check available UDMA SQ basic blocks without reserving or polling";
+  let arguments = (ins I32:$pe, I32:$qp_idx, I64:$wqe_bb_cnt);
+  let results = (outs I1:$available);
+  let assemblyFormat = [{
+    $pe `,` $qp_idx `,` $wqe_bb_cnt attr-dict `:` type($pe) `,` type($qp_idx) `,` type($wqe_bb_cnt)
+  }];
+  let hasVerifier = 1;
+}
+
+def TlaDist_HasCreditOp : TlaDist_CreditQuery<"has_credit">;
+def TlaDist_SimtHasCreditOp : TlaDist_CreditQuery<"simt_has_credit">;
+
 class TlaDist_NbiOp<string mnemonic>
     : TlaDist_Op<mnemonic, [MemoryEffects<[MemRead, MemWrite]>]> {
   let hasVerifier = 1;
   let arguments = (ins AnyType:$dst, AnyType:$src, I32:$pe, I32:$qp_idx,
                        Variadic<AnyType>:$resources,
                        OptionalAttr<StrAttr>:$action,
+                       OptionalAttr<I32Attr>:$order,
+                       OptionalAttr<UnitAttr>:$fence,
                        OptionalAttr<ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<7>]>>:$event_id,
                        StrAttr:$transport,
                        OptionalAttr<UnitAttr>:$atomic_add,

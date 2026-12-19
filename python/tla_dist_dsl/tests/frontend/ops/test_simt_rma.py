@@ -123,6 +123,55 @@ def test_udma(scope, direction, qp_idx, tmp_path):
 
 
 @pytest.mark.parametrize("scope", ["warp", "block"])
+def test_simt_credit_controls_submission(scope, tmp_path):
+    submit = getattr(tla_dist, "put_nbi_" + scope)
+    quiet = getattr(tla_dist, "quiet_" + scope)
+
+    @tla.kernel
+    def kernel(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, qp: tla.Int32, blocks: tla.Int64):
+        with tla.vector():
+            with tla.vec.func(mode="simt", thread_block_dim=32):
+                params = tla_dist.params.UDMARemoteCopyParams(qp_idx=qp)
+                if tla_dist.has_credit(pe, params, wqe_bb_cnt=2):
+                    submit(dst, src, pe, params)
+                    if not tla_dist.has_credit(pe, params, blocks):
+                        quiet(pe, params)
+
+    args = (view(32), view(32), tla.Int32(1), tla.Int32(0), tla.Int64(32756))
+    raw = kernel.dump_mlir(type_args=args)
+    queries = [line for line in raw.splitlines() if "tla_dist.simt_has_credit" in line]
+    assert len(queries) == 2 and all("i32, i32, i64" in line for line in queries)
+    ir = lowered(kernel, args, tmp_path)
+    queries = ir.split("call @dist_simt_udma_has_credit(")
+    assert len(queries) == 3
+    assert all(query.splitlines()[0].endswith("-> i1") for query in queries[1:])
+    assert f"call @dist_simt_udma_put_nbi_{scope}(" in queries[1]
+    assert f"call @dist_simt_quiet_{scope}(" in queries[2]
+
+
+@pytest.mark.parametrize(
+    "params, count, message",
+    [
+        (tla_dist.params.MTERemoteCopyParams(), 2, "requires UDMARemoteCopyParams"),
+        (tla_dist.params.RDMARemoteCopyParams(), 2, "requires UDMARemoteCopyParams"),
+        (tla_dist.params.UDMARemoteCopyParams(qp_idx=56), 2, "invalid QP index"),
+        (tla_dist.params.UDMARemoteCopyParams(op_config=tla_dist.params.UDMAOpConfig(fence=True)), 2, "only qp_idx"),
+        (tla_dist.params.UDMARemoteCopyParams(), 0, "wqe_bb_cnt"),
+        (tla_dist.params.UDMARemoteCopyParams(), True, "wqe_bb_cnt"),
+    ],
+)
+def test_invalid_simt_credit(params, count, message):
+    @tla.kernel
+    def kernel(pe: tla.Int32):
+        with tla.vector():
+            with tla.vec.func(mode="simt", thread_block_dim=32):
+                tla_dist.has_credit(pe, params, count)
+
+    with pytest.raises(TlaLoweringError, match=message):
+        kernel.dump_mlir(type_args=(tla.Int32(1),))
+
+
+@pytest.mark.parametrize("scope", ["warp", "block"])
 @pytest.mark.parametrize("operation", ["put_nbi", "get_nbi", "quiet"])
 @pytest.mark.parametrize("qp_idx", [-1, 56])
 def test_invalid_udma_qp(scope, operation, qp_idx):
@@ -139,6 +188,18 @@ def test_invalid_udma_qp(scope, operation, qp_idx):
                     op(dst, src, 1, params)
 
     with pytest.raises(TlaLoweringError, match=f"invalid QP index {qp_idx}"):
+        kernel.dump_mlir(type_args=(view(32), view(32)))
+
+
+def test_simt_rejects_vector_order():
+    @tla.kernel
+    def kernel(dst: tla.Tensor, src: tla.Tensor):
+        with tla.vector():
+            with tla.vec.func(mode="simt", thread_block_dim=32):
+                config = tla_dist.params.UDMAOpConfig(order=tla_dist.params.UDMAOrder.RO)
+                tla_dist.put_nbi_warp(dst, src, 1, tla_dist.params.UDMARemoteCopyParams(op_config=config))
+
+    with pytest.raises(TlaLoweringError, match="only qp_idx"):
         kernel.dump_mlir(type_args=(view(32), view(32)))
 
 

@@ -22,6 +22,11 @@ from unittest.mock import patch
 from catccos import tla_dist  # isort: skip
 from catlass import bc_compile, tla
 
+SQ_DEPTH_BB = 8192 * 4
+SQ_GUARD_BB = 10
+DWQE_BB = 2
+MAX_CREDITS = SQ_DEPTH_BB - SQ_GUARD_BB - 1
+
 
 class Runtime:
     def __init__(self, torch):
@@ -189,8 +194,9 @@ def make_kernel(name, scope, engine):
                     with tla.vec.func(mode="simt", thread_block_dim=32):
                         if tla.const_expr(engine == "udma"):
                             params = tla_dist.params.UDMARemoteCopyParams(qp_idx=1)
-                            op(dst, src, pe, params)
-                            quiet(pe, params)
+                            if tla_dist.has_credit(pe, params, wqe_bb_cnt=DWQE_BB):
+                                op(dst, src, pe, params)
+                                quiet(pe, params)
                         elif tla.const_expr(scope == "thread"):
                             lane, _, _ = tla.arch.thread_idx()
                             if lane == 0:
@@ -250,7 +256,10 @@ def multi_queue_get(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32):
         source = tla.make_tensor(src.ptr + row * 47, layout)
         target = tla.make_tensor(dst.ptr + row * 64, layout)
         one = tla.make_layout(tla.make_shape(1, 1), tla.make_stride(1, 1), layoutTag=tla.arch.RowMajor)
+        pending = tla.make_tensor(dst.ptr + row * 64 + 59, one)
         before = tla.make_tensor(dst.ptr + row * 64 + 60, one)
+        available = tla.make_tensor(dst.ptr + row * 64 + 62, one)
+        excess = tla.make_tensor(dst.ptr + row * 64 + 63, one)
         head = tla.make_tensor(dst.ptr + row * 64, one)
         with tla.vec.func(mode="simt", thread_block_dim=32):
             lane, _, _ = tla.arch.thread_idx()
@@ -258,7 +267,15 @@ def multi_queue_get(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32):
                 tla_dist.p(before, tla_dist.g(head, 1 - pe) + 3, 1 - pe)
             params = tla_dist.params.UDMARemoteCopyParams(qp_idx=row)
             tla_dist.get_nbi_block(target, source, pe, params)
+            if lane == 0:
+                space = tla_dist.has_credit(pe, params, MAX_CREDITS - 1)
+                tla_dist.p(pending, space.to(tla.Int32), 1 - pe)
             tla_dist.quiet_block(pe, params)
+            if lane == 0:
+                restored = tla_dist.has_credit(pe, params, MAX_CREDITS - 1)
+                oversized = tla_dist.has_credit(pe, params, MAX_CREDITS + 1)
+                tla_dist.p(available, restored.to(tla.Int32), 1 - pe)
+                tla_dist.p(excess, oversized.to(tla.Int32), 1 - pe)
         # The destination was read before GET. Consume the result through a
         # cache-bypassing scalar load after leaving the completed SIMT function.
         finished = tla.flag("get_complete", tla.pipes.VECTOR, tla.pipes.SCALAR)
@@ -298,8 +315,11 @@ def run_extra(runtime, engine):
             else:
                 kernel = multi_queue_get
                 expected[:, :47] = values + 100 * peer
+                expected[:, 59] = 0
                 expected[:, 60] = 2
                 expected[:, 61] = expected[:, 0]
+                expected[:, 62] = 1
+                expected[:, 63] = 0
             artifact = runtime.compile(kernel, *args)
             runtime.launch(artifact, *args[:3])
             runtime.shmem.aclshmem_barrier_all()

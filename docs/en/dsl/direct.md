@@ -54,6 +54,30 @@ team_n_pes(team: IndexLike, *, loc: mlir_ir.Location | None = None) -> Int32
 
 **Returns** `Int32`, the number of PEs in the group. Returns `-1` for `ACLSHMEM_TEAM_INVALID`.
 
+## `has_credit`
+
+`tla_dist.has_credit(pe, params, wqe_bb_cnt)` returns a device `Bool` in the AIV scalar body and in SIMT. It requires `UDMARemoteCopyParams`. The query does not wait, reclaim, reserve, or indicate remote buffer reuse.
+
+Pass a positive integer constant or device integer for `wqe_bb_cnt`. Count the basic blocks (WQEBBs) needed by the actual requests. SHMEM accounts for its own guard.
+
+| Region | Space per ordinary GET/PUT | Parameters and completion |
+|---|---|---|
+| AIV scalar | 1 BB per WQE after row splitting and chunking | The query reads only `qp_idx`. Include staged WQEs and control requests.  |
+| SIMT | 2 BBs per cooperative DWQE regardless of thread count | Set only `qp_idx`.  |
+
+Each SIMT thread queries independently. When guarding a cooperative operation, all participating threads must use the same queue and request size and take the same branch. This example assumes one block has exclusive access to the queue.
+
+```python
+with tla.vector():
+    with tla.vec.func(mode="simt", thread_block_dim=32):
+        params = tla_dist.params.UDMARemoteCopyParams(qp_idx=0)
+        if tla_dist.has_credit(pe, params, wqe_bb_cnt=2):
+            tla_dist.put_nbi_block(dst, src, pe, params)
+            tla_dist.quiet_block(pe, params)
+```
+
+Serialize access to a shared physical SQ. The current SHMEM implementation requires distinct QPs for Vector and SIMT. If space is short, switch queues or wait for submitted requests to complete and retry. Split oversized batches.
+
 ## `quiet`
 
 Wait for outstanding requests to one PE on one UDMA or RDMA queue.

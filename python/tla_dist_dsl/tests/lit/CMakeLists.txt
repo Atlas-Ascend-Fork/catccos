@@ -40,7 +40,6 @@ endif()
 set(TLA_DIST_LIT_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(TLA_DIST_LIT_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}")
 set(TLA_DIST_LLVM_TOOLS_DIR "${LLVM_TOOLS_BINARY_DIR}")
-get_target_property(TLA_COMPILE_BINARY_DIR TlaCompile BINARY_DIR)
 
 configure_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/lit.site.cfg.py.in"
@@ -55,7 +54,7 @@ configure_file(
 
 add_custom_target(check-tla-dist-lit
   COMMAND ${TLA_DIST_LIT_RUNNER} -sv "${CMAKE_CURRENT_BINARY_DIR}"
-  DEPENDS TlaDistCompile TlaCompile
+  DEPENDS TlaDistCompile
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
   COMMENT "Running ascend-catccos lit tests"
 )

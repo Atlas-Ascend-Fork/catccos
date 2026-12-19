@@ -21,7 +21,15 @@
 
 enum class UDMAAction { Immediate, Defer, Submit };
 
-template <typename T, bool Get, bool Rdma, UDMAAction Action = UDMAAction::Immediate>
+template <uint32_t Order, bool Fence>
+struct UdmaConfig {
+    static inline constexpr aclshmemx_udma_op_config_t signaled{1U, 0U, Fence, Order};
+    static inline constexpr aclshmemx_udma_op_config_t deferred{0U, 0U, Fence, Order};
+};
+
+template <
+    typename T, bool Get, bool Rdma, UDMAAction Action = UDMAAction::Immediate,
+    typename Config = UdmaConfig<ACLSHMEMX_UDMA_ODR_NO, false>>
 CATLASS_DEVICE void submitTile(
     memref_t<__gm__ T, 2>* src, memref_t<__gm__ T, 2>* dst, const TensorDesc& srcDesc, const TensorDesc& dstDesc,
     __ubuf__ uint8_t* scratch, int32_t pe, int32_t qp_idx, int32_t event, aclshmemx_submit_state_t* state = nullptr)
@@ -54,17 +62,17 @@ CATLASS_DEVICE void submitTile(
             if constexpr (Action != UDMAAction::Immediate) {
                 if (Action == UDMAAction::Submit && row + 1 == rows && count == remaining) {
                     if constexpr (Get)
-                        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_SUBMIT_DEFAULT>(
+                        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3, Config::signaled>(
                             dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event, aclshmemx_submit_t{*state});
                     else
-                        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_SUBMIT_DEFAULT>(
+                        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, Config::signaled>(
                             dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event, aclshmemx_submit_t{*state});
                 } else {
                     if constexpr (Get)
-                        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_NO_CQE>(
+                        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3, Config::deferred>(
                             dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event, aclshmemx_defer_t{*state});
                     else
-                        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_NO_CQE>(
+                        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, Config::deferred>(
                             dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event, aclshmemx_defer_t{*state});
                 }
             } else if constexpr (Rdma && Get)
@@ -72,9 +80,11 @@ CATLASS_DEVICE void submitTile(
             else if constexpr (Rdma)
                 aclshmemx_roce_qp_put_nbi<uint8_t>(dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event);
             else if constexpr (Get)
-                aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3>(dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event);
+                aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_MTE3, Config::signaled>(
+                    dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event);
             else
-                aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3>(dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event);
+                aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, Config::signaled>(
+                    dstBytes, srcBytes, scratch, bytes, pe, qp_idx, event);
             offset += count;
         }
     }
@@ -180,6 +190,24 @@ static_assert(aclshmemx_submit_state_t{}.pending_count == 0 && aclshmemx_submit_
 static_assert(sizeof(aclshmemx_submit_state_t) == 8 && alignof(aclshmemx_submit_state_t) == 4);
 static_assert(ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE == 64);
 
+[aicore] __attribute__((always_inline)) bool shmem_udma_has_credit(int32_t pe, uint32_t qp, int64_t wqeBbCnt)
+{
+    if (wqeBbCnt <= 0 || wqeBbCnt >= shm::UDMA_SQ_BASKBLK_CNT)
+        return false;
+    auto* device = aclshmemi_get_state();
+    auto* info = aclshmemi_udma_qp_info_fetch();
+    if (!device || !info || !info->direct.sq_ptr || pe < 0 || pe >= device->npes || pe == device->mype ||
+        qp >= info->qp_num) {
+        aclshmemi_kernel_abort("UDMA requires a valid remote PE and direct QP\n");
+        return false;
+    }
+    auto* ctx = aclshmemi_udma_get_qp_ctx(info, aclshmemi_udma_compute_slot(pe), qp);
+    if (!ctx->state_addr)
+        return false;
+    auto* state = reinterpret_cast<__gm__ aclshmemi_udma_queue_state_t*>(ctx->state_addr);
+    return aclshmemi_udma_sq_has_credit(state, static_cast<uint32_t>(wqeBbCnt));
+}
+
 #define REGISTER_SHMEM_REMOTE_COPY(Name, Direction, Transport, DType)                                                \
     [aicore]                                                                                                         \
         __attribute__((always_inline)) void _mlir_ciface_shmem_remote_##Name##_gm_row_major_to_gm_row_major_##DType( \
@@ -191,23 +219,23 @@ static_assert(ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE == 64);
             src, dst, ub, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), TENSOR_DESC_12(ub), pe, copyEventId);            \
     }
 
-#define REGISTER_NETWORK_COPY(Name, Type, Get, Rdma)                                                                \
+#define REGISTER_NETWORK_COPY(Name, Type, Get, ...)                                                                 \
     [aicore] __attribute__((always_inline)) void _mlir_ciface_##Name(                                               \
         memref_t<__gm__ Type, 2>* src, memref_t<__gm__ Type, 2>* dst, memref_t<__ubuf__ uint8_t, 1>* ub,            \
         DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), int32_t pe, int32_t qpIdx, int32_t event)                       \
     {                                                                                                               \
-        submitTile<Type, Get, Rdma>(                                                                                \
+        submitTile<Type, Get, __VA_ARGS__>(                                                                         \
             src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), reinterpret_cast<__ubuf__ uint8_t*>(localAddr(ub)), \
             pe, qpIdx, event);                                                                                      \
     }
 
-#define REGISTER_UDMA_ACTION(Name, Type, Get, Action)                                                               \
+#define REGISTER_UDMA_ACTION(Name, Type, Get, Action, Order, Fence)                                                 \
     [aicore] __attribute__((always_inline)) void _mlir_ciface_##Name(                                               \
         memref_t<__gm__ Type, 2>* src, memref_t<__gm__ Type, 2>* dst, memref_t<__ubuf__ uint8_t, 1>* ub,            \
         DESC_ABI_PARAMS(src), DESC_ABI_PARAMS(dst), int32_t pe, int32_t qpIdx, int32_t event,                       \
         aclshmemx_submit_state_t* state)                                                                            \
     {                                                                                                               \
-        submitTile<Type, Get, false, UDMAAction::Action>(                                                           \
+        submitTile<Type, Get, false, UDMAAction::Action, UdmaConfig<Order, Fence>>(                                 \
             src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), reinterpret_cast<__ubuf__ uint8_t*>(localAddr(ub)), \
             pe, qpIdx, event, state);                                                                               \
     }
@@ -241,22 +269,31 @@ static_assert(ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE == 64);
         shmemRemotePutUbToGm<T, true>(src, dst, TENSOR_DESC_12(src), TENSOR_DESC_12(dst), pe);                        \
     }
 
-#define RMA_TYPE(mlirName, T, suffix)                                     \
-    REGISTER_SHMEM_REMOTE_COPY(get, Get, Mte, T)                          \
-    REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, T)                          \
-    REGISTER_SHMEM_DIRECT_COPY(T)                                         \
-    REGISTER_NETWORK_COPY(shmem_udma_get##suffix, T, true, false)         \
-    REGISTER_NETWORK_COPY(shmem_udma_put##suffix, T, false, false)        \
-    REGISTER_UDMA_ACTION(shmem_udma_get_defer##suffix, T, true, Defer)    \
-    REGISTER_UDMA_ACTION(shmem_udma_get_submit##suffix, T, true, Submit)  \
-    REGISTER_UDMA_ACTION(shmem_udma_put_defer##suffix, T, false, Defer)   \
-    REGISTER_UDMA_ACTION(shmem_udma_put_submit##suffix, T, false, Submit) \
+#define REGISTER_UDMA_COPIES(T, suffix, Order, Fence)                                                               \
+    REGISTER_NETWORK_COPY(shmem_udma_get##suffix, T, true, false, UDMAAction::Immediate, UdmaConfig<Order, Fence>)  \
+    REGISTER_NETWORK_COPY(shmem_udma_put##suffix, T, false, false, UDMAAction::Immediate, UdmaConfig<Order, Fence>) \
+    REGISTER_UDMA_ACTION(shmem_udma_get_defer##suffix, T, true, Defer, Order, Fence)                                \
+    REGISTER_UDMA_ACTION(shmem_udma_get_submit##suffix, T, true, Submit, Order, Fence)                              \
+    REGISTER_UDMA_ACTION(shmem_udma_put_defer##suffix, T, false, Defer, Order, Fence)                               \
+    REGISTER_UDMA_ACTION(shmem_udma_put_submit##suffix, T, false, Submit, Order, Fence)
+
+#define RMA_TYPE(mlirName, T, suffix)                                       \
+    REGISTER_SHMEM_REMOTE_COPY(get, Get, Mte, T)                            \
+    REGISTER_SHMEM_REMOTE_COPY(put, Put, Mte, T)                            \
+    REGISTER_SHMEM_DIRECT_COPY(T)                                           \
+    REGISTER_UDMA_COPIES(T, suffix, ACLSHMEMX_UDMA_ODR_NO, false)           \
+    REGISTER_UDMA_COPIES(T, _ro##suffix, ACLSHMEMX_UDMA_ODR_RO, false)      \
+    REGISTER_UDMA_COPIES(T, _so##suffix, ACLSHMEMX_UDMA_ODR_SO, false)      \
+    REGISTER_UDMA_COPIES(T, _fence##suffix, ACLSHMEMX_UDMA_ODR_NO, true)    \
+    REGISTER_UDMA_COPIES(T, _ro_fence##suffix, ACLSHMEMX_UDMA_ODR_RO, true) \
+    REGISTER_UDMA_COPIES(T, _so_fence##suffix, ACLSHMEMX_UDMA_ODR_SO, true) \
     REGISTER_RDMA_COPIES(T, suffix)
 #include "RemoteCopyTypes.inc"
 #undef RMA_TYPE
 #undef REGISTER_SHMEM_REMOTE_COPY
 #undef REGISTER_NETWORK_COPY
 #undef REGISTER_UDMA_ACTION
+#undef REGISTER_UDMA_COPIES
 #undef REGISTER_RDMA_COPIES
 #undef REGISTER_SHMEM_DIRECT_COPY
 
@@ -330,12 +367,26 @@ SIMT_FN uint64_t dist_simt_ptr(uint64_t addr, int32_t pe)
 
 // qp_num is configured by the host and can only be checked on the device.
 // SHMEM's own range check is conditional on its debug build.
-static SIMT_FN void check_udma_queue(uint32_t qp)
+static SIMT_FN auto check_udma_queue(uint32_t qp)
 {
     auto info = simt::aclshmemi_simt_udma_info_fetch();
     if (!info || qp >= info->qp_num) {
         __trap();
     }
+    return info;
+}
+
+SIMT_FN bool dist_simt_udma_has_credit(int32_t pe, uint32_t qp, int64_t wqeBbCnt)
+{
+    if (wqeBbCnt <= 0 || wqeBbCnt >= shm::UDMA_SQ_BASKBLK_CNT)
+        return false;
+    auto* info = check_udma_queue(qp);
+    auto* device = simt::aclshmemi_get_state();
+    if (!device || !info->direct.sq_ptr || pe < 0 || pe >= device->npes || pe == device->mype)
+        __trap();
+    auto* ctx = simt::aclshmemi_simt_udma_get_wq_ctx(info, static_cast<uint32_t>(pe), qp);
+    auto* state = simt::aclshmemi_simt_udma_get_wq_state(ctx);
+    return state && simt::aclshmemi_simt_udma_sq_has_credit(state, static_cast<uint32_t>(wqeBbCnt));
 }
 
 // UDMA validates the byte length and takes a queue index; the byte ABI avoids duplicating WQE logic per dtype.

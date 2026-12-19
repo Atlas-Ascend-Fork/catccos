@@ -99,8 +99,9 @@ torchrun --standalone --nproc-per-node=2 \
 
 Run each command with two directly mapped Ascend 950 devices. The MTE cases
 exercise scalar access, pointer translation and thread, warp and block copies.
-The UDMA cases require direct mode and exercise grouped NBI requests with
-matching completion calls. See the [RMA reference](../../../../docs/en/dsl/rma.md).
+The UDMA cases require direct mode and use [has_credit](../../../../docs/en/dsl/direct.md#has_credit)
+to guard warp and block submissions. The multi-QP case checks capacity before and after
+`quiet_block`. See the [RMA reference](../../../../docs/en/dsl/rma.md).
 
 ```bash
 torchrun --standalone --nproc-per-node=2 tests/end_to_end/test_simt_remote_access.py --engine mte

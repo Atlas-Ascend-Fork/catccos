@@ -8,6 +8,9 @@
 
 // RUN: %tla_dist_compile --print-pipeline=mlir | %filecheck %s --check-prefix=PIPELINE
 // PIPELINE: tla_dist-lower-shmem-ptr-and-signal-or-wait,tla-lower-ptr
+// PIPELINE-SAME: tla_dist-prepare-comm-flags
+// PIPELINE-SAME: tla_dist-lower-comm
+// PIPELINE-SAME: tla-lower-flag-barrier-to-hivm
 // RUN: %tla_dist_compile %s -o - | %filecheck %s --implicit-check-not=tla_dist.
 
 !tile0 = !tla.tensor<!tla.layout<!tla.shape<8,16>, !tla.stride<16,1>, !tla.shape<8,16>, RowMajor>, !tla.coord<0,0>, !tla.ptr<f32, gm, 4>>

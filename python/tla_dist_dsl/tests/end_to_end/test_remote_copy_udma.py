@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-"""Standalone UDMA get_nbi/put_nbi/quiet E2E tests; launch with torchrun."""
+"""Run standalone UDMA tests with torchrun."""
 
 # Stage failures are gathered and raised on every rank before continuing.
 # ruff: noqa: BLE001
@@ -30,6 +30,10 @@ GEOMETRIES = {
     "tail-padded-dynamic": (5, 13, 24, 32, True),
 }
 SENTINEL = -1024.0
+SQ_DEPTH_BB = 8192 * 4
+SQ_GUARD_BB = 10
+EMPTY_SQ_CREDITS = SQ_DEPTH_BB - SQ_GUARD_BB - 1
+POST_QUIET_CREDITS = EMPTY_SQ_CREDITS - 1
 
 
 @dataclass(frozen=True)
@@ -45,6 +49,7 @@ class MultiSubmitRemoteCase(RemoteCase):
     count: int = 2
     rounds: int = 3
     aggregate: bool = False
+    ordered: bool = False
 
 
 @tla.jit
@@ -74,11 +79,25 @@ def submit_batch(dst, src, pe, params, iteration, case: tla.Constexpr[MultiSubmi
     shape = tla.make_shape(case.rows, case.columns)
     if tla.const_expr(case.aggregate):
         state = tla_dist.params.SubmitState()
+        if tla.const_expr(case.ordered):
+            defer_config = tla_dist.params.UDMAOpConfig(order=tla_dist.params.UDMAOrder.RO)
+            submit_config = tla_dist.params.UDMAOpConfig(order=tla_dist.params.UDMAOrder.SO, fence=True)
+        else:
+            defer_config = tla_dist.params.UDMAOpConfig()
+            submit_config = tla_dist.params.UDMAOpConfig()
         defer = tla_dist.params.UDMARemoteCopyParams(
-            ub_workspace=params.ub_workspace, event_id=0, action=tla_dist.params.Action.DEFER, submit_state=state
+            ub_workspace=params.ub_workspace,
+            event_id=0,
+            action=tla_dist.params.Action.DEFER,
+            submit_state=state,
+            op_config=defer_config,
         )
         submit = tla_dist.params.UDMARemoteCopyParams(
-            ub_workspace=params.ub_workspace, event_id=0, action=tla_dist.params.Action.SUBMIT, submit_state=state
+            ub_workspace=params.ub_workspace,
+            event_id=0,
+            action=tla_dist.params.Action.SUBMIT,
+            submit_state=state,
+            op_config=submit_config,
         )
     for index in tla.range(case.count):
         coord = tla.make_coord(iteration * case.count + index, 0)
@@ -273,6 +292,41 @@ def repeated_quiet(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, case: tla.Co
         tla_dist.sync_all()
 
 
+@tla.kernel
+def credit_order(dst: tla.Tensor, src: tla.Tensor, checks: tla.Tensor, pe: tla.Int32, case: tla.Constexpr[RemoteCase]):
+    control = make_control()
+    data = tla_dist.params.UDMARemoteCopyParams(
+        ub_workspace=control, event_id=0, op_config=tla_dist.params.UDMAOpConfig(order=tla_dist.params.UDMAOrder.RO)
+    )
+    ready = tla_dist.params.UDMARemoteCopyParams(
+        ub_workspace=control, event_id=0, op_config=tla_dist.params.UDMAOpConfig(order=tla_dist.params.UDMAOrder.SO)
+    )
+    shape = tla.make_shape(1, case.columns)
+    marker = tla.make_coord(case.rows - 1, 0)
+    with tla.vector():
+        payload_ptr = tla.recast_ptr(dst.ptr, dtype=tla.Int32) + (case.rows - 2) * case.columns
+        tla_dist.sync_all()
+        if tla.arch.block_idx() == 0 and tla.arch.sub_block_idx() == 0:
+            available = tla_dist.has_credit(pe, data, POST_QUIET_CREDITS)
+            excess = tla_dist.has_credit(pe, data, EMPTY_SQ_CREDITS + 1)
+            for index in tla.range(case.rows - 1):
+                coord = tla.make_coord(index, 0)
+                tla_dist.put_nbi(tla.tile_view(dst, shape, coord), tla.tile_view(src, shape, coord), pe, data)
+            busy = tla_dist.has_credit(pe, data, POST_QUIET_CREDITS)
+            flag = tla.tile_view(dst, shape, marker)
+            tla_dist.put_nbi(flag, tla.tile_view(src, shape, marker), pe, ready)
+            tla_dist.wait(flag, SENTINEL)
+            payload = tla.arch.load_bypass_dcache(payload_ptr)
+            tla_dist.quiet(pe, data)
+            restored = tla_dist.has_credit(pe, data, POST_QUIET_CREDITS)
+            checks[0, 0] = available.to(tla.Int32)
+            checks[0, 1] = excess.to(tla.Int32)
+            checks[0, 2] = busy.to(tla.Int32)
+            checks[0, 3] = restored.to(tla.Int32)
+            checks[0, 4] = payload
+        tla_dist.sync_all()
+
+
 def _tensor(tensor, dynamic):
     result = tla.from_dlpack(tensor, layout_tag=tla.arch.RowMajor)
     return result.mark_layout_dynamic() if dynamic else result
@@ -304,6 +358,9 @@ def _run(runtime, allocate, test):
         if test.kernel is quiet_observe:
             observed = runtime.torch.full_like(destination, SENTINEL)
             args.append(_tensor(observed, test.dynamic))
+        elif test.kernel is credit_order:
+            checks = runtime.torch.full((1, 5), -1, dtype=runtime.torch.int32, device=destination.device)
+            args.append(_tensor(checks, False))
         elif test.kernel is get_then_put:
             temporary = allocate((total_rows, test.dst_stride))
             temporary.fill_(SENTINEL)
@@ -329,6 +386,12 @@ def _run(runtime, allocate, test):
         source_rank = pe if case.mode == "get" else previous
         expected[:, :columns] = _source(runtime, source_rank, total_rows, columns)
     runtime.assert_equal(destination, expected)
+    if test.kernel is credit_order:
+        actual = checks.cpu().tolist()[0]
+        wanted = [1, 0, 0, 1, expected[-2, 0].view(runtime.torch.int32).item()]
+        runtime.check_errors(
+            None if actual == wanted else f"initial/excess/busy/restored/payload: {actual}, expected {wanted}"
+        )
     if observed is not None:
         runtime.assert_equal(observed, expected)
     if temporary is not None:
@@ -510,11 +573,12 @@ def iter_cases():
     yield RunCase("mixed-aiv/mte3/get", copy_kernel, RemoteCase(8, 16, "get", mixed_kernel=True), 16, 16)
     # Two tiles per quiet, three rounds, with GM storage offsets.
     for mode in ("get", "put"):
-        for name in ("batch-one-quiet", "action"):
+        for variant in (None, "default", "ordered"):
+            name = f"action/{variant}" if variant else "batch-one-quiet"
             yield RunCase(
                 f"{name}/mte3/{mode}",
                 quiet_observe,
-                MultiSubmitRemoteCase(8, 13, mode, aggregate=name == "action"),
+                MultiSubmitRemoteCase(8, 13, mode, aggregate=variant is not None, ordered=variant == "ordered"),
                 16,
                 20,
                 dynamic=True,
@@ -525,6 +589,8 @@ def iter_cases():
     yield RunCase("boundary/ub-offset", remote_copy_ub_offset, RemoteCase(8, 16, "get"), 16, 16)
     yield RunCase("boundary/empty", empty_copy, RemoteCase(8, 16, "get"), 16, 16)
     yield RunCase("boundary/repeated-quiet", repeated_quiet, RemoteCase(8, 16, "get"), 16, 16)
+    yield RunCase("credit/order", credit_order, RemoteCase(4, 16, "put"), 16, 16)
+    yield RunCase("credit/wrap", credit_order, RemoteCase(2 * SQ_DEPTH_BB + 5, 16, "put"), 16, 16)
 
 
 def main():

@@ -408,7 +408,7 @@ Select a UDMA queue for GM-to-GM transfers. In the AIV scalar body, supply both 
 ```text
 params.UDMARemoteCopyParams(
     atomic_mode=tla.params.AtomicMode.NONE, qp_idx=0, ub_workspace=None, event_id=None,
-    *, action=params.Action.IMMEDIATE, submit_state=None,
+    *, action=params.Action.IMMEDIATE, submit_state=None, op_config=params.UDMAOpConfig(),
 )
 ```
 
@@ -420,6 +420,12 @@ params.UDMARemoteCopyParams(
 | `event_id` | `int \| None` | Defaults to `None`. Supply a compile-time integer from 0 to 7 when required. |
 | `action` | [`params.Action`](#action) | Keyword-only. Defaults to `IMMEDIATE`. Pass an enum member. |
 | `submit_state` | [`params.SubmitState`](#submitstate) \| `None` | Keyword-only. Use `None` for `IMMEDIATE` and the same device state for `DEFER` and `SUBMIT` in a group. |
+
+### `UDMAOpConfig`
+
+The keyword-only `op_config` takes an immutable `params.UDMAOpConfig(order=params.UDMAOrder.NO, fence=False)`. SIMT only accepts the default.
+On one PE/QP, SO waits for preceding RO/SO requests, not NO, other queues or MTE stores. Write data with `params.UDMAOrder.RO` and then a ready flag with `params.UDMAOrder.SO`.
+`fence` sets the WQE fence bit, not a replacement for `quiet`. IMMEDIATE requests a CQE per WQE, DEFER requests none and SUBMIT requests one on the last WQE only.
 
 ### `Action`
 

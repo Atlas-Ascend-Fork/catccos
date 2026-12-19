@@ -408,7 +408,7 @@ AIV 标量区 GM→GM 须同时传 `ub_workspace` 和 `event_id`。GM→UB GET �
 ```text
 params.UDMARemoteCopyParams(
     atomic_mode=tla.params.AtomicMode.NONE, qp_idx=0, ub_workspace=None, event_id=None,
-    *, action=params.Action.IMMEDIATE, submit_state=None,
+    *, action=params.Action.IMMEDIATE, submit_state=None, op_config=params.UDMAOpConfig(),
 )
 ```
 
@@ -420,6 +420,12 @@ params.UDMARemoteCopyParams(
 | `event_id` | `int \| None` | 默认 `None`。显式指定时传入 0 至 7 的编译期整数。 |
 | `action` | [`params.Action`](#action) | 仅限关键字。传入枚举成员，默认 `IMMEDIATE`。 |
 | `submit_state` | [`params.SubmitState`](#submitstate) \| `None` | 仅限关键字。`IMMEDIATE` 使用 `None`，同组的 `DEFER` 和 `SUBMIT` 共用一个设备端状态。 |
+
+### `UDMAOpConfig`
+
+仅限关键字的 `op_config` 接收不可变的 `params.UDMAOpConfig(order=params.UDMAOrder.NO, fence=False)`。SIMT 仅支持默认值。
+同一 PE/QP 的 SO 请求在此前的 RO/SO 请求完成后才执行，不覆盖 NO、其他 QP 或 MTE 写入。可用 `params.UDMAOrder.RO` 写数据，再用 `params.UDMAOrder.SO` 写就绪标志。
+`fence` 只设置 WQE Fence 位，不能替代 `quiet`。IMMEDIATE 每条请求生成 CQE；DEFER 不生成，SUBMIT 仅最后一条生成。
 
 ### `Action`
 

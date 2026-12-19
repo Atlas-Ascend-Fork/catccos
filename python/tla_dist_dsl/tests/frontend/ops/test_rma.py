@@ -215,6 +215,30 @@ def test_mte_routes_reject_conflicting_explicit_mode(src_space, dst_space, reque
         )
 
 
+@pytest.mark.parametrize("order", list(tla_dist.params.UDMAOrder))
+@pytest.mark.parametrize("fence", [False, True])
+@pytest.mark.parametrize("mode", ["get", "put"])
+def test_udma_op_config(mode, order, fence):
+    config = tla_dist.params.UDMAOpConfig(order=order, fence=fence)
+    line = _copy_line(_ir(mode=mode, params_type=_NETWORK_PARAMS["udma"], op_config=config))
+    assert ("order =" in line) == bool(order)
+    if order:
+        assert f"order = {order.value} : i32" in line
+    assert ("fence" in line) == fence
+
+
+def test_udma_invalid_op_config():
+    params = tla_dist.params
+    with pytest.raises(TypeError, match="UDMAOrder"):
+        params.UDMAOpConfig(order=5)
+    with pytest.raises(TypeError, match="fence"):
+        params.UDMAOpConfig(fence=1)
+    with pytest.raises(TypeError, match="op_config"):
+        params.UDMARemoteCopyParams(op_config=None)
+    with pytest.raises(AttributeError):
+        params.UDMAOpConfig().fence = True
+
+
 def test_udma_action_contract():
     params = tla_dist.params
     ordinary = params.UDMARemoteCopyParams(tla.params.AtomicMode.NONE, 1, None, None)
@@ -230,26 +254,44 @@ def test_udma_action_contract():
         ordinary.action = params.Action.SUBMIT
 
 
-def test_udma_share_submit_state():
+@tla.jit
+def _udma_scratch():
+    ptr = tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 32)
+    return tla.make_tensor(
+        ptr, tla.make_layout(tla.make_shape(1, 64), tla.make_stride(64, 1), layoutTag=tla.arch.RowMajor)
+    )
+
+
+def test_udma_share_submit_state(tmp_path):
     params = tla_dist.params
 
     @tla.kernel
-    def kernel(dst: tla.Tensor, src: tla.Tensor, ub: tla.Tensor, pe: tla.Int64, qp: tla.Int64):
+    def kernel(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int64, qp: tla.Int64):
+        ub = _udma_scratch()
         with tla.vector():
             state = params.SubmitState()
             defer = params.UDMARemoteCopyParams(
-                qp_idx=qp, ub_workspace=ub, event_id=0, action=params.Action.DEFER, submit_state=state
+                qp_idx=qp,
+                ub_workspace=ub,
+                event_id=0,
+                action=params.Action.DEFER,
+                submit_state=state,
+                op_config=params.UDMAOpConfig(order=params.UDMAOrder.RO),
             )
             submit = params.UDMARemoteCopyParams(
-                qp_idx=qp, ub_workspace=ub, event_id=0, action=params.Action.SUBMIT, submit_state=state
+                qp_idx=qp,
+                ub_workspace=ub,
+                event_id=0,
+                action=params.Action.SUBMIT,
+                submit_state=state,
+                op_config=params.UDMAOpConfig(order=params.UDMAOrder.SO, fence=True),
             )
             tla_dist.put_nbi(dst, src, pe, defer)
             tla_dist.put_nbi(dst, src, pe, submit)
             tla_dist.quiet(pe, submit)
 
-    text = kernel.dump_mlir(
-        type_args=(_tensor(), _tensor(), _tensor(space=tla.AddressSpace.ub), tla.Int64(1), tla.Int64(0))
-    )
+    args = (_tensor(), _tensor(), tla.Int64(1), tla.Int64(0))
+    text = kernel.dump_mlir(type_args=args)
     handle = next(line.split()[0] for line in text.splitlines() if "tla_dist.submit_state" in line)
     copies = [line for line in text.splitlines() if "tla_dist.put_nbi " in line]
     assert len(copies) == 2 and all(_operands(line)[-1] == handle for line in copies)
@@ -257,6 +299,63 @@ def test_udma_share_submit_state():
     quiet = next(line for line in text.splitlines() if "tla_dist.quiet" in line)
     assert "action" not in quiet and "i32, i32" in quiet
     assert all("i32, i32" in line for line in copies)
+    compiled = lowered(kernel, args, tmp_path)
+    assert compiled.index("call @shmem_udma_put_defer_ro(") < compiled.index("call @shmem_udma_put_submit_so_fence(")
+
+
+def test_udma_credit_reads_queue_after_submit(tmp_path):
+    @tla.kernel
+    def kernel(dst: tla.Tensor, src: tla.Tensor, pe: tla.Int32, qp: tla.Int64, blocks: tla.Int64):
+        ub = _udma_scratch()
+        with tla.vector():
+            params = tla_dist.params.UDMARemoteCopyParams(qp_idx=qp, ub_workspace=ub, event_id=0)
+            if tla_dist.has_credit(pe, params, blocks):
+                tla_dist.get_nbi(dst, src, pe, params)
+                if not tla_dist.has_credit(pe, params, blocks):
+                    tla_dist.quiet(pe, params)
+
+    args = (_tensor(), _tensor(), tla.Int32(1), tla.Int64(0), tla.Int64(33))
+    text = kernel.dump_mlir(type_args=args)
+    queries = [line for line in text.splitlines() if "tla_dist.has_credit" in line]
+    assert len(queries) == 2 and all("i32, i32, i64" in line for line in queries)
+    compiled = lowered(kernel, args, tmp_path)
+    queries = compiled.split("call @shmem_udma_has_credit(")
+    assert len(queries) == 3
+    assert all(query.splitlines()[0].endswith("-> i1") for query in queries[1:])
+    assert "call @shmem_udma_get(" in queries[1]
+    assert "call @shmem_udma_quiet(" in queries[2]
+
+
+@pytest.mark.parametrize("count", [0, -1, True, 1 << 31, 1 << 32])
+def test_invalid_credit_count(count):
+    @tla.kernel
+    def kernel(pe: tla.Int32):
+        with tla.vector():
+            tla_dist.has_credit(pe, tla_dist.params.UDMARemoteCopyParams(), count)
+
+    with pytest.raises(TlaLoweringError, match="wqe_bb_cnt"):
+        kernel.dump_mlir(type_args=(tla.Int32(1),))
+
+
+def test_credit_rejects_device_boolean():
+    @tla.kernel
+    def kernel(pe: tla.Int32):
+        with tla.vector():
+            tla_dist.has_credit(pe, tla_dist.params.UDMARemoteCopyParams(), pe > 0)
+
+    with pytest.raises(TlaLoweringError, match="wqe_bb_cnt"):
+        kernel.dump_mlir(type_args=(tla.Int32(1),))
+
+
+@pytest.mark.parametrize("params", [tla_dist.params.MTERemoteCopyParams(), tla_dist.params.RDMARemoteCopyParams()])
+def test_credit_requires_udma(params):
+    @tla.kernel
+    def kernel(pe: tla.Int32):
+        with tla.vector():
+            tla_dist.has_credit(pe, params, wqe_bb_cnt=33)
+
+    with pytest.raises(TlaLoweringError, match="requires UDMARemoteCopyParams"):
+        kernel.dump_mlir(type_args=(tla.Int32(1),))
 
 
 @pytest.mark.parametrize("transport", ["rdma", "udma"])
