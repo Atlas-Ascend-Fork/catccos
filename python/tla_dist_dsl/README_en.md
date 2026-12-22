@@ -31,4 +31,5 @@ Use `catlass.tla` for computation and `catccos.tla_dist` for cross-rank communic
 | --- | --- |
 | [Matmul-ReduceScatter](examples/fusion_ops/matmul_reduce_scatter.py) | Sum the matrix products across ranks and partition the result by row. |
 | [QuantMatmul-AllToAll](../../docs/en/dsl/quant_matmul_alltoall.md) | Distribute BF16 results by column and measure effective bandwidth with single-node MTE or UDMA, or two-node UDMA + RDMA. |
+| [AllToAll-Matmul](../../docs/en/dsl/alltoall_matmul.md) | Exchange row windows of A and multiply each shard by the corresponding rows of local B. Supports BF16 and MXFP8 inputs. |
 | [MegaMoE](examples/mega_moe/README_en.md) | Verify decode and prefill with A8W4 routed experts and optional rank-local A8W8 shared experts. |

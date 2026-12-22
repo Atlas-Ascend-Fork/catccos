@@ -1,0 +1,41 @@
+// Copyright (c) 2026 Huawei Technologies Co., Ltd.
+// This file is a part of the CANN Open Software.
+// Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+
+// RUN: %python %S/../../../examples/fusion_ops/alltoall_matmul.py --dump-tlair --format mxfp8 --rank-size 2 --group-size 2 --m 513 --n 272 --k 640 --window-rows 256 --ring-slots 2 > %t.mlir
+// RUN: %tla_dist_compile %t.mlir -o - | %filecheck %s --implicit-check-not=tla_dist.
+// RUN: %python %S/../../../examples/fusion_ops/alltoall_matmul.py --dump-tlair --format bf16 --rank-size 2 --group-size 0 --m 513 --n 128 --k 512 --window-rows 256 --ring-slots 2 > %t.mte.mlir
+// RUN: %tla_dist_compile %t.mte.mlir -o - | %filecheck %s --check-prefix=MTE --implicit-check-not=tla_dist.
+// RUN: %python %S/../../../examples/fusion_ops/alltoall_matmul.py --dump-tlair --format mxfp8 --rank-size 8 --group-size 8 --m 600000 --n 1024 --k 8192 | %filecheck %s --check-prefix=WIDE --implicit-check-not=tla_dist.put_nbi
+
+// CHECK: call @shmem_udma_get_int32_t(
+// CHECK: call @shmem_udma_quiet(
+// CHECK: call @shmem_udma_put_defer_ro_bfloat16_t({{.*}}, %[[STATE:[a-zA-Z0-9_]+]])
+// CHECK: call @shmem_udma_put_defer_ro_bfloat16_t({{.*}}, %[[STATE]])
+// CHECK-NOT: call @shmem_udma_quiet(
+// CHECK: call @shmem_udma_put_submit_so_int32_t({{.*}}, %[[STATE]])
+// CHECK: call @shmem_udma_quiet(
+
+// MTE-DAG: call @shmem_ptr_addr(
+// MTE-DAG: call @shmem_ptr_addr(
+
+// A spans 600000 * 8192 / 2 BF16 words. The last peer's first window starts beyond INT32_MAX.
+// WIDE: tla_dist.submit_state
+// WIDE: scf.for
+// WIDE: tla_dist.get_nbi
+// WIDE: tla_dist.quiet
+// Skip the Free ticket's i32-to-i64 conversion and mask before checking the row offset.
+// WIDE: arith.andi {{.*}} : i64
+// WIDE: %[[ROW:[0-9]+]] = arith.extsi {{.*}} : i32 to i64
+// WIDE-NEXT: %[[WIDTH:[0-9]+]] = arith.extsi {{.*}} : i32 to i64
+// WIDE-NEXT: %[[OFFSET:[0-9]+]] = arith.muli %[[ROW]], %[[WIDTH]] : i64
+// WIDE: %[[INDEX:[0-9]+]] = arith.index_cast %[[OFFSET]] : i64 to index
+// WIDE-NEXT: %[[A_PTR:[0-9]+]] = tla.ptr_add {{.*}}, %[[INDEX]] : !tla.ptr<bf16, gm, 1>
+// The first PUT must use this pointer as its source. Scale A and Ready follow.
+// WIDE: %[[A_SRC:[0-9]+]] = tla.make_tensor %[[A_PTR]],
+// WIDE: tla_dist.put_nbi %{{[0-9]+}}, %[[A_SRC]],
+// WIDE-COUNT-2: tla_dist.put_nbi

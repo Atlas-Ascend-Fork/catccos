@@ -8,16 +8,17 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Publish and observe completion epochs for hierarchical PUTs."""
+"""Publish and observe completion epochs and window tickets for hierarchical transfers."""
 
 from __future__ import annotations
 
 from catccos import tla_dist
 from catlass import tla
-from common.comm.tile.remote_copy import comm_tile, put_peer_tile, quiet_peer
+from common.comm.tile.remote_copy import comm_tile, get_peer_tile, put_peer_tile, quiet_peer
 
 
 READY_STRIDE = 16  # One Int32 counter per 64-byte cache line.
+MAX_AIC_COUNT = 128  # Maximum number of per-core completion counters reserved by the host.
 
 
 @tla.jit
@@ -46,3 +47,39 @@ def wait_all(ready, rankIdx, rankSize: tla.Constexpr[int], epoch):
         if sourceRankIdx != rankIdx:
             flag = comm_tile(ready, tla.make_coord(sourceRankIdx, 0), tla.make_shape(1, 1))
             tla_dist.wait_op(flag, tla_dist.CMP_GE, epoch)
+
+
+@tla.jit
+def load_ticket(ptr):
+    # 按无符号 32 位数读取窗口进度。
+    return tla.arch.load_bypass_dcache(ptr).to(tla.Int64) & tla.Int64(0xFFFFFFFF)
+
+
+@tla.jit
+def read_peer_ticket(
+    ctrl, src_row, local_row, peer, rank_idx, rank_size: tla.Constexpr[int], group_size: tla.Constexpr[int], network_ub
+):
+    """Read a ticket from the peer's control buffer directly or through a completed QP0 GET."""
+    src = comm_tile(ctrl, tla.make_coord(src_row, 0), tla.make_shape(1, 1))
+    if tla.const_expr(group_size == 0):
+        value = load_ticket(tla_dist.shmem_ptr(src.ptr_with_coord, peer))
+    else:
+        local = comm_tile(ctrl, tla.make_coord(local_row, 0), tla.make_shape(1, 1))
+        get_peer_tile(local, src, peer, rank_idx, rank_size, group_size, network_ub)
+        quiet_peer(peer, rank_idx, rank_size, group_size, network_ub)
+        value = load_ticket(local.ptr_with_coord)
+    return value
+
+
+@tla.jit
+def put_peer_ready(ctrl, dst_row, src_row, peer, ticket, network_params):
+    """Publish the Ready ticket to the peer through a direct store or the caller's ordered PUT."""
+    dst = comm_tile(ctrl, tla.make_coord(dst_row, 0), tla.make_shape(1, 1))
+    if tla.const_expr(network_params is None):
+        remote = tla_dist.shmem_ptr(dst.ptr_with_coord, peer)
+        tla.arch.store_bypass_dcache(remote, ticket.to(tla.Int32))
+    else:
+        src = comm_tile(ctrl, tla.make_coord(src_row, 0), tla.make_shape(1, 1))
+        tla.arch.store_bypass_dcache(src.ptr_with_coord, ticket.to(tla.Int32))
+        tla.data_sync_barrier(tla.params.DsbTarget.GM)
+        tla_dist.put_nbi(dst, src, peer, network_params)

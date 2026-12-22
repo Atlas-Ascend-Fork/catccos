@@ -50,6 +50,9 @@ class TilingParams:
     # Ranks per node-local group for hierarchical communication.
     group_size: tla.Constexpr[int] = 0
 
+    # Number of consecutive L1 K tiles covered by each MX scale load.
+    scale_factor_k: tla.Constexpr[int] = 1
+
 
 @dataclass(frozen=True)
 class SwizzleParams:

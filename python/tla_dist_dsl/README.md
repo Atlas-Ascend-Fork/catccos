@@ -31,4 +31,5 @@
 | --- | --- |
 | [Matmul-ReduceScatter](examples/fusion_ops/matmul_reduce_scatter.py) | 各 rank 计算矩阵积，跨卡求和并按行分片。 |
 | [QuantMatmul-AllToAll](../../docs/zh/dsl/quant_matmul_alltoall.md) | 按列分发 BF16 结果，验证单机 MTE、UDMA 或双机 UDMA + RDMA，测量有效带宽。 |
+| [AllToAll-Matmul](../../docs/zh/dsl/alltoall_matmul.md) | 按行窗口交换 A 的分片，与本地 B 的对应行块相乘并累加，支持 BF16 和 MXFP8 输入。 |
 | [MegaMoE](examples/mega_moe/README.md) | 验证 A8W4 路由专家和可选的卡内 A8W8 共享专家，覆盖 Decode 和 Prefill。 |

@@ -45,8 +45,29 @@ def put_peer_tile(
 
 
 @tla.jit
+def get_peer_tile(
+    dst: tla.Tensor,
+    src: tla.Tensor,
+    peer: tla.Int32,
+    rank_idx: tla.Int32,
+    rank_size: tla.Constexpr[int],
+    group_size: tla.Constexpr[int],
+    network_ub,
+):
+    # 同组走 UDMA，跨组走 RDMA，调用方用 quiet 等待读取完成。
+    if tla.const_expr(group_size < rank_size):
+        if peer // group_size != rank_idx // group_size:
+            rdma = tla_dist.params.RDMARemoteCopyParams(ub_workspace=network_ub, event_id=0)
+            tla_dist.get_nbi(dst, src, peer, rdma)
+    if tla.const_expr(group_size > 1):
+        if peer // group_size == rank_idx // group_size:
+            udma = tla_dist.params.UDMARemoteCopyParams(ub_workspace=network_ub, event_id=0)
+            tla_dist.get_nbi(dst, src, peer, udma)
+
+
+@tla.jit
 def quiet_peer(peer, rank_idx, rank_size: tla.Constexpr[int], group_size: tla.Constexpr[int], network_ub):
-    """Wait for previously submitted PUTs on this peer's QP0."""
+    """Wait for previously submitted GETs and PUTs on this peer's QP0."""
     if tla.const_expr(group_size < rank_size):
         if peer // group_size != rank_idx // group_size:
             rdma = tla_dist.params.RDMARemoteCopyParams(ub_workspace=network_ub, event_id=0)

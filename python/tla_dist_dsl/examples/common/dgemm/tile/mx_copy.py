@@ -38,8 +38,31 @@ def load_mx_scales(
 
 
 @tla.jit
-def copy_mx_to_l0(a_l0, b_l0, a_sub, b_sub, sa_l1, sb_l1, l1TileM, l1TileN, l0_k, l0_tile):
-    sa_sub = tla.tile_view(sa_l1, tla.make_shape(l1TileM, l0_k // SCALE_GROUP), tla.make_coord(0, l0_tile))
-    sb_sub = tla.tile_view(sb_l1, tla.make_shape(l0_k // SCALE_GROUP, l1TileN), tla.make_coord(l0_tile, 0))
+def load_scale_a(scale, dst, row, k, rows, groups):
+    # 沿 K 维分组加载缩放因子，A 按列分组，B 按行分组。
+    tile = tla.get_tile(scale, tla.make_coord(row, k // SCALE_GROUP), tla.make_shape(rows, groups))
+    tla.copy(tla.make_tensor_like(dst, tile, tla.arch.zZMxScale), tile)
+
+
+@tla.jit
+def load_scale_b(scale, dst, k, col, cols, groups):
+    tile = tla.get_tile(scale, tla.make_coord(k // SCALE_GROUP, col), tla.make_shape(groups, cols))
+    tla.copy(tla.make_tensor_like(dst, tile, tla.arch.nNMxScale), tile)
+
+
+@tla.jit
+def copy_mx_a_to_l0(a_l0, a_sub, sa_l1, tile_m, tile_k, tile_idx):
+    sa_sub = tla.tile_view(sa_l1, tla.make_shape(tile_m, tile_k // SCALE_GROUP), tla.make_coord(0, tile_idx))
     tla.copy(a_l0, a_sub, scale=sa_sub)
+
+
+@tla.jit
+def copy_mx_b_to_l0(b_l0, b_sub, sb_l1, tile_n, tile_k, tile_idx):
+    sb_sub = tla.tile_view(sb_l1, tla.make_shape(tile_k // SCALE_GROUP, tile_n), tla.make_coord(tile_idx, 0))
     tla.copy(b_l0, b_sub, scale=sb_sub)
+
+
+@tla.jit
+def copy_mx_to_l0(a_l0, b_l0, a_sub, b_sub, sa_l1, sb_l1, l1TileM, l1TileN, l0_k, l0_tile):
+    copy_mx_a_to_l0(a_l0, a_sub, sa_l1, l1TileM, l0_k, l0_tile)
+    copy_mx_b_to_l0(b_l0, b_sub, sb_l1, l1TileN, l0_k, l0_tile)
