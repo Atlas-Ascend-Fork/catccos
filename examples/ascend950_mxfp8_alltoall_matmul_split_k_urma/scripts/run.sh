@@ -12,6 +12,7 @@ CURRENT_DIR=$(pwd)
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
 PROJECT_ROOT=$(dirname "$(dirname "$(dirname "$SCRIPT_DIR")")")
 UTILS_PATH=${PROJECT_ROOT}/examples/utils
+source "${UTILS_PATH}/wait_for_ranks.sh" || exit 1
 CSV_FILE="${SCRIPT_DIR}/test_shapes.csv"
 KERNEL_VARIANT=${CATCCOS_SPLIT_K_URMA_VARIANT:-default}
 
@@ -69,11 +70,12 @@ tail -n +2 "$CSV_FILE" | while IFS=',' read -r M K N; do
 
     IPPORT="tcp://127.0.0.1:8788"
 
+    rank_pids=()
     for (( idx = 0; idx < ${RANK_SIZE}; idx = idx + 1 )); do
         "${EXEC_BIN}" "$RANK_SIZE" "$idx" "$IPPORT" "$M" "$N" "$K" "${DATA_DIR}" "$1" &
+        rank_pids+=("$!")
     done
-
-    wait
+    wait_for_ranks "${rank_pids[@]}" || exit $?
 
     for (( idx = 0; idx < ${RANK_SIZE}; idx = idx + 1 )); do
         echo "========== Verify rank ${idx} =========="
@@ -86,6 +88,6 @@ tail -n +2 "$CSV_FILE" | while IFS=',' read -r M K N; do
                 "${DATA_DIR}/golden_${idx}.bin" "${OUT_DTYPE}" "${CHUNK_M}" "${N}" "${FULL_K}" || exit 1
         fi
     done
-done || exit 1
+done || exit $?
 
 cd "${CURRENT_DIR}" || exit 1

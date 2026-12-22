@@ -53,8 +53,8 @@ while IFS=',' read -r M K N || [ -n "$M$K$N" ]; do
     rm -rf ./out/*.bin
     python3 "${UTILS_PATH}/gen_data.py" "agmm" 1 "${RANK_SIZE}" "${M}" "${N}" "${K}" 0 0 "${DATA_DIR}"
 
-    # Start Process
-    if ! "${EXEC_BIN}" "$RANK_SIZE" "$M" "$N" "$K" "${DATA_DIR}" "$1"; then
+    # Match the HCCL communicator to the CCU_SCHED engine selected by the tiling.
+    if ! HCCL_OP_EXPANSION_MODE=CCU_SCHED "${EXEC_BIN}" "$RANK_SIZE" "$M" "$N" "$K" "${DATA_DIR}" "$1"; then
         echo "[ERROR] allgather_matmul_hccl failed for M=${M}, K=${K}, N=${N}"
         exit 1
     fi

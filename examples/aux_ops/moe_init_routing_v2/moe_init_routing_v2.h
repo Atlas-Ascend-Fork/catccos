@@ -30,11 +30,19 @@ using optiling::MoeV2VMSMiddleComputeTilingData;
 #include "arch35/moe_v2_expert_token_out_regbase.h"
 #include "arch35/moe_v2_expert_token_out_simt.h"
 #include "arch35/moe_v2_gather_out_for_simt.h"
+#if __has_include("arch35/moe_v2_mrgsort_arch35.h")
+#include "arch35/moe_v2_mrgsort_arch35.h"
+#include "arch35/moe_v2_mrgsort_out_arch35.h"
+#include "arch35/moe_v2_sort_multi_core_arch35.h"
+#include "arch35/moe_v2_sort_one_core_arch35.h"
+#include "arch35/moe_v2_src_to_dst_op_simt_arch35.h"
+#else
 #include "arch35/moe_v2_mrgsort.h"
 #include "arch35/moe_v2_mrgsort_out.h"
 #include "arch35/moe_v2_sort_multi_core.h"
 #include "arch35/moe_v2_sort_one_core.h"
 #include "arch35/moe_v2_src_to_dst_op_simt.h"
+#endif
 #include "arch35/moe_v2_src_to_dst_with_capacity_simt.h"
 #else
 #include "moe_v2_expert_token_out.h"

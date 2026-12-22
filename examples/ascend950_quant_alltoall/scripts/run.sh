@@ -12,6 +12,7 @@ CURRENT_DIR=$(pwd)
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
 PROJECT_ROOT=$( dirname $( dirname $(dirname "$SCRIPT_DIR")))
 UTILS_PATH=${PROJECT_ROOT}/examples/utils
+source "${UTILS_PATH}/wait_for_ranks.sh" || exit 1
 CSV_FILE="${SCRIPT_DIR}/test_shapes.csv"
 
 source $PROJECT_ROOT/3rdparty/shmem/install/set_env.sh || {
@@ -40,9 +41,6 @@ if command -v dos2unix > /dev/null; then
 fi
 
 # ---------- 2️⃣ 使用 process substitution 读取 ----------
-# 创建一个临时文件来记录验证失败的标志
-ERROR_FLAG="/tmp/verify_failed_$$_$(date +%s)"
-rm -f "$ERROR_FLAG"
 CASE_IDX=0
 BASE_PORT=$((20000 + ($$ % 10000)))
 # 这里只能单次测试一个shape 如果循环测试多个shape会有问题
@@ -62,36 +60,31 @@ while IFS=',' read -r M K N; do
     echo "Using SHMEM IPPORT: ${IPPORT}"
 
     # Start Process
+    rank_pids=()
     for (( idx = 0; idx < ${RANK_SIZE}; idx = idx + 1 )); do
         ${EXEC_BIN} "$RANK_SIZE" "$idx" "$IPPORT" "$M" "$N" "$K" "${DATA_DIR}" "$1" &
+        rank_pids+=("$!")
     done
-
-    if ! wait; then # 等待 mpirun 完成
-        echo "[ERROR] rank process failed for M=${M}, K=${K}, N=${N}"
-        exit 1
-    fi
+    wait_for_ranks "${rank_pids[@]}" || exit $?
 
     sleep 1
 
     # --------- 验证每个 rank 的输出 ----------
     echo "Verifying results..."
+    verify_pids=()
     for (( idx =0; idx < ${RANK_SIZE}; idx = idx + 1 )); do
         (
-            verify_log=$(python3 ${UTILS_PATH}/verify_result.py ./out/rank_${idx}_output.bin ./out/rank_${idx}_golden.bin hif8 ${M} ${N} ${K} 2>&1 || true)
-            echo "$verify_log"
-            if ! echo "$verify_log" | grep -q "PASS"; then
-                touch "$ERROR_FLAG"
+            if ! verify_log=$(python3 ${UTILS_PATH}/verify_result.py ./out/rank_${idx}_output.bin ./out/rank_${idx}_golden.bin hif8 ${M} ${N} ${K} 2>&1); then
+                echo "$verify_log"
+                exit 1
             fi
+            echo "$verify_log"
+            grep -q "PASS" <<< "$verify_log"
         ) &
+        verify_pids+=("$!")
     done
-    wait
+    wait_for_ranks "${verify_pids[@]}" || exit $?
 
-    if [ -f "$ERROR_FLAG" ]; then
-        echo "error case！！"
-        rm -f "$ERROR_FLAG"
-        cd "${CURRENT_DIR}"
-        exit 1
-    fi
     CASE_IDX=$((CASE_IDX + 1))
 
 done < <(tail -n +2 "$CSV_FILE")

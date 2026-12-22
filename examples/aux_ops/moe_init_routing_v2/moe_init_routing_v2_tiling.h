@@ -12,6 +12,11 @@
 
 #include "tiling_base.h"
 
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510 && __has_include("arch35/moe_init_routing_v2_arch35_tiling_def.h")
+#include "arch35/moe_init_routing_v2_arch35_tiling_def.h"
+#define CATCCOS_MOE_V2_USE_ARCH35_TILING
+#endif
+
 namespace optiling {
 const static int64_t TILING_KEY_DROPLESS_SORT_ONE_CORE = 10001;
 const static int64_t TILING_KEY_DROPLESS_SORT_MULTI_CORE = 10002;
@@ -64,6 +69,15 @@ constexpr T CeilDiv(const T dividend, const T divisor)
     return (dividend + divisor - 1) / divisor;
 }
 
+#ifdef CATCCOS_MOE_V2_USE_ARCH35_TILING
+// CANN 9.3 adds scatterMode to each gather block. Use the SDK layout on both host and device.
+using MoeV2VBSComputeTilingData = MoeV2Arch35VBSComputeTilingData;
+using MoeV2VMSMiddleComputeTilingData = MoeV2Arch35VMSMiddleComputeTilingData;
+using MoeV2SortOutComputeTilingData = MoeV2Arch35SortOutComputeTilingData;
+using MoeV2GatherOutComputeTilingData = MoeV2Arch35GatherOutComputeTilingData;
+using MoeInitRoutingV2TilingData = MoeInitRoutingV2Arch35TilingData;
+#undef CATCCOS_MOE_V2_USE_ARCH35_TILING
+#else
 struct MoeV2VBSComputeTilingData {
     int64_t needCoreNum = 0;
     int64_t perCoreElements = 0;
@@ -118,6 +132,7 @@ struct MoeInitRoutingV2TilingData {
     MoeV2GatherOutComputeTilingData srcToDstCapacityComputeParamsOp;
     MoeV2GatherOutComputeTilingData gatherOutComputeParamsOp;
 };
+#endif
 
 struct MoeInitRoutingQuantV2Tiling {
     MoeInitRoutingV2TilingData moeInitRoutingQuantV2TilingData;
