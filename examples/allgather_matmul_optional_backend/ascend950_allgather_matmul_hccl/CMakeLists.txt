@@ -109,5 +109,8 @@ target_link_directories(ascend950_allgather_matmul_hccl
 )
 
 target_link_libraries(ascend950_allgather_matmul_hccl
-    PRIVATE ascendcl nnopbase opapi hccl cust_opapi Threads::Threads
+    PRIVATE ascendcl nnopbase opapi
+        # HCCL entry points are weak references. Keep libhccl even with --as-needed.
+        -Wl,--push-state,--no-as-needed hccl -Wl,--pop-state
+        cust_opapi Threads::Threads
 )

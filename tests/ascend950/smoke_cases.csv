@@ -1,0 +1,36 @@
+example,variant,world_size,shape,args_after_devices,run_env,build_args
+ascend950_allgather_matmul,fp16,2,"128,128,128",,,
+allgather_matmul_optional_backend/ascend950_allgather_matmul_shmem,fp16,2,"128,128,128",,,
+allgather_matmul_optional_backend/ascend950_allgather_matmul_hccl,fp16,2,"128,256,256",,,
+ascend950_allgather_matmul_udma,fp16,2,"256,512,512",,,
+ascend950_fp8_mx_allgather_matmul,mxfp8,2,"256,1024,512",,,
+ascend950_fp4_mx_allgather_matmul,mxfp4,2,"256,1024,512",,,
+ascend950_matmul_reduce_scatter,fp16,2,"256,256,512",,,
+ascend950_matmul_reduce_scatter_udma,fp16,2,"256,256,512",,,
+ascend950_mxfp8_matmul_reduce_scatter,mxfp8,2,"64,128,128",,,
+ascend950_fp4_mx_matmul_reduce_scatter,mxfp4,2,"256,128,512",,,
+ascend950_alltoall_matmul,fp16,2,"512,256,512",,,
+ascend950_alltoall_matmul_fused,mxfp8,2,"mxfp8,128,512,256",,DTYPE=mxfp8 NODE_COUNT=1 WORLD_SIZE=2 NODE_RANK=0 ITERATIONS=1 WARMUP=0 CHECK_RESULT=1,SHMEM_RDMA_BACKEND=NONE GROUP_SIZE=2
+ascend950_alltoall_matmul_fused,bf16,2,"bf16,128,512,256",,DTYPE=bf16 NODE_COUNT=1 WORLD_SIZE=2 NODE_RANK=0 ITERATIONS=1 WARMUP=0 CHECK_RESULT=1,SHMEM_RDMA_BACKEND=NONE GROUP_SIZE=2
+ascend950_mxfp8_alltoall_matmul_split_k_urma,default,2,"512,512,512",,CATCCOS_SPLIT_K_URMA_VARIANT=default,all
+ascend950_mxfp8_alltoall_matmul_split_k_urma,local_atomic,2,"512,512,512",,CATCCOS_SPLIT_K_URMA_VARIANT=local_atomic,all
+ascend950_matmul_alltoall,fp16,2,"256,128,128",,,
+ascend950_mxfp8_matmul_alltoall,mxfp8,2,"256,64,1024",,,
+ascend950_quant_matmul_alltoall,mxfp8,2,"256,64,1024",0,QMMA_SKIP_VERIFY=0,
+ascend950_quant_matmul_alltoall,mxfp4,2,"256,64,1024",1,QMMA_SKIP_VERIFY=0,
+ascend950_quant_matmul_alltoall,bf16,2,"256,64,1024",2,QMMA_SKIP_VERIFY=0,
+ascend950_alltoallv_grouped_matmul,fp16,2,"256,256,256",2 4,,
+ascend950_fp8_mx_alltoallv_grouped_matmul,mxfp8,2,"1024,256,256",2 4,,
+ascend950_fp4_mx_alltoallv_grouped_matmul,mxfp4,2,"1024,256,256",2 4,,
+ascend950_grouped_matmul_alltoallv,fp16,2,"256,256,512",2 8,,
+ascend950_fp8_mx_grouped_matmul_alltoallv,mxfp8,2,"256,128,512",2 8,,
+ascend950_fp4_mx_grouped_matmul_alltoallv,mxfp4,2,"256,128,512",2 8,,
+ascend950_dispatch,int8,2,"32,129,2,2,24,32,1,balanced",,,
+ascend950_dispatch_ffn_combine,mxfp8,2,"4,512,512",4,TOPK=2 ROUTING_MODE=balanced,
+ascend950_quant_allgather,hif8,2,"32768,1,1",,,
+ascend950_quant_alltoall,hif8,2,"32,1,1",,,
+ascend950_mx_quant_allgather,fp8_e4m3,2,"256,1,1024",fp8_e4m3,TORCH_DEVICE_BACKEND_AUTOLOAD=0,
+ascend950_mx_quant_allgather,fp8_e5m2,2,"256,1,1024",fp8_e5m2,TORCH_DEVICE_BACKEND_AUTOLOAD=0,
+ascend950_mx_quant_allgather,fp4_e2m1,2,"256,1,1024",fp4_e2m1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,
+ascend950_mx_quant_allgather,fp4_e1m2,2,"256,1,1024",fp4_e1m2,TORCH_DEVICE_BACKEND_AUTOLOAD=0,
+ascend950_hierarchical_alltoall,e4m3_e8m0,2,"64,64",,NODE_COUNT=1 NODE_RANK=0 GROUP_SIZE=2 QP_NUM=1,GROUP_SIZE=2

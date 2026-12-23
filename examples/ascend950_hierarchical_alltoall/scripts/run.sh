@@ -26,16 +26,19 @@ fi
 IFS=',' read -ra DEVICE_ID_LIST <<< "$1"
 LOCAL_RANKS=${#DEVICE_ID_LIST[@]}
 
-# SHMEM maps PE id to the rootinfo rank, and the rootinfo rank is the local device id here.
-# A local rank therefore has to run on device <rank>, otherwise the process would attach to
-# another PE's symmetric heap while still addressing its own local buffers.
+# SHMEM binds each PE to its local rank. Expose the selected cards in rank order.
+LOCAL_DEVICES=""
 for ((idx = 0; idx < LOCAL_RANKS; ++idx)); do
-    if [ "${DEVICE_ID_LIST[idx]}" != "${idx}" ]; then
-        echo "[ERROR] single-node device list must be 0,1,...,$((LOCAL_RANKS - 1)); got $1" >&2
-        echo "[ERROR] rank r must run on device r, because SHMEM PE r is bound to rootinfo rank r" >&2
+    if ! [[ ${DEVICE_ID_LIST[idx]} =~ ^(0|[1-9][0-9]*)$ ]] ||
+        (( idx > 0 && DEVICE_ID_LIST[idx] <= DEVICE_ID_LIST[idx-1] )); then
+        echo "[ERROR] Device IDs must be distinct nonnegative integers in ascending order" >&2
         exit 1
     fi
+    LOCAL_DEVICES+="${LOCAL_DEVICES:+,}${idx}"
 done
+if [[ $1 != "$LOCAL_DEVICES" ]]; then
+    export ASCEND_RT_VISIBLE_DEVICES="$1"
+fi
 NODE_RANK=${NODE_RANK:-0}
 NODE_COUNT=${NODE_COUNT:-1}
 GROUP_SIZE=${GROUP_SIZE:-${LOCAL_RANKS}}
@@ -124,7 +127,7 @@ while IFS=',' read -r M N; do
     for (( idx = 0; idx < LOCAL_RANKS; idx = idx + 1 )); do
         RANK=$((NODE_RANK * LOCAL_RANKS + idx))
         "${EXEC_BIN}" "${WORLD_SIZE}" "${RANK}" "${IPPORT}" "${M}" "${N}" \
-            "${GROUP_SIZE}" "${DATA_DIR}" "$1" >"${case_dir}/rank${RANK}.log" 2>&1 &
+            "${GROUP_SIZE}" "${DATA_DIR}" "$LOCAL_DEVICES" >"${case_dir}/rank${RANK}.log" 2>&1 &
         pids+=("$!")
     done
     failed=0
