@@ -38,7 +38,7 @@ using Catlass::MatrixCoord;
  *        <h3>共享内存上的划分</h3>
  *        共享内存上，首先会划分成两大块，分别表示ping和pong的行为。ping buffer/pong
  buffer又会继续划分IPC_DATA_OFFSET用于标志位区域，
- *        其他用于数据区域。对于标志位区域，按照核数进行划分，每个核分配SYNC_UNIT_SIZE空间记录标志位。
+ *        其他用于数据区域。对于标志位区域，按照核数进行划分，每个核分配FLAG_STRIDE_BYTES空间记录标志位。
  *        前面的部分用于每个量化核记录自己负责的数据完成；后面的部分用于通信核记录自己负责的数据完成。<br>
  *        <h3>算法步骤</h3>
  *
@@ -71,6 +71,8 @@ public:
     static constexpr uint32_t TILE_N = 256;
     static constexpr uint32_t TILE_K = 256;
     static constexpr uint32_t IPC_BUFF_HALF_SIZE = IPC_BUFF_MAX_SIZE / PING_PONG_SIZE;
+    // SHMEM flushes a whole cache line on signal writes. Keep flags from different cores on separate lines.
+    static constexpr uint32_t FLAG_STRIDE_BYTES = 64;
 
     struct Params {
         GemmCoord problemShape;
@@ -173,7 +175,7 @@ public:
                 if (blockIdx >= WORKSPACE_STAGES) {
                     GM_ADDR quantWaitFlagAddr =
                         (GM_ADDR)params.buff[params.rankIdx] + IPC_BUFF_HALF_SIZE +
-                        (Catccos::Arch::FLAG_ONE_IDX * params.rankSize + processRankIdx) * SYNC_UNIT_SIZE;
+                        (Catccos::Arch::FLAG_ONE_IDX * params.rankSize + processRankIdx) * FLAG_STRIDE_BYTES;
                     aclshmem_signal_wait_until(
                         reinterpret_cast<__gm__ int32_t*>(quantWaitFlagAddr), ACLSHMEM_CMP_GE,
                         flagBase + blockIdx + 1 - WORKSPACE_STAGES);
@@ -194,13 +196,13 @@ public:
                 // Publish that the local workspace slice for this destination peer is ready.
                 auto quantFlagAddr = reinterpret_cast<__gm__ int32_t*>(
                     params.ptrSymmetric + IPC_BUFF_HALF_SIZE +
-                    (Catccos::Arch::FLAG_ZERO_IDX * params.rankSize + params.rankIdx) * SYNC_UNIT_SIZE);
+                    (Catccos::Arch::FLAG_ZERO_IDX * params.rankSize + params.rankIdx) * FLAG_STRIDE_BYTES);
                 aclshmemx_signal_op(quantFlagAddr, curFlagValue, ACLSHMEM_SIGNAL_SET, processRankIdx);
             } else { // alltoall
                 uint32_t remoteRankIdx = aicoreIdx % params.rankSize;
                 GM_ADDR commWaitFlagAddr =
                     (GM_ADDR)params.buff[params.rankIdx] + IPC_BUFF_HALF_SIZE +
-                    (Catccos::Arch::FLAG_ZERO_IDX * params.rankSize + remoteRankIdx) * SYNC_UNIT_SIZE;
+                    (Catccos::Arch::FLAG_ZERO_IDX * params.rankSize + remoteRankIdx) * FLAG_STRIDE_BYTES;
                 // Wait until the producer rank has materialized this peer-specific slice in symmetric memory.
                 aclshmem_signal_wait_until(
                     reinterpret_cast<__gm__ int32_t*>(commWaitFlagAddr), ACLSHMEM_CMP_GE, curFlagValue);
@@ -225,14 +227,14 @@ public:
                 // Publish that the current stage has been drained so the producer can recycle it later.
                 auto commFlagAddr = reinterpret_cast<__gm__ int32_t*>(
                     params.ptrSymmetric + IPC_BUFF_HALF_SIZE +
-                    (Catccos::Arch::FLAG_ONE_IDX * params.rankSize + params.rankIdx) * SYNC_UNIT_SIZE);
+                    (Catccos::Arch::FLAG_ONE_IDX * params.rankSize + params.rankIdx) * FLAG_STRIDE_BYTES);
                 aclshmemx_signal_op(commFlagAddr, curFlagValue, ACLSHMEM_SIGNAL_SET, remoteRankIdx);
             }
         }
         if (subcoreIdx == 0 && aicoreIdx == params.rankIdx) {
             for (uint32_t flag_idx = 0; flag_idx < (2 * params.rankSize); flag_idx++) {
                 GM_ADDR syncAddr =
-                    (GM_ADDR)params.anotherBuff[params.rankIdx] + IPC_BUFF_HALF_SIZE + flag_idx * SYNC_UNIT_SIZE;
+                    (GM_ADDR)params.anotherBuff[params.rankIdx] + IPC_BUFF_HALF_SIZE + flag_idx * FLAG_STRIDE_BYTES;
                 aclshmemx_signal_op(
                     reinterpret_cast<__gm__ int32_t*>(syncAddr), 0, ACLSHMEM_SIGNAL_SET, params.rankIdx);
             }
