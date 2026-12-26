@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from catlass import bc_compile, tla
+from catlass import tla
 from catlass import types as tla_types
 
 from catccos import tla_dist
@@ -64,8 +64,6 @@ SWIZZLE = SwizzleParams()
 
 
 CONTROL_PLANE_BACKEND = "gloo"
-EXAMPLE_DIR = Path(__file__).resolve().parent
-DEFAULT_CACHE_DIR = EXAMPLE_DIR / "artifacts" / "runtime-cache"
 
 
 @tla.jit
@@ -1019,7 +1017,6 @@ def run(
         tout = _to_tla(output)
         rank_arg = tla.Int32(rank)
         world_arg = tla.Int32(world_size)
-        cache_dir = str(Path(args.cache_dir).expanduser().resolve())
 
         compile_args = (
             matmul_reduce_scatter,
@@ -1034,10 +1031,8 @@ def run(
         )
         with patch.dict(
             os.environ,
-            CATLASS_DSL_CACHE_DIR=cache_dir,
             CATLASS_DSL_FORCE_RECOMPILE="1" if rank == 0 and args.force_recompile else "0",
         ):
-            bc_compile.init()
             if rank == 0:
                 artifact = tla_dist.compile(*compile_args)
 
@@ -1193,7 +1188,6 @@ def _argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--heap-size", type=int, default=256 * 1024 * 1024)
     parser.add_argument("--seed", type=int, default=2026)
-    parser.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     parser.add_argument("--force-recompile", action="store_true")
     parser.add_argument("--dump-tlair", action="store_true")
     return parser
