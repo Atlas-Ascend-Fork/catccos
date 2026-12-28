@@ -1,137 +1,42 @@
-# CommSwizzle 通信调度算法详解
+# CommSwizzle 通信调度
 
-## 概述
+[English](../../en/comm_swizzle/comm_swizzle_algorithm.md)
 
-[CommSwizzle](../../../include/catccos/catccos.hpp) 是 catccos 库中用于**多核并行通信调度**的 swizzle 算法。它解决的核心问题是：当多个 core 需要同时与多个远程 rank 进行数据通信时，**如何调度通信顺序，使得在同一时刻不同 core 访问不同的 rank，从而避免通信链路拥塞**。
+> [代码位置](../../../include/catccos/catccos.hpp) · [API 说明](../api/catccos.md) · [计算与通信分块](../design/swizzle.md)
 
-## 核心数据结构
+## 功能说明
+
+`CommSwizzle::GetCoord` 把任务号转换为 `[行块号, 列块号, 目标卡号]`。当多个核同时搬运不同数据块时，错开它们访问的目标卡可以分散链路负载。
+
+![4 个数据块分配到 4 张卡的任务编号](../images/comm_swizzle.svg)
+
+## 参数说明
 
 | 参数 | 类型 | 含义 |
-|------|------|------|
-| `gridShape` | [DistMatrixCoord(row, column, rank)](../../../include/catccos/dist_coord.hpp) | 通信数据的三维网格形状：row × column 为数据维度，rank 为远程节点数 |
-| `coreSplit` | [MatrixCoord(row, column)](../../../include/catccos/dist_coord.hpp) | 并行 core 在数据维度(row)和 rank 维度(column)的划分 |
-| `loopIdx` | `uint32_t` | 迭代索引，范围 `[0, Numel(gridShape))` |
+| --- | --- | --- |
+| `gridShape` | `DistMatrixCoord` | `[行块数, 列块数, 卡数]`，三维，每维 `uint32_t`。 |
+| `coreSplit` | `Catlass::MatrixCoord` | `[数据方向核数, 卡方向核数]`，二维，每维 `uint32_t`。 |
+| `loopIdx` | `uint32_t` | 当前线性任务号，从 0 开始。 |
 
-## 算法步骤
+## 计算过程
 
-### 第一步：3D → 2D 展平
+先写出通用关系。设 `numBlocks = gridShape.row() × gridShape.column()`，`rankSize = gridShape.rank()`，`dataCores = coreSplit.row()`，`rankCores = coreSplit.column()`。`CommSwizzle` 先按数据块和核方向分组，再将组内任务映射到目标卡，避免多个核集中访问同一链路。
 
-将三维 `gridShape(row, column, rank)` 展平为二维矩阵：
+以 `gridShape = [2, 3, 4]`、`coreSplit = [2, 3]`、方向 0 为例。矩阵共有 `numBlocks = 2 × 3 = 6` 个块，4 张卡，每组有 `rankCores = 3` 个卡方向任务。对组内块号 `b` 和调整前卡号 `r`：
 
-``` cpp
-flattenGridShape = { row * column /* 数据维(行) */,  rank /* rank维(列) */}
-```
+1. 计算 `stride = numBlocks / dataCores = 6 / 2 = 3`，令 `offset = r × stride`。
+2. 目标卡号按 `dst = (offset + offset / rankSize + b) % rankSize` 计算，除法取整数商。
+3. 块号还原为 `[b / gridShape.column(), b % gridShape.column()]`，再附上 `dst`。
 
-### 第二步：分组列优先遍历
+| 任务号 | 块号 b | 调整前卡号 r | 返回坐标 |
+| --- | --- | --- | --- |
+| 0 | 0 | 0 | `[0, 0, 0]` |
+| 1 | 1 | 0 | `[0, 1, 1]` |
+| 2 | 2 | 0 | `[0, 2, 2]` |
+| 3 | 0 | 1 | `[0, 0, 3]` |
+| 4 | 1 | 1 | `[0, 1, 0]` |
+| 5 | 2 | 1 | `[0, 2, 1]` |
 
-以 `swizzleOffset = coreSplit[ROW_DIM]`（数据维度的 core 并行度）为分组大小：
+在 ReduceScatter 或 AllReduce 等多卡归约场景中，`IS_DETERMINISTIC = true` 固定任务分组宽度，使数据块按确定顺序归约各来源卡，避免浮点累加顺序变化造成非确定性误差。末组不足时，`false` 按剩余块数缩小组宽，`true` 保持完整组宽，调用方需处理超出有效范围的位置。方向 1 将分组轴切换到卡维。
 
-1. **分组**：将`ROW_DIM`维度按 `swizzleOffset` 分成若干组
-2. **组内遍历**：在每个组内，先遍历`ROW_DIM`，再遍历`COL_DIM`，即`ROW_DIM`方向的 swizzleOffset 个数据连续分配
-
-```text
-groupSize = swizzleOffset × numRanks
-组内 loopIdx → coord[COL] = groupOffset / inGroupRows   (ROW_DIM索引)
-              coord[ROW] = groupIdx * swizzleOffset + groupOffset % inGroupRows
-```
-
-具体效果如图所示：
-
-![image](./comm_swizzle_animation_without_rank_shift.gif)
-
-> [!NOTE]
-> 配置
->
-> - GRID_ROW = 4             # gridShape.row
-> - GRID_COL = 4             # gridShape.column
-> - GRID_RANK = 4            # gridShape.rank
-> - CORE_SPLIT_ROW = 8       # coreSplit.row  (data-dim parallelism)
-> - CORE_SPLIT_COL = 1       # coreSplit.column > (rank-dim parallelism)
-> - SWIZZLE_DIRECTION = 0    # 0: row-major swizzle
-
-### 第三步：Rank Shift（核心创新）
-
-对列索引（rank 维度）施加一个**依赖于行索引的偏移**：
-
-```cpp
-uint32_t nStride = gridShape.rank() / coreSplit.column();
-uint32_t offset = coord[1] * nStride;
-coord[1] = (offset + offset / gridShape.rank() + coord[0]) % gridShape.rank();
-```
-
-效果：**不同行的 core 在同一 loopIdx 下访问不同的 rank**，实现通信错开:
-
-![image](./comm_swizzle_animation_with_rank_shift.gif)
-
-> [!NOTE]
-> 配置
->
-> - GRID_ROW = 4             # gridShape.row
-> - GRID_COL = 4             # gridShape.column
-> - GRID_RANK = 4            # gridShape.rank
-> - CORE_SPLIT_ROW = 8       # coreSplit.row  (data-dim parallelism)
-> - CORE_SPLIT_COL = 1       # coreSplit.column > (rank-dim parallelism)
-> - SWIZZLE_DIRECTION = 0    # 0: row-major swizzle
-
-### 第四步：2D → 3D 还原
-
-将展平的坐标还原为 [DistMatrixCoord](../../../include/catccos/dist_coord.hpp)：
-
-```cpp
-return DistMatrixCoord{coord[0] / gridShape.column(),   // row
-                       coord[0] % gridShape.column(),   // column
-                       coord[1]};                       // rank
-```
-
-## 算法效果示意
-
-假设 `gridShape = (2, 2, 4)`, `coreSplit = (2, 2)`：
-
-| loopIdx | 展平坐标 (data, rank) | Shift后 rank | 最终 (row, col, rank) |
-|---------|----------------------|-------------|----------------------|
-| 0 | (0, 0) | 0 | (0, 0, 0) |
-| 1 | (1, 0) | 1 | (0, 1, 1) |
-| 2 | (0, 1) | 2 | (0, 0, 2) |
-| 3 | (1, 1) | 3 | (0, 1, 3) |
-| ... | ... | ... | ... |
-
-> [!TIP]
-> 这个效果类似于 **Latin Square** 调度——在任意时刻，每个 core 访问的 rank 都尽量不同，最大化通信带宽利用率。
-
-## 设计目标
-
-1. **避免通信冲突**：Rank Shift 确保同一时刻不同 core 错开访问不同的远程 rank
-2. **提高带宽利用率**：分组遍历 + Rank Shift 错位访问使通信链路负载均匀
-3. **支持确定性模式**：`IS_DETERMINISTIC` 模式只有一个core固定负责不同rank的同一位置（同一数据index）的数据，避免了多个core搬运同一位置（同一数据index）的数据，导致数据到达顺序不可控。当搬运不同rank的数据，并使用`atomic add`操作进行`reduce add`时，使用这个模式可以保证计算结果的可复现性。
-
-   - 如下图所示，没有开启确定性计算，在step4，每次有三个core并行操作不同rank的同一数据维度的数据：
-
-   ![image](./comm_swizzle_animation_non_deterministic.gif)
-
-    - 开启确定性计算之后，step4~step7都只有一个core在操作一个rank的数据，步骤从6步增加到8步：
-
-    ![image](./comm_swizzle_animation_deterministic.gif)
-
-> [!NOTE]
-> 配置
->
-> - GRID_ROW = 4             # gridShape.row
-> - GRID_COL = 4             # gridShape.column
-> - GRID_RANK = 4            # gridShape.rank
-> - CORE_SPLIT_ROW = 12      # coreSplit.row  (data-dim parallelism)
-> - CORE_SPLIT_COL = 1       # coreSplit.column > (rank-dim parallelism)
-> - SWIZZLE_DIRECTION = 0    # 0: row-major swizzle
-
-## 模拟
-
-通过运行 `python comm_swizzle_animation.py` 可以模拟 `comm_swizzle`，通过以下配置修改：
-
-``` python
-GRID_ROW = 4             # gridShape.row
-GRID_COL = 4             # gridShape.column
-GRID_RANK = 4            # gridShape.rank
-CORE_SPLIT_ROW = 8       # coreSplit.row  (data-dim parallelism)
-CORE_SPLIT_COL = 1       # coreSplit.column (rank-dim parallelism)
-SWIZZLE_DIRECTION = 0    # 0: row-major swizzle
-IS_DETERMINISTIC = False # false: not deterministic
-```
+可结合仓库中的 `comm_swizzle_animation.py` 查看其他配置下的任务顺序。

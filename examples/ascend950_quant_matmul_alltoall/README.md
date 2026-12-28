@@ -1,72 +1,54 @@
-# Ascend950 QuantMatmul AllToAll
+# Ascend 950 QuantMatmul + AllToAll
+
+[main.cpp](main.cpp) · [English](README_en.md)
 
 ## 功能说明
 
-- 算子功能：完成量化 MatMul 计算与 AllToAll 通信的融合，**先计算后通信，
-  沿 N 轴（末维）切分**。支持 MXFP8 / MXFP4 量化输入与原生 BF16 输入，输出统一为 BF16。
-- 计算公式：每卡 `A_i` 的 shape 为 `(M, K)`（各卡行分片、互不相同），共享权重 `B` 的
-  shape 为 `(K, N)`，`rankSize` 为 NPU 卡数，MX 量化按 `blockSize = 32` 分组。
+各卡先独立完成矩阵乘，再沿 N 轴均分乘积。目标卡 j 从每个来源 i 接收第 j 个列块，按来源卡号沿行拼接为 Y。令 `w = N/RankSize`，本卡逻辑乘积为 `C_i = A_i @ B`，则 `Y_j[i*M:(i+1)*M, :] = C_i[:, j*w:(j+1)*w]`。MX 输入按缩放因子反量化后做乘加，BF16 输入直接相乘。
 
-  - 每卡 `i` 计算 `C_i = dequant(A_i) @ dequant(B)`，得到 `(M, N)` 全量结果；
-  - 将 `C_i` 沿 N 维均匀分成 `rankSize` 份，`chunkN = N / rankSize`，
-    `chunk[j] = C_i[:, j*chunkN : (j+1)*chunkN]` 发给 rank `j`；
-  - AllToAll 后每卡 `j` 持有输出 `Y_j`，shape 为 `(rankSize*M, N/rankSize)`，
-    其中行块 `[i*M : (i+1)*M]` 来自 rank `i`（行聚集 + 列分散）。
-- 实现要点（单融合 AIC/AIV Kernel，同机与跨机同一路径）：
-  - AIC 逐轮按“跨机 peer、同机 peer、本卡”的顺序计算，每轮 `H` 行：远端列块写本卡
-    对称区 TX[槽]，本卡列块直写输出 Y；
-  - 每个 AIC 完成自己负责的某个 peer 分片后发布该 `(round, peer)` 的独立完成票；
-    对应 AIV 只等待这个 peer 的全部 AIC 完成票，不等待其它 peer、其它 rank，也不执行
-    `aclshmemx_barrier_all_vec`；
-  - 一个物理 AIV 对应一个 peer，经 UDMA（同节点）或 RoCE（跨节点）PUT 完整窗口到
-    目标卡对称区 Y；本卡列块不重复搬运；
-  - TX 按 `min(2, ceil(M/H))` 个物理槽申请。AIC 可计算下一槽，同时 AIV 搬运上一槽。
-    从第三轮开始，AIC 等到本卡 AIV 通过 `CrossCoreSetFlag` 交还旧槽再开始计算。
+| 支持产品型号 | 通信方式 |
+| --- | --- |
+| Ascend 950PR&950DT 系列产品 | 通信方式为本卡 AIC 直写 Y、同机其他卡 UDMA PUT、跨机 RDMA PUT（RoCE）。分组由编译期的 `CATCCOS_HIERARCHICAL_GROUP_SIZE` 决定，须与实际拓扑匹配。 |
 
-## 通信组件适配
+## 样例参数说明
 
-本示例以原版 `ascend950_quant_matmul_alltoall` 为基线，重组 AIC 计算代码并适配公共通信组件：
+`RankSize` 为参与通信的总卡数，每张卡对应一个 rank。`M` 为本卡 A 的行数，`K` 为公共维度，`N` 为 B 的列数。下表给出每卡逻辑形状。
 
-- AIC 参考 `ascend950_matmul_alltoall_mx_slice_n.hpp`，使用显式通信轮、目标 peer、tile 循环。
-  本卡 Y 与远端 TX 使用相同的行布局，按 peer 选择输出基址，共用取 tile 和 MMAD 调用。
-  每个 `(slot, peer, AIC)` 的生产票独占 64B，票值包含 epoch 和绝对轮次。
+| 参数 | 输入输出 | Shape | 类型 | 说明 |
+| --- | --- | --- | --- | --- |
+| `A` | 输入 | `[M, K]` | MXFP8 E4M3 / MXFP4 E2M1 / BF16 | 各卡独立的行分片。 |
+| `B` | 输入 | `[K, N]` | 与 A 相同 | 各卡共享的权重。 |
+| `aScale` | 输入 | `[M, K/32]` | FP8 E8M0 | 仅 MX 输入需要，每行沿 K 轴每 32 个值一组。 |
+| `bScale` | 输入 | `[K/32, N]` | FP8 E8M0 | 仅 MX 输入需要，每列沿 K 轴每 32 个值一组。 |
+| `Y` | 输出 | `[RankSize × M, N/RankSize]` | BF16 | 来源 i 写入第 i 段 M 行。 |
 
-- 通信结构参考 PR #220 的 `ascend950_hierarchical_alltoall.hpp` 和
-  `ascend950_mxfp8_alltoall_matmul_transport.h`：一个物理 AIV 直接对应一个 peer，
-  构造 `HierarchicalCommSwizzle` 与公共七参数 `CommBlock`，每个融合轮调用一次 `CommBlock`
-  搬运完整 peer 窗口。同节点走 UDMA，跨节点走 RDMA；本卡输出由 AIC 直写 Y，对应 AIV 不搬运。
-- `CommBlock` 在内部按 `laneNum` 条数据 QP 切分当前窗口；本算子不再维护旧的 lane 级
-  状态机。需要回收槽时，各 AIV 对该轮 UDMA 数据 QP 执行 quiet，RDMA 由 `CommBlock`
-  确认完成。全体本卡 AIV 汇合后，每组两个 AIV 发同槽 flag。最后一到两轮由尾部 Ready 确认。
-- `TileHierarchicalReady` 只在本卡全部 PUT 完成后发布完成状态，不再承担远端 READY/GET 控制。
-  网络完成通知在数据 QP quiet 之后复用 QP0；AIV 0 等待所有 source 的完成状态后才退出。
-- TX 按 `[round % 2][peer]` 寻址，远端 Y 按源 rank 和绝对轮次定位。
-  self 和空闲 AIV 一起参加本卡槽回收同步。
-- 通信打点覆盖 AIV 提交、peer 级等待和回收槽前的 QP 完成等待。
+A、B、Y 均按行存储。MX 的缩放因子组数补齐到偶数，`aScale` 存为 `[M, ceil(K/64), 2]`，`bScale` 存为 `[ceil(K/64), N, 2]`。MXFP4 每字节存放两个值。
 
-参考：[PR #220](https://gitcode.com/cann/catccos/pull/220/diffs)，本次对照提交
-`2ab9a31e15cc8e32c7a44493e7fb9129f2bd4107`。
-该 PR 已移除 `tile_remote_copy_hierarchical.hpp`，网络搬运收进 `CommBlock`，
-MTE tile 使用 `tile_remote_copy.hpp`。本算子只使用 PR 提供的公共实现，不修改其他算子。
+## 使用约束
 
-## 约束说明
+- `RankSize` 取 2 至 32，最多两台机器。`rpn` 取 1 至 16，须与编译时的组大小一致，默认 16。跨机时各节点从设备 0 开始连续选卡。
+- Host 要求 `1 ≤ AIC 核数 ≤ 64`，且 `2 × AIC 核数 ≥ RankSize`，确保每个目标对应一个 AIV。
+- `M`、`K`、`N` 为正整数，`K` 为 32 的倍数，`N` 能被 `RankSize` 整除。MX 格式要求 `w` 为 256 的倍数，BF16 要求 `w` 为 128 的倍数。
+- 每个对端用 `lanes` 个数据队列对（QP），范围 1 至 4。每轮 `H = M0 × QMMA_OPT_COMM_INTERVAL`，最多 8192 行。单个队列的窗口大小 `ceil(H/lanes) × w × 2` 字节不能超过 256 MiB。
 
-- `rankSize`（NPU 卡数）：`2..32`；仅支持多卡 AllToAll，最多两节点。`rpn` 必须等于编译期的
-  `CATCCOS_HIERARCHICAL_GROUP_SIZE`，单机也会使用该域划分（默认 `16`）。
-- 启动要求物理 AIV 数量不少于 `rankSize`，AIC 数量不超过 64；host 在启动前检查。
-- `N` 必须能被 `rankSize` 整除。MX 格式要求 `N / rankSize` 为 256 的倍数，BF16 要求为 128 的倍数。
-- `K` 必须是 `32` 的倍数（MX 量化按 `blockSize=32` 分组对齐）。
-- 数据格式 `fmt`：`0`=MXFP8、`1`=MXFP4、`2`=原生 BF16；输出一律为 BF16。
-- `lanes`（每个对端的数据 QP 数）：`1..4`。完成通知在全部数据 QP quiet 后复用 QP0，
-  不额外占用控制 QP。
-- 通信轮粒度为 `H = M0 × QMMA_OPT_COMM_INTERVAL`，最多 8192 行。跨机两端校验生效后的 H。
-- 输入 `A_i` 为 `(M, K)`，各卡不同；输入 `B` 为 `(K, N)`，各卡相同（共享权重）。
+## 双卡示例与分轮流水
 
-## 使用方式
+两卡使用 MXFP8，`M = 769`、`K = 256`、`N = 1024`。卡 0 取每个来源的左 512 列，卡 1 取右 512 列，两卡的 Y 均为 `[1538, 512]`。显式设置 `QMMA_OPT_COMM_INTERVAL=2`，配合 `M0 = 128`，每轮最多处理 256 行。前 3 轮各处理 256 行，末轮只处理第 768 行，发送槽按 0、1、0、1 轮换。
+
+![两卡 QuantMatmul AllToAll 的分轮数据流](../../docs/zh/images/quant_matmul_alltoall.svg)
+
+1. **计算。** AIC 依次处理跨机、同机、本卡目标。远端列块写入 `TX[round % 2][peer]`，本卡列块直写 Y，无需保存整张 C。每个 AIC 按目标发布完成标记，标记独占 64 字节，含 epoch 和绝对轮次。
+2. **发送。** `HierarchicalCommSwizzle` 将一个 AIV 分给一个目标。该 AIV 只等本目标的所有 AIC 标记到齐，再调用 `CommBlock` 发送整个窗口。远端按来源和绝对行号定位 Y。
+3. **复用。** 只申请 `min(2, ceil(M/H))` 个发送槽。需要复用时，AIV 逐队列等待 UDMA 完成，RDMA 由 `CommBlock` 等待完成。本卡所有 AIV 汇合，包括负责本卡目标的 AIV 和空闲 AIV，通过 `slotReleased` 通知 AIC，随后才能覆盖旧槽。
+4. **收尾。** `TileHierarchicalReady::Notify` 确认剩余发送完成后复用 QP0 通知对端。AIV 0 用 `WaitAll` 等待本卡收齐全部来源。Host 在融合内核前后分别执行 `HierarchicalBarrier`，槽轮换只需卡内同步。
+
+[设备配置](ascend950_quant_matmul_alltoall_device.h) 选择矩阵乘与通信模板，[Host 入口](main.cpp) 负责分块、资源检查和启动。通信打点覆盖 AIV 提交、按目标等待和回收前的队列等待。
+
+## 编译运行与验证
 
 ### 1. 编译项目
 
-进入示例目录并执行编译脚本（先加载 CANN 与 Python 环境）：
+加载 CANN 与 Python 环境，从仓库根目录进入样例。下面三条构建命令按实际机器和组大小选一条。单机运行也需要与指定后端匹配的 SHMEM SDK，脚本会检查 `version.info` 中的后端、SoC 和子模块版本。
 
 ```bash
 cd examples/ascend950_quant_matmul_alltoall
@@ -91,13 +73,16 @@ SHMEM_RDMA_BACKEND=HNS_1825 bash scripts/build.sh \
 # 单机双卡 MXFP8，默认 shape（逐行读取 scripts/test_shapes.csv）
 bash scripts/run.sh 0,1
 
+# 对应双卡分轮图，四轮分别处理 256、256、256、1 行
+QMMA_M=769 QMMA_K=256 QMMA_N=1024 QMMA_OPT_COMM_INTERVAL=2 \
+  bash scripts/run.sh local 0,1 0
+
 # 指定 fmt=2（BF16）与单组 shape，并设置通信轮粒度
 QMMA_M=256 QMMA_K=64 QMMA_N=1024 QMMA_OPT_COMM_INTERVAL=3 \
   bash scripts/run.sh local 0,1 2
 ```
 
-`run.sh` 依次生成输入与 golden、启动各 rank、逐 rank 比较输出，任一步失败返回非零；
-各 rank 日志写入 `QMMA_DATA_DIR/logs/<run>/shape.../rank<N>.log`（终端同时实时显示）。
+`run.sh` 按 [test_shapes.csv](scripts/test_shapes.csv) 的 `M,K,N` 列生成输入和参考数据，启动并逐个校验各 rank。每个执行的用例都应显示 `precision PASS` 和 `[PASS]`。CSV 中不兼容的用例会跳过，检查汇总里的 `skipped`。设置 `QMMA_SKIP_VERIFY=1` 时仅运行，`[SKIP VERIFY]` 表示未检查精度。默认日志位于 `QMMA_DATA_DIR/logs/<run>/shape.../rank<N>.log`。
 
 **参数说明**：
 
@@ -112,10 +97,10 @@ run.sh cross <node_id> <node0_ip> [local_device_start]
 | `fmt` | `0`=MXFP8，`1`=MXFP4，`2`=BF16 | 0 |
 | `slots` | 旧命令行兼容字段，当前实现忽略 | 2 |
 | `lanes` | 每个 peer 的数据 QP 数，范围 `1..4`；完成通知复用 QP0 | 1 |
-| `rpn` | 每节点 rank 数（node-major 编址），必须匹配编译期 group size | 16 |
+| `rpn` | 每节点 rank 数（node-major 编址），必须匹配编译期 group size | 编译值（默认 16） |
 | `world_size` | 总 rank 数，必须不小于 2 | 设备数 |
 | `rank_start` | 本节点起始 rank id | 0 |
-| `ip_port` | 跨机 bootstrap 地址（单机不使用） | - |
+| `ip_port` | SHMEM 初始化地址，跨机时指定节点 0 的可达地址 | `tcp://127.0.0.1:8788` |
 
 ### 3. 环境变量
 
@@ -131,8 +116,8 @@ run.sh cross <node_id> <node0_ip> [local_device_start]
 
 ### 4. 跨机运行
 
-两端使用同一构建与相同 shape/fmt/lane/轮粒度，分别执行（`NODE0_IP` 为节点 0 地址）。
-默认构建的 hierarchical group size 为 16，因此默认跨机用例是每节点 16 rank：
+两端使用同一构建、矩阵形状、格式、队列数与轮粒度，在两端都将 `NODE0_IP` 设置为节点 0 的可达地址。
+以下按每台 16 卡运行。请在两台机器上将 `192.0.2.1` 换成节点 0 的实际 IP，各执行对应节点的命令。
 
 ```bash
 # 节点 0（16 卡示例）
@@ -141,11 +126,16 @@ QMMA_RPN=16 QMMA_WORLD_SIZE=32 QMMA_LANES=2 QMMA_M=256 QMMA_N=8192 QMMA_K=64 \
   bash scripts/run.sh cross 0 "$NODE0_IP"
 
 # 节点 1
+export NODE0_IP=192.0.2.1
 QMMA_RPN=16 QMMA_WORLD_SIZE=32 QMMA_LANES=2 QMMA_M=256 QMMA_N=8192 QMMA_K=64 \
   bash scripts/run.sh cross 1 "$NODE0_IP"
 ```
 
-- 位置参数：`run.sh cross <node_id> <node0_ip>`；
+- `run.sh cross <node_id> <node0_ip> [local_device_start]` 中，`node_id` 为 0 或 1，`local_device_start` 只能为 0。
 - `QMMA_RPN` 每节点 rank 数，必须等于 `CATCCOS_HIERARCHICAL_GROUP_SIZE`；`QMMA_WORLD_SIZE`
-  为总 rank 数，`QMMA_LANES` 为数据 QP 数；
-- 结果写入 `out/qmma/cross_node_P<P>/node<node_id>/`。
+  为总 rank 数，`QMMA_LANES` 为数据 QP 数，`QMMA_FMT` 指定格式，默认 0。
+- 结果写入 `out/qmma/cross_node_P<RankSize>/node<node_id>/`。
+
+## 相关文档
+
+[算子总览](../../docs/zh/operators.md) · [`ascend950_quant_matmul_alltoall.hpp` 模板](../../docs/zh/api/dgemm/kernel/ascend950_quant_matmul_alltoall.md) · [`ascend950_hierarchical_barrier.hpp` 模板](../../docs/zh/api/comm/kernel/ascend950_hierarchical_barrier.md) · [双卡分轮图](../../docs/zh/design/pipeline.md)

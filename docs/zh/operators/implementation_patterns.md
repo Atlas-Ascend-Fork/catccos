@@ -1,293 +1,101 @@
-# CATCCOS 算子实现模式
+# Host 组装与 Kernel 开发
 
-本文档按通信/计算模式说明 CATCCOS 融合算子的**通用实现结构**，不逐算子展开。算子清单见 [operators.md](../operators.md)，API 分层见 [api/api.md](../api/api.md)。
+[English](../../en/operators/implementation_patterns.md)
 
----
+[文档首页](../../README.md) · [快速开始](../quickstart.md) · [算子清单](../operators.md)
 
-## 1. 公共架构
+以 Atlas A2 / A3 的 [AllGather + MatMul](../../../examples/allgather_matmul/README.md) 为例。每卡已有一个能处理 `A [M, K] × B [K, N]` 的矩阵乘。增加 AllGather 后，还需要接收其他卡的 A，并将来源卡 i 的结果写到 C 的第 `[i × M, (i + 1) × M)` 行。
 
-### 1.1 分层模型
+## 1 Host 侧组装
 
-CATCCOS 融合算子沿 CATLASS 四层架构组装：
+| 阅读顺序 | 接口 | 功能 |
+| --- | --- | --- |
+| [main.cpp](../../../examples/allgather_matmul/main.cpp) | `CocTilingParams` | 设置矩阵形状、每轮分块数、卡号和总卡数。各进程绑定对应设备，初始化 SHMEM。 |
+| [Host 实现](../../../examples/allgather_matmul/allgather_matmul_host.h) | `AllGatherMatmulOperator` | 从输入文件装载 A、B，分配 C，按 B 的布局判断是否需要额外工作区。 |
+| [Device 配置](../../../examples/allgather_matmul/allgather_matmul_device.h) | `AllGatherMatmulConfig` | 组合计算类型、通信策略和调度器，确定 Kernel 类型。 |
+| [启动器](../api/dgemm/device/device_dgemm.md) | `Initialize`、`Run` | 将 Host 的 `Arguments` 转成 `Params`，在指定流上下发 Kernel。 |
 
-```text
-Kernel   ← 编排 MMAD 与通信流水线（AIC 计算 + AIV 通信）
-Block    ← BlockMmad（计算）+ CommBlock（通信）+ Scheduler
-Tile     ← TileRemoteCopy（远端 Put/Get，MTE/RDMA）
-Basic    ← AscendC 指令、ACLSHMEM 对称内存
+[CatccosOperator](../../../utils/catccos_operator.h) 约定参数检查、内存分配和结果写回接口。使用[注册表](../../../utils/operator_registry.h)的样例通过名称创建对象。
+
+```cpp
+// AllGather MatMul 的 Host 实现中注册，程序初始化时执行。
+REGISTER_OPERATOR("AllGatherMatmul", AllGatherMatmulOperator);
+
+// main.cpp 中按同名入口创建，后续分配 A、B 和输出 C。
+auto op = OperatorRegistry::Instance().CreateOperator("AllGatherMatmul");
 ```
 
-跨核同步：`catlass/arch/cross_core_sync.hpp`
-跨卡同步：`catccos/arch/cross_rank_sync.hpp` + ACLSHMEM
+## 2 选择 Block 和 Tile
 
-### 1.2 示例目录结构
+已有的 CATLASS 矩阵乘组件可以继续使用。融合时先确定通信的数据是 A 还是乘积，再确定每轮处理的区域。
 
-每个可运行算子样例遵循统一布局：
+| 组件 | 本例的选择 | 决定什么 |
+| --- | --- | --- |
+| `BlockMmad` | CATLASS 的矩阵乘块 | 一次乘加的类型、L1 和 L0 分块。 |
+| [BlockMmadScheduler](../api/dgemm/block/block_swizzle_allgather.md) | `GemmBlockSwizzleAllGatherMesh` | 当前计算块来自哪张卡，在 C 的哪个位置。 |
+| [BlockCommScheduler](../api/comm/block/comm_block_swizzle.md) | `BlockCommSwizzle` | 当前通信核访问哪张卡，处理 A 的哪几行。 |
+| [BlockComm](../api/comm/block/comm_block_remote_copy.md) | `CommBlock` | 将一个通信块继续划成 Tile。 |
+| [TileRemoteCopy](../api/comm/tile/tile_remote_copy.md) | MTE PUT | 将本卡 A 的 Tile 写到对端对应的槽。 |
 
-```text
-examples/<op_name>/
-├── <op_name>_host.h      # CatccosOperator 子类 + REGISTER_OPERATOR
-├── <op_name>_device.h    # BlockMmad + BlockComm + Kernel 类型组合
-├── main.cpp              # 直调入口（ACL/SHMEM 初始化、launch）
-├── CMakeLists.txt
-├── scripts/
-│   ├── build.sh
-│   ├── run.sh
-│   └── test_shapes.csv   # 测试 shape 配置
-└── README.md             # 使用说明（部分算子暂无）
+```cpp
+// 以下别名位于 AllGatherMatmulConfig 内，组装时沿用已有布局和类型。
+using BlockMmadScheduler = Catccos::DGemm::Block::GemmBlockSwizzleAllGatherMesh<7, 1>;
+using BlockCommScheduler = Catccos::Comm::Block::BlockCommSwizzle<IS_DYNAMIC, void, 0>;
+using Kernel = Catccos::DGemm::Kernel::AllGatherMatmul<
+    GlobalPaddingB, BlockMmad, BlockComm, BlockMmadScheduler, BlockCommScheduler, WORKSPACE_STAGES>;
+using Device = Catccos::DGemm::Device::DeviceDGemm<Kernel>;
 ```
 
-### 1.3 Host 模块职责
+## 3 传入 Kernel 参数
 
-Host 侧通过 `CatccosOperator` 基类（`utils/catccos_operator.h`）封装 I/O 逻辑：
+[AllGather MatMul 的模板参数](../api/dgemm/kernel/allgather_matmul_with_local_mm_opt.md)确定实现。运行时用 [CocTilingParams 和 KernelParams](../../../utils/info.h) 保存切分配置和数据指针，再按所选 Kernel 的 `Arguments` 字段顺序组装。
 
-| 虚函数 | 职责 |
-|--------|------|
-| `AllocateDeviceSpace` | 申请 Device 内存，精度测试时从文件加载输入 |
-| `WriteResultFile` | D2H 拷贝并保存输出，用于精度验证 |
-| `GetWorkspaceSize` | 计算 padding / workspace 大小 |
-| `GetActualKernelType` | 返回 `CocCommType` 枚举 |
-| `CheckCocTilingParams` | 校验 tiling 参数与 SHMEM 限制 |
+| 参数 | 本例中的含义 |
+| --- | --- |
+| `problemShape` | `[M, N, K]`。注意样例 CSV 的列顺序为 `M,K,N`。 |
+| `rankIdx`、`rankSize` | 本卡编号和参与的总卡数。 |
+| `commInterval` | 每轮沿 M 处理的 L1 块数。本例 `3 × 128 = 384` 行。 |
+| `ptrA`、`ptrB`、`ptrC` | 本卡输入和输出的设备地址。C 要容纳全部来源的结果。 |
+| `ptrWB`、`ptrSymmetric` | B 补齐工作区和跨卡交换区。前者按需分配，后者按槽和来源卡分段。 |
+| `commCoreSplit` | `[数据方向核数, 卡方向核数]`。 |
+| `commBlockShape`、`commTileShape` | 块级和 Tile 级的 `[行数, 列数]`。 |
 
-算子通过 `REGISTER_OPERATOR("OpName", OpClass)` 注册到 `OperatorRegistry`，`main.cpp` 中通过 `OperatorRegistry::Instance().CreateOperator("OpName")` 创建实例。
+以上坐标每维使用 `uint32_t`。`commInterval` 的单位随 Kernel 而变，移植时先看目标实现的形状计算。
 
-### 1.4 Device 模块职责
+## 4 执行与验证
 
-Device 侧在 `*_device.h` 中完成**类型组合**，不包含 Kernel 函数体：
-
-1. 选定 `ArchTag`、tile shape（`L1TileShape` / `L0TileShape`）、dtype/layout
-2. 实例化 `BlockMmad`（来自 CATLASS）
-3. 实例化 `BlockComm` + `TileRemoteCopy`
-4. 选定 compute/comm scheduler（swizzle）
-5. 组合为 `DGemm::Kernel::*` 或 `Comm::Kernel::*`
-6. 定义 `using Device = Catccos::DGemm::Device::DeviceDGemm<Kernel>`
-
-### 1.5 启动链路
-
-```text
-main.cpp
-  → CatccosOperator::AllocateDeviceSpace
-  → DeviceDGemm<Kernel>::Initialize(args)
-  → DeviceDGemm<Kernel>::Run(stream, blockDim, fftsAddr)
-  → KernelAdapter <<<blockDim, stream>>>(params, fftsAddr)
-  → Kernel::operator()(Params)
-      → BlockMmad（AIC）与 BlockComm（AIV）流水线并行
+```cpp
+// 片段位于 main.cpp 的 B 补齐分支。args 已绑定数据和工作区。
+using DeviceOp = ConfigPadding::Device;
+DeviceOp deviceOp;
+deviceOp.Initialize(args);
+deviceOp.Run(stream, blockNum, fftsAddr);
 ```
 
-关键类型：
+`blockNum` 由本例的 `GetCoreNumAic()` 获取。`DeviceDGemm::Run` 已在内部同步等待流完成，Host 返回后可将输出拷回检查。读 [Kernel 源码](../../../include/catccos/dgemm/kernel/allgather_matmul_with_local_mm_opt.hpp) 时可分别追踪本卡矩阵乘、远端通信、接收槽复用三段逻辑。
 
-- `CocTilingParams`（`utils/info.h`）：问题规模与通信 tiling 参数
-- `DeviceDGemm<Kernel>`（`include/catccos/dgemm/device/device_dgemm.hpp`）：Host 侧 Kernel 启动器
-- `KernelAdapter`（`include/catccos/dgemm/device/kernel_adapter.hpp`）：`<<<>>>` 内核入口
+建议分别验证一轮整块、末轮不足一块、至少三轮复用槽 0 三种情况。各卡用不同的输入值，更容易查出来源卡顺序颠倒的问题。
 
-对称内存：`shmem_malloc(SHMEM_BUFF_BYTES)`；FFTS 配置：`shmemx_get_ffts_config()`。
+## 5 Kernel 层开发
 
----
+Kernel 层把计算和通信拆成 AIC、AIV 两条路径，并使用核间标志连接双缓冲槽位。
 
-## 2. AllGather + MatMul
+- `operator()<AscendC::AIC>` 负责本地矩阵乘、读取已就绪的接收槽，并在消费完成后发布槽释放标志。
+- `operator()<AscendC::AIV>` 负责分轮跨卡搬运，等待生产标志，完成会合后通知 AIC 读取接收槽。
+- `Arguments` 保存 Host 传入的形状、设备地址和通信切分，`ToUnderlyingArguments` 将地址转换为设备侧指针。
+- 计算和通信分别使用自己的 Scheduler。复用发送或接收槽前，先等待上一轮消费者释放，再进入下一轮。
 
-**适用算子**：`allgather_matmul`、`allgather_matmul_with_gather_result`、`allgather_matmul_remote_read`、`allgather_matmul_rdma` 等，运行于 **Atlas A2系列产品、Atlas A3系列产品**；Ascend 950PR&950DT系列产品变体见第 6、7 节。
+`ReduceScatter` 需要按归约目标组织接收槽，`AllToAll` 需要按目标卡切分结果，MoE 算子还要维护 Token 数量和前缀和。三类 Kernel 都遵循“生产标志、数据搬运、消费完成、槽位释放”的顺序。
 
-**通信语义**：各 rank 持有 A 矩阵的局部行，通过 AllGather 将完整 A 汇聚到对称内存，再执行 `C = A_full × B`。
+## 5 其他融合模式
 
-**数据流**：
+| 希望实现的功能 | 重点检查 | 样例 |
+| --- | --- | --- |
+| 矩阵乘后归约 | 每个结果块何时参与求和，输出保留哪些行。 | [ReduceScatter](../../../examples/matmul_reduce_scatter/README.md) · [AllReduce](../../../examples/matmul_allreduce/README.md) |
+| 低精度计算 | A、B 的缩放维度和物理布局。 | [MXFP8 AllGather MatMul](../../../examples/ascend950_fp8_mx_allgather_matmul/README.md) |
+| 分层全交换 | 按 N 切出的列数、目标卡号、输出行偏移。 | [QuantMatmul AllToAll](../../../examples/ascend950_quant_matmul_alltoall/README.md) |
+| 变长专家通信 | 各专家 Token 数及前缀和，包含零 Token 专家。 | [AllToAllV Grouped MatMul](../../../examples/ascend950_alltoallv_grouped_matmul/README.md) |
+| 专家路由与合并 | 路由、专家计算、回传和恢复原始行序。 | [Dispatch FFN Combine](../../../examples/dispatch_ffn_combine/README.md) |
+| 量化后再通信 | 数据和缩放因子分开定位，消费前都须就绪。 | [MX Quant AllGather](../../../examples/ascend950_mx_quant_allgather/README.md) |
 
-```mermaid
-flowchart LR
-    subgraph rank0 [Rank 0]
-        A0[Local A0]
-    end
-    subgraph rank1 [Rank 1]
-        A1[Local A1]
-    end
-    subgraph symm [Symmetric Memory]
-        Afull[Full A]
-    end
-    A0 -->|Put/MTE| Afull
-    A1 -->|Put/MTE| Afull
-    Afull --> MMAD[BlockMmad]
-    B[B Matrix] --> MMAD
-    MMAD --> C[Output C]
-```
-
-**关键组件**：
-
-| 组件 | 典型类型 |
-|------|---------|
-| Kernel | `DGemm::Kernel::AllGatherMatmul` |
-| Compute Scheduler | `GemmBlockSwizzleAllGatherMesh` |
-| Comm Scheduler | `BlockCommSwizzle` |
-| Tile 搬运 | `CopyDirect::Put` + `CopyTransport::Mte`（RDMA 变体用 `Rdma`） |
-
-**参考示例**：[examples/allgather_matmul/](../../../examples/allgather_matmul/README.md)
-
-Remote Read 变体通过 `allgather_matmul_with_remote_read.hpp` 直接从远端 GM 读取 A，减少本地拷贝；RDMA 变体使用 `allgather_matmul_with_rdma_write.hpp` 走 RDMA Write 路径。
-
----
-
-## 3. MatMul + ReduceScatter / AllReduce
-
-**适用算子**：`matmul_reduce_scatter`、`matmul_allreduce` 等，运行于 **Atlas A2系列产品、Atlas A3系列产品**；Ascend 950PR&950DT系列产品变体（`ascend950_matmul_reduce_scatter`、`ascend950_mxfp8_matmul_reduce_scatter`）见第 6 节。
-
-**通信语义**：各 rank 独立计算局部 C，再通过 ReduceScatter 或 AllReduce 将结果按行/全局规约到目标 rank。
-
-**数据流**：
-
-```mermaid
-flowchart LR
-    A[A Matrix] --> MMAD[BlockMmad]
-    B[B Matrix] --> MMAD
-    MMAD --> Clocal[Local C]
-    Clocal -->|ReduceScatter/AllReduce| Cfinal[Output C]
-```
-
-**关键组件**：
-
-| 组件 | 典型类型 |
-|------|---------|
-| Kernel | `MatmulReduceScatter`、`MatmulAllReduce` |
-| Compute Scheduler | `GemmBlockSwizzleReduceScatterMesh` 等 |
-| Comm | 对 C 矩阵分块做远端规约 |
-
-**参考示例**：[examples/matmul_reduce_scatter/](../../../examples/matmul_reduce_scatter/README.md)、[examples/matmul_allreduce/](../../../examples/matmul_allreduce/README.md)
-
----
-
-## 4. 量化融合
-
-**适用算子**：`allgather_matmul_dequant*`、`matmul_dequant_reduce_scatter_v2`、`dispatch_gmm_dequant_swiglu` 等，运行于 **Atlas A2系列产品、Atlas A3系列产品**。
-
-**实现要点**：
-
-- 输入为 INT8，通过 `include/catccos/epilogue/block/` 下的 dequant epilogue 在计算路径中反量化
-- Kernel 在 AllGather 或 ReduceScatter 模式基础上叠加 epilogue block
-- `AllGatherMatmulDequant` 支持 padding 与非 padding 两种 Device 配置（`*_padding_device.h`）
-
-**关键组件**：
-
-| 组件 | 路径 |
-|------|------|
-| Dequant epilogue | `include/catccos/epilogue/block/` |
-| Kernel | `allgather_matmul_dequant.hpp`、`matmul_dequant_reduce_scatter_v2.hpp` |
-
-**参考示例**：[examples/allgather_matmul_dequant_bias/](../../../examples/allgather_matmul_dequant_bias/README.md)
-
----
-
-## 5. MoE / GroupedMatMul + AllToAllV
-
-**适用算子**：`grouped_matmul_alltoallv*`、`alltoallv_*`、`dispatch_*`、`gmm_alltoallv_v2`、`dispatch_ffn_combine` 等，运行于 **Atlas A2系列产品、Atlas A3系列产品**。
-
-**通信语义**：MoE 场景下 token 按 expert 路由，通过 AllToAllV 在各 rank 间交换 token，再执行分组 GEMM（GMM）。
-
-**典型流水线**（以 `dispatch_ffn_combine` 为例）：
-
-```mermaid
-flowchart TD
-    routing[MoE Init Routing] --> a2v[AllToAllV + GMM v2]
-    a2v --> swiglu[SwiGLU Activation]
-    swiglu --> v2a[GMM + AllToAllV v2]
-    v2a --> unpermute[Token Unpermute]
-```
-
-**关键组件**：
-
-| 组件 | 典型类型 |
-|------|---------|
-| Kernel | `GroupedMatmulAllToAllV`、`AllToAllVGMMV2`、`GMMAllToAllVV2` |
-| TLA 变体 | `grouped_matmul_alltoallv_tla.hpp` |
-| 辅助算子 | `examples/aux_ops/`（routing、unpermute、SwiGLU） |
-
-**参考示例**：[examples/dispatch_ffn_combine/](../../../examples/dispatch_ffn_combine/README.md)、[examples/grouped_matmul_alltoallv/](../../../examples/grouped_matmul_alltoallv/README.md)
-
----
-
-## 6. Ascend 950PR&950DT系列产品通用融合
-
-**适用算子**：`ascend950_*` 前缀示例（不含 MX 量化与纯通信类），运行于 **Ascend 950PR&950DT系列产品**。
-
-**实现要点**：
-
-- 使用 `Catlass::Arch::Ascend950` 架构标签与专用 dispatch policy
-- 编译需开启 `CATCCOS_ENABLE_A5_BUILD`
-- AllToAll 类算子（`ascend950_alltoall_matmul`、`ascend950_matmul_alltoall`）通信模式为 AllToAll 而非 AllGather/ReduceScatter
-- TLA 路径用于部分 ReduceScatter 与 GroupedMatMul 变体
-
-**关键 Kernel**：
-
-| Kernel | 头文件 |
-|--------|--------|
-| `Ascend950AllGatherMatmul` | `ascend950_allgather_matmul.hpp` |
-| `Ascend950AllToAllMatmul` | `ascend950_alltoall_matmul.hpp` |
-| `Ascend950MatmulAllToAll` | `ascend950_matmul_alltoall.hpp` |
-
-**参考示例**：[examples/ascend950_allgather_matmul/](../../../examples/ascend950_allgather_matmul/README.md)
-
----
-
-## 7. Ascend 950PR&950DT系列产品 MX 量化
-
-**适用算子**：`ascend950_fp8_mx_*`、`ascend950_fp4_mx_*`，运行于 **Ascend 950PR&950DT系列产品**。
-
-**实现要点**：
-
-- 使用 MX 格式（FP8 E4M3 / FP4）作为 A/B 输入，附带 E8M0 scale
-- Kernel 基于 `mx_allgather_matmul.hpp` 或 `grouped_matmul_alltoallv_mx.hpp`
-- 输出通常为 FP16
-
-**参考示例**：[examples/ascend950_fp8_mx_allgather_matmul/](../../../examples/ascend950_fp8_mx_allgather_matmul/README.md)
-
----
-
-## 8. 纯通信 / 量化通信
-
-**适用算子**：`ascend950_quant_allgather`、`ascend950_quant_alltoall`、`ascend950_mx_quant_allgather`，运行于 **Ascend 950PR&950DT系列产品**。
-
-**实现要点**：
-
-- 位于 `Catccos::Comm::Kernel` 命名空间，**不含 BlockMmad**
-- 输入 BF16，输出 HiF8 或 MX-FP8/FP4 量化格式
-- 仅做通信 + 量化 epilogue，无矩阵乘
-
-**关键 Kernel**：
-
-| Kernel | 头文件 |
-|--------|--------|
-| `QuantAllGather` | `comm/kernel/quant_allgather.hpp` |
-| `QuantAllToAll` | `comm/kernel/quant_alltoall.hpp` |
-| `MxQuantAllGather` | `comm/kernel/mx_quant_allgather.hpp` |
-
-**参考示例**：[examples/ascend950_mx_quant_allgather/](../../../examples/ascend950_mx_quant_allgather/README.md)
-
----
-
-## 9. Tiling 参数说明
-
-Host 侧通过 `CocTilingParams`（`utils/info.h`）向 Kernel 传递问题规模与通信 tiling 配置：
-
-| 字段 | 含义 |
-|------|------|
-| `m`, `k`, `n` | GEMM 问题规模 |
-| `m0`, `k0`, `n0` | L1 tile 大小 |
-| `commTileM` | 通信 tile 的行粒度 |
-| `commInterval` | 计算-通信 overlap 间隔（每完成多少计算 tile 触发一次通信） |
-| `commBlockM` | 通信 block 行粒度 |
-| `commDataSplit` | 通信数据切分策略 |
-| `commNpuSplit` | 多 NPU 间通信切分 |
-| `rankSize` | 参与通信的 rank 数 |
-| `epSize`, `expertNum`, `topK` | MoE 相关参数 |
-
-`commInterval` 与 CommSwizzle 调度共同决定计算-通信 overlap 程度。算法细节见 [CommSwizzle 算法文档](../comm_swizzle/comm_swizzle_algorithm.md)。
-
-默认 tile 常量（`info.h`）：`M0=128`, `N0=256`, `K0=256`, `WORKSPACE_STAGES=2`, `UB_STAGES=2`。
-
----
-
-## 10. 开发新算子
-
-1. 在 `include/catccos/dgemm/kernel/` 或 `comm/kernel/` 添加 Kernel 模板
-2. 在 `examples/<new_op>/` 创建 host/device/main 文件，参照 [quickstart.md](../quickstart.md)
-3. 在 `examples/CMakeLists.txt` 的 `foreach(EXAMPLE ...)` 中注册
-4. 在 `*_host.h` 中使用 `REGISTER_OPERATOR` 注册算子名
-
-详细步骤见 [快速上手](../quickstart.md)。
+继续阅读 [双缓冲流水](../design/pipeline.md) · [调测与分析](../FAQ.md)。

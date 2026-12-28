@@ -1,31 +1,47 @@
-# `ascend950_allgather_matmul_shmem` 示例（可选 SHMEM 后端）
+# Ascend 950 AllGather + MatMul（SHMEM）
 
-该示例使用 `Ascend950AllGatherMatmulWithLocalOptionalBackend` 模板，并选择
-`Catccos::Arch::ShmemComm` 作为通信后端。SHMEM 后端负责解析各 rank 的
-对称内存地址，通信 block 负责本地 GM 到目标 peer GM 的数据搬运。
+[main.cpp](main.cpp) · [English](README_en.md)
 
-## 使用方式
+## 功能说明
 
-1. **编译项目**
-   进入示例目录并执行编译脚本：
-   ```bash
-   cd examples/allgather_matmul_optional_backend/ascend950_allgather_matmul_shmem
-   bash scripts/build.sh
-   ```
+各卡沿行拼接所有来源的 A，使用本卡权重 B 做矩阵乘。目标卡 `j` 的第 `i` 个行块满足 `C_j[i*M:(i+1)*M, :] = A_i @ B_j`。每轮每卡最多贡献 `m0 × commInterval = 128 × 3 = 384` 行，最后一轮只传输剩余行。
 
-2. **运行 `ascend950_allgather_matmul_shmem` 示例程序**
-   在示例目录下执行运行脚本：
-   ```bash
-   bash scripts/run.sh <device_list>
-   ```
+| 支持产品型号 | 通信方式 |
+| --- | --- |
+| Ascend 950PR&950DT 系列产品 | SHMEM + MTE PUT。`Arch::ShmemComm` 解析各卡的对称内存地址，通信核经 UB 将本卡 A 的行块写入各卡 GM。各 rank 完成同步后，矩阵核读取本轮数据。 |
 
-   - **参数说明**：
-     - `device_list`：指定用于运行的设备（NPU）编号列表，以逗号分隔。
-     - 示例：使用第6和第7个NPU设备运行 `ascend950_allgather_matmul_shmem` 双卡示例：
-       ```bash
-       bash scripts/run.sh 6,7
-       ```
+## 样例参数说明
 
-   - **配置计算规模**：
-     矩阵形状参数（M、K、N）可在配置文件 `scripts/test_shapes.csv` 中进行设置。
-     修改该文件以定义测试用例的输入维度。
+`RankSize` 为参与通信的卡数，每卡一个 rank。下表给出每卡的逻辑形状，矩阵均按行存储。
+
+| 参数 | 输入输出 | Shape | 类型 | 说明 |
+| --- | --- | --- | --- | --- |
+| `A` | 输入 | `[M, K]` | FP16 | 本卡贡献的行块。 |
+| `B` | 输入 | `[K, N]` | FP16 | 本卡权重，不参与通信。 |
+| `C` | 输出 | `[RankSize × M, N]` | FP16 | 每个来源占 M 行，按来源 rank 递增排列。 |
+
+## 使用约束
+
+- 单机使用 1 至 8 张卡。`M`、`K`、`N` 均为正整数，各卡形状一致。
+- 对称区内每行按 32 字节对齐，输入文件按原始 K 写入。增大 K 或卡数时，用 [Host 侧检查](ascend950_allgather_matmul_shmem_host.h)确认对称区可容纳每轮数据。
+- 运行脚本直接加载仓库内的 `3rdparty/shmem/install/set_env.sh`，并用 `tcp://127.0.0.1:8788` 初始化通信。确保该 SDK 与编译时一致，且端口可用。
+
+## 编译运行与验证
+
+按[仓库说明](../../../README.md)加载 CANN 环境并准备 Python 依赖。从仓库根目录执行以下命令。
+
+```bash
+cd examples/allgather_matmul_optional_backend/ascend950_allgather_matmul_shmem
+bash scripts/build.sh
+bash scripts/run.sh 0,1
+```
+
+编译产物为仓库下的 `build_a5/bin/ascend950_allgather_matmul_shmem`。`bash scripts/run.sh device_list` 接收逗号分隔的 NPU 编号，上例在设备 6 和 7 上各启动一个进程。
+
+### 结果验证
+
+在 [scripts/test_shapes.csv](scripts/test_shapes.csv) 中按 `M,K,N` 设置用例。脚本逐行生成各卡共用的 A 和 B，等待所有进程正常退出后，调用 [verify_result.py](../../utils/verify_result.py) 比较 rank 0 写出的 `out/output.bin` 与 `out/golden.bin`。每项应显示 `PASS`，数值校验覆盖 rank 0 的完整结果。
+
+## 相关文档
+
+[算子总览](../../../docs/zh/operators.md) · [`ascend950_allgather_matmul_with_local_optional_backend.hpp` 模板](../../../docs/zh/api/dgemm/kernel/ascend950_allgather_matmul_with_local_optional_backend.md) · [HCCL 后端](../ascend950_allgather_matmul_hccl/README.md)

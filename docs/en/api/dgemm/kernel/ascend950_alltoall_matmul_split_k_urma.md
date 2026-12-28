@@ -1,0 +1,99 @@
+# MXFP8 AllToAll MatMul Split K
+
+[简体中文](../../../../zh/api/dgemm/kernel/ascend950_alltoall_matmul_split_k_urma.md)
+
+> [Source](../../../../../include/catccos/dgemm/kernel/ascend950_alltoall_matmul_split_k_urma.hpp) · [Component index](README.md) · [CATCCOS API List](../../README.md)
+
+## Description
+
+MXFP8 AllToAll MatMul on Ascend 950PR&950DT series products. Each source contributes one K shard. Ranks exchange A and the corresponding scales through UDMA PUT. AIC cores compute the local shard's product first, accumulate each remote shard's product in L0C, and write the result to C.
+
+## Class Template Overview
+
+[`Ascend950AllToAllMatmulSplitKUrma`](../../../../../include/catccos/dgemm/kernel/ascend950_alltoall_matmul_split_k_urma.hpp#L34) is a class template with no explicit base class. [`operator()`](../../../../../include/catccos/dgemm/kernel/ascend950_alltoall_matmul_split_k_urma.hpp#L175) has separate specializations for `AscendC::AIC` (matrix computation) and `AscendC::AIV` (communication and vector processing).
+
+```cpp
+namespace Catccos::DGemm::Kernel {
+
+template <
+    class BlockMmad_, class BlockUdmaAllToAll_, class BlockUdmaAllToAllScale_, class BlockScheduler_,
+    uint32_t WORKSPACE_STAGES_>
+class Ascend950AllToAllMatmulSplitKUrma {
+public:
+    struct Params;
+
+    template <int32_t CORE_TYPE = g_coreType>
+    CATLASS_DEVICE void operator()(Params& params);
+};
+
+} // namespace Catccos::DGemm::Kernel
+```
+
+### Template Parameters
+
+| Name | Type and Default | Role |
+| --- | --- | --- |
+| `BlockMmad_` | `class` | Computes one matrix multiplication block and defines the input and output types, layouts, and block shape. |
+| `BlockUdmaAllToAll_` | `class` | Exchanges shards of the left operand A over UDMA. |
+| `BlockUdmaAllToAllScale_` | `class` | Exchanges MX scales corresponding to the input shards over UDMA. |
+| `BlockScheduler_` | `class` | Assigns matrix multiplication tasks based on the problem shape and supplies block coordinates for each core. |
+| `WORKSPACE_STAGES_` | `uint32_t` | Number of rotating workspace slots. Rounds separated by this many iterations reuse the same slot. |
+| `CORE_TYPE` | `int32_t = g_coreType` | Template parameter of `operator()`. Selects the compute or communication path based on the core type. |
+
+### Kernel Parameters
+
+The host supplies `Arguments` and the device entry point reads `params`. See [`ToUnderlyingArguments`](../../../../../include/catccos/dgemm/kernel/ascend950_alltoall_matmul_split_k_urma.hpp#L137) for the conversion.
+
+#### Host · [`Arguments`](../../../../../include/catccos/dgemm/kernel/ascend950_alltoall_matmul_split_k_urma.hpp#L122)
+
+| Field | Type and Default | Description |
+| --- | --- | --- |
+| `problemShape` | `GemmCoord` | `[m, n, k]`, with `uint32_t` for each dimension. Pass `[M, N, localK]`, where localK is the column count of local A. The full reduction length is `K = localK × RankSize`. |
+| `rankIdx` | `uint32_t` | Index of the local rank in the communication group, from 0 to RankSize − 1. |
+| `rankSize` | `uint32_t` | Total number of ranks participating in this operation (RankSize). |
+| `commInterval` | `uint32_t` | Number of L1 blocks processed along M per round. Multiply by the rows per L1 block to obtain the rows per round. |
+| `ptrA` | `GM_ADDR` | Local K shard of shape `[M, localK]`, split into equal row blocks for all destinations. |
+| `ptrB` | `GM_ADDR` | Full weight matrix B of logical shape `[K, N]`. The source rank determines the K shard. |
+| `ptrMxScaleA` | `GM_ADDR` | MX scales for local A, one per group of 32 values along localK in each row. |
+| `ptrMxScaleB` | `GM_ADDR` | MX scales for the full weight matrix B, one per group of 32 values along the full K dimension in each column. |
+| `ptrC` | `GM_ADDR` | Local output C of shape `[M / RankSize, N]`, containing the sum of contributions from all sources. |
+| `ptrSymmetric` | `GM_ADDR` | Base address of symmetric memory for communication data. All ranks use the same offsets. |
+
+#### Device · [`Params`](../../../../../include/catccos/dgemm/kernel/ascend950_alltoall_matmul_split_k_urma.hpp#L71)
+
+Fields with matching names and types have the same meaning as in the table above. These include `problemShape`, `rankIdx`, `rankSize`, `commInterval`, and `ptrSymmetric`.
+
+| Field | Type and Default | Description |
+| --- | --- | --- |
+| `ptrA` | `__gm__ ElementA*` | Local K shard of shape `[M, localK]`, split into equal row blocks for all destinations. |
+| `layoutA` | `LayoutA` | Shape and strides of the left operand A for computing block offsets. |
+| `ptrB` | `__gm__ ElementB*` | Full weight matrix B of logical shape `[K, N]`. The source rank determines the K shard. |
+| `layoutB` | `LayoutB` | Shape and strides of weight matrix B for computing block offsets. |
+| `ptrMxScaleA` | `__gm__ ElementMxScaleA*` | MX scales for local A, one per group of 32 values along localK in each row. |
+| `layoutMxScaleA` | `LayoutMxScaleA` | Shape and strides of the MX scales of A for computing block offsets. |
+| `ptrMxScaleB` | `__gm__ ElementMxScaleB*` | MX scales for the full weight matrix B, one per group of 32 values along the full K dimension in each column. |
+| `layoutMxScaleB` | `LayoutMxScaleB` | Shape and strides of the MX scales of B for computing block offsets. |
+| `ptrC` | `__gm__ ElementC*` | Local output C of shape `[M / RankSize, N]`, containing the sum of contributions from all sources. |
+| `layoutC` | `LayoutC` | Shape and strides of result matrix C for computing block offsets. |
+| `layoutAllToAllSrc` | `LayoutAllToAllSrc` | Shape and strides of the AllToAll source shard for computing block offsets. |
+| `layoutAllToAllScaleSrc` | `LayoutAllToAllScaleSrc` | Each row contains `ceil(localK / 32)` scales. The row stride is rounded up to an even number of scales. |
+
+## Example
+
+This device-side snippet uses the component types and settings from the example. `params` is a prepared `Kernel::Params` object.
+
+```cpp
+// Accumulate products across K shards in L0C.
+using Kernel = Catccos::DGemm::Kernel::Ascend950AllToAllMatmulSplitKUrma<
+    BlockMmad, BlockUdmaComm, BlockUdmaCommScale, BlockMmadScheduler, WORKSPACE_STAGES>;
+
+Kernel op;
+op(params);
+```
+
+- [`ascend950_mxfp8_alltoall_matmul_split_k_urma`](../../../../../examples/ascend950_mxfp8_alltoall_matmul_split_k_urma/README_en.md) · [`ascend950_mxfp8_alltoall_matmul_split_k_urma_device.h`](../../../../../examples/ascend950_mxfp8_alltoall_matmul_split_k_urma/ascend950_mxfp8_alltoall_matmul_split_k_urma_device.h#L84)
+
+## Constraints
+
+- `M` must be divisible by RankSize. The example requires `localK` to be a multiple of both the K block size and 512.
+- Each workspace slot uses two cross-core flags. Ensure that `2 × WORKSPACE_STAGES_ ≤ Catlass::Arch::FFTS_MAX_FLAG + 1`.

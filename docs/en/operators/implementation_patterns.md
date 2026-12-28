@@ -1,293 +1,90 @@
-# CATCCOS Operator Implementation Patterns
+# Host Integration and Kernel Development
 
-This document describes the **general implementation structure** of CATCCOS fusion operators by communication/compute pattern, without expanding each operator. For the operator list, see [operators.md](../operators.md). For the API layers, see [api/api.md](../api/api.md).
+[简体中文](../../zh/operators/implementation_patterns.md)
 
----
+[Documentation Home](../../README_en.md) · [Quick Start](../quickstart.md) · [Operator List](../operators.md)
 
-## 1. Common Architecture
+Consider [AllGather + MatMul](../../../examples/allgather_matmul/README_en.md) on Atlas A2 / A3. Each rank already computes `A [M, K] × B [K, N]`. Adding AllGather requires receiving A from the other ranks and writing the result for source rank i to rows `[i × M, (i + 1) × M)` of C.
 
-### 1.1 Layered Model
+## 1 Host Integration
 
-CATCCOS fusion operators are assembled along the four-layer CATLASS architecture:
+| Reading Order | Interface | Behavior |
+| --- | --- | --- |
+| [main.cpp](../../../examples/allgather_matmul/main.cpp) | `CocTilingParams` | Sets matrix dimensions, blocks per round, rank ID, and rank count. Each process binds to its device and initializes SHMEM. |
+| [Host implementation](../../../examples/allgather_matmul/allgather_matmul_host.h) | `AllGatherMatmulOperator` | Loads A and B from input files, allocates C, and checks whether B's layout requires additional workspace. |
+| [Device configuration](../../../examples/allgather_matmul/allgather_matmul_device.h) | `AllGatherMatmulConfig` | Combines compute types, communication policies, and schedulers to select the kernel type. |
+| [Launcher](../api/dgemm/device/device_dgemm.md) | `Initialize`, `Run` | Converts host `Arguments` to `Params` and launches the kernel on the specified stream. |
 
-```text
-Kernel   ← Orchestrates MMAD and communication pipelines (AIC compute + AIV communication)
-Block    ← BlockMmad (compute) + CommBlock (communication) + Scheduler
-Tile     ← TileRemoteCopy (remote Put/Get, MTE/RDMA)
-Basic    ← AscendC instructions, ACLSHMEM symmetric memory
+[CatccosOperator](../../../utils/catccos_operator.h) defines interfaces for argument checks, memory allocation, and result writeback. Examples using the [registry](../../../utils/operator_registry.h) create objects by name.
+
+```cpp
+// Register in the AllGather MatMul host implementation during program initialization.
+REGISTER_OPERATOR("AllGatherMatmul", AllGatherMatmulOperator);
+
+// In main.cpp, create the operator by name before allocating A, B, and output C.
+auto op = OperatorRegistry::Instance().CreateOperator("AllGatherMatmul");
 ```
 
-Cross-core synchronization: `catlass/arch/cross_core_sync.hpp`
-Cross-card synchronization: `catccos/arch/cross_rank_sync.hpp` + ACLSHMEM
+## 2 Select Blocks and Tiles
 
-### 1.2 Sample Directory Structure
+You can reuse the existing CATLASS MatMul components. To fuse operations, first decide whether to transfer A or the product, then define the region each round processes.
 
-Each runnable operator sample follows a unified layout:
+| Component | Choice in This Example | Responsibility |
+| --- | --- | --- |
+| `BlockMmad` | CATLASS MatMul block | Sets multiply-accumulate types and L1 and L0 tile sizes. |
+| [BlockMmadScheduler](../api/dgemm/block/block_swizzle_allgather.md) | `GemmBlockSwizzleAllGatherMesh` | Selects the source rank and position in C for the current compute block. |
+| [BlockCommScheduler](../api/comm/block/comm_block_swizzle.md) | `BlockCommSwizzle` | Selects the peer and rows of A for the current communication core. |
+| [BlockComm](../api/comm/block/comm_block_remote_copy.md) | `CommBlock` | Divides a communication block into tiles. |
+| [TileRemoteCopy](../api/comm/tile/tile_remote_copy.md) | MTE PUT | Writes a local tile of A to the corresponding slot on the peer. |
 
-```text
-examples/<op_name>/
-├── <op_name>_host.h      # CatccosOperator subclass + REGISTER_OPERATOR
-├── <op_name>_device.h    # BlockMmad + BlockComm + Kernel type composition
-├── main.cpp              # Direct-invocation entry (ACL/SHMEM initialization, launch)
-├── CMakeLists.txt
-├── scripts/
-│   ├── build.sh
-│   ├── run.sh
-│   └── test_shapes.csv   # Test shape configuration
-└── README.md             # Usage instructions (not available for some operators yet)
+```cpp
+// These aliases in AllGatherMatmulConfig reuse existing layouts and types.
+using BlockMmadScheduler = Catccos::DGemm::Block::GemmBlockSwizzleAllGatherMesh<7, 1>;
+using BlockCommScheduler = Catccos::Comm::Block::BlockCommSwizzle<IS_DYNAMIC, void, 0>;
+using Kernel = Catccos::DGemm::Kernel::AllGatherMatmul<
+    GlobalPaddingB, BlockMmad, BlockComm, BlockMmadScheduler, BlockCommScheduler, WORKSPACE_STAGES>;
+using Device = Catccos::DGemm::Device::DeviceDGemm<Kernel>;
 ```
 
-### 1.3 Host Module Responsibilities
+## 3 Pass Kernel Arguments
 
-The Host side encapsulates I/O logic through the `CatccosOperator` base class (`utils/catccos_operator.h`):
+The [AllGather MatMul template parameters](../api/dgemm/kernel/allgather_matmul_with_local_mm_opt.md) select the implementation. At runtime, [CocTilingParams and KernelParams](../../../utils/info.h) hold the partitioning configuration and data pointers. Assemble the arguments in the order of the selected kernel's `Arguments` fields.
 
-| Virtual function | Responsibility |
-|--------|------|
-| `AllocateDeviceSpace` | Allocates Device memory, and loads inputs from files during accuracy tests |
-| `WriteResultFile` | Copies output D2H and saves it for accuracy verification |
-| `GetWorkspaceSize` | Computes the padding / workspace size |
-| `GetActualKernelType` | Returns the `CocCommType` enum |
-| `CheckCocTilingParams` | Validates tiling parameters and SHMEM limits |
+| Parameter | Meaning in This Example |
+| --- | --- |
+| `problemShape` | `[M, N, K]`. The example CSV uses `M,K,N` column order. |
+| `rankIdx`, `rankSize` | Local rank ID and total participating ranks. |
+| `commInterval` | L1 blocks along M per round. Here this gives `3 × 128 = 384` rows. |
+| `ptrA`, `ptrB`, `ptrC` | Device addresses of local inputs and output. C must hold results from all sources. |
+| `ptrWB`, `ptrSymmetric` | Workspace for padding B, allocated as needed, and the cross-rank exchange region, partitioned by slot and source rank. |
+| `commCoreSplit` | `[data cores, rank cores]`. |
+| `commBlockShape`, `commTileShape` | `[rows, columns]` at block and tile levels. |
 
-Operators are registered into `OperatorRegistry` through `REGISTER_OPERATOR("OpName", OpClass)`, and instances are created in `main.cpp` through `OperatorRegistry::Instance().CreateOperator("OpName")`.
+Each coordinate component uses `uint32_t`. The unit of `commInterval` varies by kernel. Check the target kernel's shape calculations before porting.
 
-### 1.4 Device Module Responsibilities
+## 4 Run and Verify
 
-The Device side completes **type composition** in `*_device.h`, without containing the kernel function body:
-
-1. Select `ArchTag`, tile shapes (`L1TileShape` / `L0TileShape`), and dtype/layout
-2. Instantiate `BlockMmad` (from CATLASS)
-3. Instantiate `BlockComm` + `TileRemoteCopy`
-4. Select the compute/comm scheduler (swizzle)
-5. Compose them into `DGemm::Kernel::*` or `Comm::Kernel::*`
-6. Define `using Device = Catccos::DGemm::Device::DeviceDGemm<Kernel>`
-
-### 1.5 Launch Chain
-
-```text
-main.cpp
-  → CatccosOperator::AllocateDeviceSpace
-  → DeviceDGemm<Kernel>::Initialize(args)
-  → DeviceDGemm<Kernel>::Run(stream, blockDim, fftsAddr)
-  → KernelAdapter <<<blockDim, stream>>>(params, fftsAddr)
-  → Kernel::operator()(Params)
-      → BlockMmad (AIC) and BlockComm (AIV) run in parallel as pipelines
+```cpp
+// From the B padding branch in main.cpp. args already references the data and workspace.
+using DeviceOp = ConfigPadding::Device;
+DeviceOp deviceOp;
+deviceOp.Initialize(args);
+deviceOp.Run(stream, blockNum, fftsAddr);
 ```
 
-Key types:
+This example obtains `blockNum` from `GetCoreNumAic()`. After launch, the host waits for the stream to finish and copies the output back for verification. In the [kernel source](../../../include/catccos/dgemm/kernel/allgather_matmul_with_local_mm_opt.hpp), trace the local MatMul, remote transfers, and receive slot reuse separately.
 
-- `CocTilingParams` (`utils/info.h`): problem size and communication tiling parameters
-- `DeviceDGemm<Kernel>` (`include/catccos/dgemm/device/device_dgemm.hpp`): Host-side Kernel launcher
-- `KernelAdapter` (`include/catccos/dgemm/device/kernel_adapter.hpp`): `<<<>>>` kernel entry
+Test a single round of full blocks, a partial block in the last round, and at least three rounds to exercise reuse of slot 0. Use different inputs on each rank to expose source ordering errors.
 
-Symmetric memory: `shmem_malloc(SHMEM_BUFF_BYTES)`; FFTS configuration: `shmemx_get_ffts_config()`.
+## 5 Other Fusion Patterns
 
----
+| Goal | What to Check | Example |
+| --- | --- | --- |
+| Reduction after MatMul | When each block enters the sum and which rows the output retains. | [ReduceScatter](../../../examples/matmul_reduce_scatter/README_en.md) · [AllReduce](../../../examples/matmul_allreduce/README_en.md) |
+| Low-precision computation | Scale dimensions and physical layouts of A and B. | [MXFP8 AllGather MatMul](../../../examples/ascend950_fp8_mx_allgather_matmul/README_en.md) |
+| Hierarchical all-to-all | Column count after splitting N, destination rank, and output row offset. | [QuantMatmul AllToAll](../../../examples/ascend950_quant_matmul_alltoall/README_en.md) |
+| Variable-length expert communication | Token counts and prefix sums for every expert, including experts with zero tokens. | [AllToAllV Grouped MatMul](../../../examples/ascend950_alltoallv_grouped_matmul/README_en.md) |
+| Expert routing and combination | Routing, expert computation, return transfers, and restoration of the original row order. | [Dispatch FFN Combine](../../../examples/dispatch_ffn_combine/README_en.md) |
+| Communication after quantization | Locate data and scales separately. Both must be ready before use. | [MX Quant AllGather](../../../examples/ascend950_mx_quant_allgather/README_en.md) |
 
-## 2. AllGather + MatMul
-
-**Applicable operators**: `allgather_matmul`, `allgather_matmul_with_gather_result`, `allgather_matmul_remote_read`, `allgather_matmul_rdma`, and so on, running on **Atlas A2 products, Atlas A3 products**. For the Ascend 950PR&950DT product variants, see sections 6 and 7.
-
-**Communication semantics**: Each rank holds local rows of matrix A, gathers the complete A into the symmetric memory through AllGather, and then executes `C = A_full × B`.
-
-**Data flow**:
-
-```mermaid
-flowchart LR
-    subgraph rank0 [Rank 0]
-        A0[Local A0]
-    end
-    subgraph rank1 [Rank 1]
-        A1[Local A1]
-    end
-    subgraph symm [Symmetric Memory]
-        Afull[Full A]
-    end
-    A0 -->|Put/MTE| Afull
-    A1 -->|Put/MTE| Afull
-    Afull --> MMAD[BlockMmad]
-    B[B Matrix] --> MMAD
-    MMAD --> C[Output C]
-```
-
-**Key components**:
-
-| Component | Typical type |
-|------|---------|
-| Kernel | `DGemm::Kernel::AllGatherMatmul` |
-| Compute Scheduler | `GemmBlockSwizzleAllGatherMesh` |
-| Comm Scheduler | `BlockCommSwizzle` |
-| Tile transfer | `CopyDirect::Put` + `CopyTransport::Mte` (the RDMA variant uses `Rdma`) |
-
-**Reference sample**: [examples/allgather_matmul/](../../../examples/allgather_matmul/README_en.md)
-
-The Remote Read variant reads A directly from remote GM through `allgather_matmul_with_remote_read.hpp`, reducing local copies; the RDMA variant uses the RDMA Write path through `allgather_matmul_with_rdma_write.hpp`.
-
----
-
-## 3. MatMul + ReduceScatter / AllReduce
-
-**Applicable operators**: `matmul_reduce_scatter`, `matmul_allreduce`, and so on, running on **Atlas A2 products, Atlas A3 products**. For the Ascend 950PR&950DT product variants (`ascend950_matmul_reduce_scatter`, `ascend950_mxfp8_matmul_reduce_scatter`), see section 6.
-
-**Communication semantics**: Each rank independently computes local C, and then ReduceScatter or AllReduce reduces the results row-wise or globally to the target rank.
-
-**Data flow**:
-
-```mermaid
-flowchart LR
-    A[A Matrix] --> MMAD[BlockMmad]
-    B[B Matrix] --> MMAD
-    MMAD --> Clocal[Local C]
-    Clocal -->|ReduceScatter/AllReduce| Cfinal[Output C]
-```
-
-**Key components**:
-
-| Component | Typical type |
-|------|---------|
-| Kernel | `MatmulReduceScatter`, `MatmulAllReduce` |
-| Compute Scheduler | `GemmBlockSwizzleReduceScatterMesh` and the like |
-| Comm | Performs remote reduction on blocks of the C matrix |
-
-**Reference samples**: [examples/matmul_reduce_scatter/](../../../examples/matmul_reduce_scatter/README_en.md), [examples/matmul_allreduce/](../../../examples/matmul_allreduce/README_en.md)
-
----
-
-## 4. Quantized Fusion
-
-**Applicable operators**: `allgather_matmul_dequant*`, `matmul_dequant_reduce_scatter_v2`, `dispatch_gmm_dequant_swiglu`, and so on, running on **Atlas A2 products, Atlas A3 products**.
-
-**Implementation points**:
-
-- Inputs are INT8 and are dequantized in the compute path by the dequant epilogue under `include/catccos/epilogue/block/`
-- The Kernel stacks an epilogue block on top of the AllGather or ReduceScatter mode
-- `AllGatherMatmulDequant` supports both padded and non-padded Device configurations (`*_padding_device.h`)
-
-**Key components**:
-
-| Component | Path |
-|------|------|
-| Dequant epilogue | `include/catccos/epilogue/block/` |
-| Kernel | `allgather_matmul_dequant.hpp`, `matmul_dequant_reduce_scatter_v2.hpp` |
-
-**Reference sample**: [examples/allgather_matmul_dequant_bias/](../../../examples/allgather_matmul_dequant_bias/README_en.md)
-
----
-
-## 5. MoE / GroupedMatMul + AllToAllV
-
-**Applicable operators**: `grouped_matmul_alltoallv*`, `alltoallv_*`, `dispatch_*`, `gmm_alltoallv_v2`, `dispatch_ffn_combine`, and so on, running on **Atlas A2 products, Atlas A3 products**.
-
-**Communication semantics**: In MoE scenarios, tokens are routed by expert, tokens are exchanged across ranks through AllToAllV, and then grouped GEMM (GMM) is executed.
-
-**Typical pipeline** (taking `dispatch_ffn_combine` as an example):
-
-```mermaid
-flowchart TD
-    routing[MoE Init Routing] --> a2v[AllToAllV + GMM v2]
-    a2v --> swiglu[SwiGLU Activation]
-    swiglu --> v2a[GMM + AllToAllV v2]
-    v2a --> unpermute[Token Unpermute]
-```
-
-**Key components**:
-
-| Component | Typical type |
-|------|---------|
-| Kernel | `GroupedMatmulAllToAllV`, `AllToAllVGMMV2`, `GMMAllToAllVV2` |
-| TLA variant | `grouped_matmul_alltoallv_tla.hpp` |
-| Auxiliary operators | `examples/aux_ops/` (routing, unpermute, SwiGLU) |
-
-**Reference samples**: [examples/dispatch_ffn_combine/](../../../examples/dispatch_ffn_combine/README_en.md), [examples/grouped_matmul_alltoallv/](../../../examples/grouped_matmul_alltoallv/README_en.md)
-
----
-
-## 6. General Fusion for Ascend 950PR&950DT products
-
-**Applicable operators**: samples prefixed with `ascend950_*` (excluding MX quantization and pure communication types), running on **Ascend 950PR&950DT products**.
-
-**Implementation points**:
-
-- Uses the `Catlass::Arch::Ascend950` architecture tag and dedicated dispatch policies
-- Compilation requires enabling `CATCCOS_ENABLE_A5_BUILD`
-- The communication pattern of AllToAll-type operators (`ascend950_alltoall_matmul`, `ascend950_matmul_alltoall`) is AllToAll rather than AllGather/ReduceScatter
-- The TLA path is used for some ReduceScatter and GroupedMatMul variants
-
-**Key kernels**:
-
-| Kernel | Header file |
-|--------|--------|
-| `Ascend950AllGatherMatmul` | `ascend950_allgather_matmul.hpp` |
-| `Ascend950AllToAllMatmul` | `ascend950_alltoall_matmul.hpp` |
-| `Ascend950MatmulAllToAll` | `ascend950_matmul_alltoall.hpp` |
-
-**Reference sample**: [examples/ascend950_allgather_matmul/](../../../examples/ascend950_allgather_matmul/README_en.md)
-
----
-
-## 7. MX Quantization for Ascend 950PR&950DT products
-
-**Applicable operators**: `ascend950_fp8_mx_*`, `ascend950_fp4_mx_*`, running on **Ascend 950PR&950DT products**.
-
-**Implementation points**:
-
-- Uses the MX format (FP8 E4M3 / FP4) as the A/B inputs, with E8M0 scales
-- Kernels are based on `mx_allgather_matmul.hpp` or `grouped_matmul_alltoallv_mx.hpp`
-- Outputs are usually FP16
-
-**Reference sample**: [examples/ascend950_fp8_mx_allgather_matmul/](../../../examples/ascend950_fp8_mx_allgather_matmul/README_en.md)
-
----
-
-## 8. Pure Communication / Quantized Communication
-
-**Applicable operators**: `ascend950_quant_allgather`, `ascend950_quant_alltoall`, `ascend950_mx_quant_allgather`, running on **Ascend 950PR&950DT products**.
-
-**Implementation points**:
-
-- Located in the `Catccos::Comm::Kernel` namespace, **without BlockMmad**
-- Inputs are BF16, and outputs are HiF8 or MX-FP8/FP4 quantized formats
-- Only communication + quantization epilogue, without matrix multiplication
-
-**Key kernels**:
-
-| Kernel | Header file |
-|--------|--------|
-| `QuantAllGather` | `comm/kernel/quant_allgather.hpp` |
-| `QuantAllToAll` | `comm/kernel/quant_alltoall.hpp` |
-| `MxQuantAllGather` | `comm/kernel/mx_quant_allgather.hpp` |
-
-**Reference sample**: [examples/ascend950_mx_quant_allgather/](../../../examples/ascend950_mx_quant_allgather/README_en.md)
-
----
-
-## 9. Tiling Parameter Description
-
-The Host side passes the problem size and communication tiling configuration to the Kernel through `CocTilingParams` (`utils/info.h`):
-
-| Field | Meaning |
-|------|------|
-| `m`, `k`, `n` | GEMM problem size |
-| `m0`, `k0`, `n0` | L1 tile sizes |
-| `commTileM` | Row granularity of the communication tile |
-| `commInterval` | Compute-communication overlap interval (communication is triggered once every certain number of compute tiles) |
-| `commBlockM` | Row granularity of the communication block |
-| `commDataSplit` | Communication data split policy |
-| `commNpuSplit` | Communication split across NPUs |
-| `rankSize` | Number of ranks participating in communication |
-| `epSize`, `expertNum`, `topK` | MoE-related parameters |
-
-`commInterval` and the CommSwizzle scheduling jointly determine the degree of compute-communication overlap. For algorithm details, see the [CommSwizzle algorithm documentation](../comm_swizzle/comm_swizzle_algorithm.md).
-
-Default tile constants (`info.h`): `M0=128`, `N0=256`, `K0=256`, `WORKSPACE_STAGES=2`, `UB_STAGES=2`.
-
----
-
-## 10. Developing a New Operator
-
-1. Add the Kernel template in `include/catccos/dgemm/kernel/` or `comm/kernel/`
-2. Create the host/device/main files in `examples/<new_op>/`, referring to [quickstart.md](../quickstart.md)
-3. Register it in the `foreach(EXAMPLE ...)` of `examples/CMakeLists.txt`
-4. Register the operator name with `REGISTER_OPERATOR` in `*_host.h`
-
-For detailed steps, see [Quick Start](../quickstart.md).
+Further reading · [Double-buffered Pipeline](../design/pipeline.md) · [Troubleshooting and Analysis](../FAQ.md)

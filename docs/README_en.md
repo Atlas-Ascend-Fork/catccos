@@ -1,63 +1,47 @@
 # CATCCOS Documentation
 
-[简体中文](README.md)
+[简体中文](README.md) · [Repository](../README_en.md)
 
-## Start here
+CATCCOS combines computation such as matrix multiplication and quantization with communication across NPUs. For example, [AllGather + MatMul](en/operators/implementation_patterns.md) reuses the CATLASS matrix multiplication components and adds cross-rank transfers, task scheduling and synchronization.
 
-| Task | C++ templates | Python DSL |
-| --- | --- | --- |
-| Run a first example | [Quick start](en/quickstart.md) | [Build and verify Matmul-ReduceScatter](en/dsl/quickstart.md) |
-| Find an example | [Operators and hardware support](en/operators.md) | [Fusion examples](../python/tla_dist_dsl/README_en.md) |
-| Write a kernel | [Layered APIs](en/api/api.md) | [Communication API quick reference](en/dsl/api.md) |
-| Overlap compute and communication | [Implementation patterns](en/operators/implementation_patterns.md) · [CommSwizzle scheduling](en/comm_swizzle/comm_swizzle_algorithm.md) | [QuantMatmul-AllToAll rounds and bandwidth measurement](en/dsl/quant_matmul_alltoall.md) |
+## 1 Development
 
-Read the [pre-commit guide](en/pre-commit-guide.md) before contributing. The following sections describe the C++ template layers and source directories.
+### Workflow
 
-## Layered Template Architecture
+- `01` [Quick start](en/quickstart.md) — Build, run and verify MatMul + ReduceScatter on two NPUs.
+- `02` [Template selection guide](en/design/template_selection.md) — Choose Kernel, Block and Tile templates for the operation, device and transport.
+- `03` [Host setup and kernel development](en/operators/implementation_patterns.md) · [Assembly example](en/operators/allgather_matmul.md) — Select templates at each layer, from input tensors to kernel launch.
+- `04` [Kernel pipeline and cross-core synchronization](en/operators/implementation_patterns.md) — Organize AIC/AIV overlap and slot synchronization.
+- `05` [Tile transfers](en/api/comm/tile/tile_remote_copy.md) — Select a direction and transport, then supply the source and destination tensors and layouts.
+- `06` [Epilogues](en/api/epilogue/block/README.md) — Add quantization, dequantization or activation after matrix multiplication.
 
-CATCCOS is divided into four layers in the CATLASS style, composed top-down:
+### Debugging and contributing
 
-| Layer | Namespace / Path | Responsibility |
-|------|----------------|------|
-| **Kernel** | `Catccos::DGemm::Kernel::*`, `Catccos::Comm::Kernel::*` | Complete fusion operators, orchestrating compute and communication pipelines |
-| **Block** | `Catccos::DGemm::Block::*`, `Catccos::Comm::Block::*` | Per-core MMAD or communication block logic and scheduling |
-| **Tile** | `Catccos::Comm::Tile::*` | Remote data transfer (Put/Get, MTE/UDMA/RDMA) |
-| **Basic** | `AscendC::*`, ACLSHMEM | Hardware instructions and symmetric memory primitives |
+- [Pre-commit checks](en/pre-commit-guide.md) — Configure and run code checks.
 
-Header file directory:
+## 2 Operator examples
 
-```text
-include/catccos/
-├── catccos.hpp           # Core utilities (CommSwizzle, coordinate helpers)
-├── dgemm/                # Distributed GEMM fusion
-│   ├── kernel/           # Fusion Kernel templates
-│   ├── block/            # Compute scheduling and swizzle
-│   └── device/           # DeviceDGemm host-side launcher
-├── comm/                 # Remote memory and collective communication
-│   ├── block/
-│   ├── tile/
-│   └── kernel/           # Pure communication Kernels
-├── epilogue/             # Quantization/dequantization epilogue
-└── detail/               # Enums such as CopyDirect and CopyTransport
-```
+Use the [operator list](en/operators.md) to choose an example by hardware, data type and transport.
 
-The layered architecture diagram is in `docs/en/images/api_level.drawio.svg` in the root-directory [README](../README_en.md).
+| Example | What it demonstrates |
+| --- | --- |
+| [AllGather + MatMul](../examples/allgather_matmul/README_en.md) | Gather A from all ranks and write matrix products in source rank order. |
+| [QuantMatmul + AllToAll](../examples/ascend950_quant_matmul_alltoall/README_en.md) | Compute in rounds, distribute the product by column and reuse two send buffers. |
+| [Hierarchical AllToAll](../examples/ascend950_hierarchical_alltoall/README_en.md) | Select MTE, UDMA or RDMA per peer and transfer data and scales separately. |
+| [Dispatch + FFN + Combine](../examples/ascend950_dispatch_ffn_combine/README_en.md) | Route tokens to experts and combine the results in the original token order. |
 
-## Hardware Platforms
+## 3 Overlapping computation and communication
 
-| Platform | Description |
-|---------|------|
-| **Atlas A2 products, Atlas A3 products** | Operators labeled with these two product series support both Atlas A2 products and Atlas A3 products |
-| **Ascend 950PR&950DT products** | Operators labeled "Ascend 950PR&950DT products" support only this product series, and their sample directories are prefixed with `ascend950_*` |
+- `01` [Layered design](en/design/README.md) — Understand the roles of the Host, Kernel, Block and Tile layers.
+- `02` [Transports and groups](en/design/transport.md) — Select direction, links and queues.
+- `03` [Swizzle policies](en/design/swizzle.md) — Map core and task IDs to matrix blocks and peers.
+- `04` [Double buffering](en/design/pipeline.md) — Follow the overlap of computation and transfers in two-rank diagrams.
+- `05` [Synchronization](en/design/synchronization.md) — Determine when to read results or reuse a buffer.
 
-For the mapping between operators and platforms, see [Operator Overview](en/operators.md).
+## 4 C++ API
 
-## Related Directories
+Use the [CATCCOS API List](en/api/README.md) to find templates, signatures, parameters and examples by component.
 
-| Directory | Description |
-|------|------|
-| [examples/](../examples/CMakeLists.txt) | Build targets for C++ examples and PyTorch bindings |
-| [python/tla_dist_dsl/](../python/tla_dist_dsl/README_en.md) | Python DSL, compiler and multi-device examples |
-| [include/catccos/](../include/catccos/catccos.hpp) | Template header files (header-only library) |
-| [utils/](../utils/info.h) | Shared host code (operator registration, SHMEM initialization, and so on) |
-| [tools/](../tools/README_en.md) | AscendTimer performance profiling tool |
+## 5 Frequently asked questions
+
+See the [FAQ](en/FAQ.md) for advice organized by the first stage that fails.

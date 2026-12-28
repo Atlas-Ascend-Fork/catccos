@@ -1,103 +1,90 @@
-# Ascend950 QuantMatmul AllToAll
+# Ascend 950 QuantMatmul + AllToAll
 
-## Function Description
+[main.cpp](main.cpp) · [简体中文](README.md)
 
-- Operator function: Completes the fusion of quantized MatMul computation and AllToAll communication, with **computation first and communication afterwards,
-  split along the N axis (last dimension)**. It supports MXFP8 / MXFP4 quantized inputs and native BF16 input, and the output is uniformly BF16.
-- Computation formula: The shape of `A_i` of each card is `(M, K)` (row shards of different cards, mutually different), the shape of the shared weight `B` is
-  `(K, N)`, `rankSize` is the number of NPU cards, and MX quantization is grouped by `blockSize = 32`.
+## Overview
 
-  - Each card `i` computes `C_i = dequant(A_i) @ dequant(B)` to obtain the complete `(M, N)` result;
-  - `C_i` is evenly split along the N dimension into `rankSize` portions, with `chunkN = N / rankSize`,
-    and `chunk[j] = C_i[:, j*chunkN : (j+1)*chunkN]` is sent to rank `j`;
-  - After AllToAll, each card `j` holds the output `Y_j` with shape `(rankSize*M, N/rankSize)`,
-    where the row block `[i*M : (i+1)*M]` comes from rank `i` (row gathering + column dispersal).
-- Implementation points (a single fused AIC/AIV kernel; the same path for the same machine and across machines):
-  - The AIC computes in rounds following the order of "cross-machine peer, same-machine peer, this card", with `H` rows per round: remote column blocks are written to the
-    symmetric area TX[slot] of this card, and the column blocks of this card are written directly to the output Y;
-  - After each AIC completes a peer shard it is responsible for, it publishes an independent completion ticket for that `(round, peer)`;
-    the corresponding AIV waits only for the completion tickets of all AICs of this peer, without waiting for other peers or other ranks, and without executing
-    `aclshmemx_barrier_all_vec`;
-  - One physical AIV corresponds to one peer, and PUTs the complete window to the symmetric area Y of the target card through UDMA (same node) or RoCE (across nodes); the column blocks of this card are not transferred again;
-  - TX is requested with `min(2, ceil(M/H))` physical slots. The AIC can compute the next slot while the AIV transfers the previous slot.
-    From the third round on, the AIC waits for the local AIV to return the old slot through `CrossCoreSetFlag` before starting computation.
+Each rank multiplies its local matrices and splits the product evenly along N. Destination j receives column block j from each source i and concatenates these blocks by row in source rank order to form Y. With `w = N/RankSize` and local product `C_i = A_i @ B`, the output satisfies `Y_j[i*M:(i+1)*M, :] = C_i[:, j*w:(j+1)*w]`. MX inputs use scales for dequantization before multiply-accumulation. BF16 inputs multiply directly.
 
-## Communication Component Adaptation
+| Supported hardware | Communication |
+| --- | --- |
+| Ascend 950PR&950DT series products | The AIC writes local results directly to Y. Transfers use UDMA PUT within a host and RDMA PUT (RoCE) between hosts. The compile-time `CATCCOS_HIERARCHICAL_GROUP_SIZE` determines the groups and must match the actual topology. |
 
-This sample uses the original `ascend950_quant_matmul_alltoall` as the baseline, reorganizes the AIC computation code, and adapts the common communication components:
+## Sample parameters
 
-- The AIC refers to `ascend950_matmul_alltoall_mx_slice_n.hpp`, using explicit communication rounds, target peers, and tile loops.
-  The local Y and the remote TX use the same row layout, the output base address is selected by peer, and tile fetching and MMAD calls are shared.
-  The production ticket of each `(slot, peer, AIC)` exclusively occupies 64B, and the ticket value contains the epoch and the absolute round.
+`RankSize` is the total number of participating NPUs, with one rank per NPU. `M` is the local row count of A, `K` is the shared dimension and `N` is the column count of B. The table lists logical shapes per rank.
 
-- The communication structure refers to `ascend950_hierarchical_alltoall.hpp` and
-  `ascend950_mxfp8_alltoall_matmul_transport.h` of PR #220: one physical AIV directly corresponds to one peer,
-  constructs `HierarchicalCommSwizzle` and the common seven-parameter `CommBlock`, and calls `CommBlock` once per fusion round to transfer the complete peer window. UDMA is used within the same node and RDMA across nodes; the output of this card is written directly to Y by the AIC, and the corresponding AIV does not transfer it.
-- `CommBlock` internally splits the current window by `laneNum` data QPs; this operator no longer maintains the old lane-level
-  state machine. When slots need to be reclaimed, each AIV performs quiet on the UDMA data QPs of that round, and RDMA completion is confirmed by `CommBlock`.
-  After all local AIVs rendezvous, two AIVs per group send the same-slot flag. The last one or two rounds are confirmed by the tail Ready.
-- `TileHierarchicalReady` publishes the completion status only after all PUTs of this card complete, and no longer takes on remote READY/GET control.
-  The network completion notification reuses QP0 after the data QPs are quiet; AIV 0 exits only after waiting for the completion status of all sources.
-- TX is addressed by `[round % 2][peer]`, and the remote Y is located by source rank and absolute round.
-  Self and idle AIVs participate together in the slot reclamation synchronization of this card.
-- Communication instrumentation covers AIV submission, peer-level waiting, and the QP completion wait before slot reclamation.
+| Parameter | Direction | Shape | Type | Description |
+| --- | --- | --- | --- | --- |
+| `A` | Input | `[M, K]` | MXFP8 E4M3 / MXFP4 E2M1 / BF16 | A distinct row shard on each rank. |
+| `B` | Input | `[K, N]` | Same as A | Weights shared across ranks. |
+| `aScale` | Input | `[M, K/32]` | FP8 E8M0 | MX inputs only. Groups of 32 values along K in each row. |
+| `bScale` | Input | `[K/32, N]` | FP8 E8M0 | MX inputs only. Groups of 32 values along K in each column. |
+| `Y` | Output | `[RankSize × M, N/RankSize]` | BF16 | Source i writes the M rows of block i. |
 
-Reference: [PR #220](https://gitcode.com/cann/catccos/pull/220/diffs); the commit compared in this change is
-`2ab9a31e15cc8e32c7a44493e7fb9129f2bd4107`.
-That PR removed `tile_remote_copy_hierarchical.hpp`, moved the network transfer into `CommBlock`,
-and MTE tiles use `tile_remote_copy.hpp`. This operator uses only the common implementations provided by the PR and does not modify other operators.
+A, B and Y use row-major storage. Pad the number of MX scale groups to an even value. Store `aScale` as `[M, ceil(K/64), 2]` and `bScale` as `[ceil(K/64), N, 2]`. MXFP4 packs two values per byte.
 
-## Constraint Description
+## Constraints
 
-- `rankSize` (number of NPU cards): `2..32`; only multi-card AllToAll is supported, with at most two nodes. `rpn` must equal the compile-time
-  `CATCCOS_HIERARCHICAL_GROUP_SIZE`; even a single machine uses this domain partition (default `16`).
-- The launch requires the number of physical AIVs to be no less than `rankSize` and the number of AICs to be no more than 64; the host checks this before launching.
-- `N` must be divisible by `rankSize`. The MX format requires `N / rankSize` to be a multiple of 256, and BF16 requires it to be a multiple of 128.
-- `K` must be a multiple of `32` (MX quantization is grouped and aligned by `blockSize=32`).
-- Data format `fmt`: `0`=MXFP8, `1`=MXFP4, `2`=native BF16; the output is always BF16.
-- `lanes` (number of data QPs per peer): `1..4`. The completion notification reuses QP0 after all data QPs are quiet,
-  without occupying an extra control QP.
-- The communication round granularity is `H = M0 × QMMA_OPT_COMM_INTERVAL`, with at most 8192 rows. The two ends across machines verify the effective H.
-- The input `A_i` is `(M, K)` and differs across cards; the input `B` is `(K, N)` and is the same across cards (shared weight).
+- Use `RankSize` from 2 to 32 across at most two hosts. `rpn` must be between 1 and 16 and match the build-time group size, which defaults to 16. For multiple hosts, select consecutive device IDs starting at 0 on each node.
+- The host requires `1 ≤ AIC count ≤ 64` and `2 × AIC count ≥ RankSize` to assign one AIV per destination.
+- `M`, `K` and `N` must be positive integers. `K` must be a multiple of 32 and `N` divisible by `RankSize`. MX requires `w` to be a multiple of 256. BF16 requires `w` to be a multiple of 128.
+- Each peer uses `lanes` data queue pairs (QPs), ranging from 1 to 4. A round covers `H = M0 × QMMA_OPT_COMM_INTERVAL` rows, up to 8192. The per-queue window of `ceil(H/lanes) × w × 2` bytes must not exceed 256 MiB.
 
-## Usage
+## Two-rank example and pipeline
+
+On two NPUs with MXFP8, `M = 769`, `K = 256` and `N = 1024`, rank 0 takes the left 512 columns from each source and rank 1 takes the right 512. Both get Y of shape `[1538, 512]`. Setting `QMMA_OPT_COMM_INTERVAL=2` with `M0 = 128` gives up to 256 rows per round. Each of the first three rounds processes 256 rows. The last round handles only row 768. Send slots alternate in the order 0, 1, 0, 1.
+
+![QuantMatmul and AllToAll data flow by round on two NPUs](../../docs/en/images/quant_matmul_alltoall.svg)
+
+1. **Compute.** The AIC processes destinations on other hosts first, then peers on the same host and finally the local NPU. It writes remote column blocks to `TX[round % 2][peer]` and local blocks directly to Y without storing the full C. Each AIC publishes a completion flag per destination. Each flag occupies a dedicated 64 bytes and includes the epoch and absolute round number.
+2. **Send.** `HierarchicalCommSwizzle` assigns one AIV per destination. Each AIV waits only for its destination's AIC flags, then calls `CommBlock` to send the full window. The remote offset in Y depends on the source and absolute row number.
+3. **Reuse.** The kernel allocates only `min(2, ceil(M/H))` send slots. Before reuse, the AIV waits for UDMA completion on each queue. `CommBlock` waits for RDMA completion. All local AIVs synchronize, including idle AIVs and the one assigned to the local destination, then signal the AIC through `slotReleased`. Only then can the old slot be overwritten.
+4. **Finish.** `TileHierarchicalReady::Notify` confirms the remaining sends have completed and reuses QP0 to signal peers. AIV 0 calls `WaitAll` to wait for every source. The host runs `HierarchicalBarrier` before and after the fused kernel. Slot rotation requires only local synchronization.
+
+The [device configuration](ascend950_quant_matmul_alltoall_device.h) selects matrix multiplication and communication templates. The [host entry point](main.cpp) handles tiling, resource checks and launch. Communication timing covers AIV submission, per-destination waits and queue waits before reclamation.
+
+## Build, run and verify
 
 ### 1. Build the project
 
-Enter the sample directory and run the build script (load the CANN and Python environments first):
+Load CANN and Python, then enter the sample directory from the repository root. Choose one of the three build commands according to the hardware and group size. Even a single-host run needs an SHMEM SDK that matches the selected backend. The script checks the backend, SoC and submodule version in `version.info`.
 
 ```bash
 cd examples/ascend950_quant_matmul_alltoall
 
-# HNS_1825 machines
+# HNS_1825 host
 SHMEM_RDMA_BACKEND=HNS_1825 bash scripts/build.sh
 
-# XSCALE machines
+# XSCALE host
 SHMEM_RDMA_BACKEND=XSCALE bash scripts/build.sh
 
-# For 8+8 cross-machine deployment, the group size must be changed to 8 together with QMMA_RPN
+# For 8 NPUs per host on two hosts, set both group size and QMMA_RPN to 8
 SHMEM_RDMA_BACKEND=HNS_1825 bash scripts/build.sh \
   -DCATCCOS_HIERARCHICAL_GROUP_SIZE=8
 ```
 
-- `QMMA_BUILD_DIR` can specify another build directory, defaulting to `build/ascend950_quant_matmul_alltoall/`.
-- Build artifact: `build/ascend950_quant_matmul_alltoall/bin/ascend950_quant_matmul_alltoall`.
+- Set `QMMA_BUILD_DIR` to use a different build directory. The default is `build/ascend950_quant_matmul_alltoall/`.
+- The executable is `build/ascend950_quant_matmul_alltoall/bin/ascend950_quant_matmul_alltoall`.
 
-### 2. Run the single-machine sample
+### 2. Run on a single host
 
 ```bash
-# Single-machine 2-card MXFP8, default shapes (reads scripts/test_shapes.csv line by line)
+# MXFP8 on two NPUs with default shapes from scripts/test_shapes.csv
 bash scripts/run.sh 0,1
 
-# Specify fmt=2 (BF16) and a single group of shapes, and set the communication round granularity
+# The two-rank example above processes 256, 256, 256 and 1 rows in four rounds
+QMMA_M=769 QMMA_K=256 QMMA_N=1024 QMMA_OPT_COMM_INTERVAL=2 \
+  bash scripts/run.sh local 0,1 0
+
+# Select fmt=2 (BF16), one shape and a communication interval
 QMMA_M=256 QMMA_K=64 QMMA_N=1024 QMMA_OPT_COMM_INTERVAL=3 \
   bash scripts/run.sh local 0,1 2
 ```
 
-`run.sh` generates inputs and goldens in sequence, launches each rank, and compares outputs rank by rank; any failed step returns non-zero;
-the logs of each rank are written to `QMMA_DATA_DIR/logs/<run>/shape.../rank<N>.log` (also displayed in the terminal in real time).
+`run.sh` generates inputs and references from the `M,K,N` columns of [test_shapes.csv](scripts/test_shapes.csv), launches all ranks and checks them individually. Every executed case should show `precision PASS` and `[PASS]`. Check `skipped` in the summary for incompatible CSV rows. With `QMMA_SKIP_VERIFY=1`, the script only runs the operator. `[SKIP VERIFY]` means it skipped the accuracy check. Logs default to `QMMA_DATA_DIR/logs/<run>/shape.../rank<N>.log`.
 
-**Parameter description**:
+**Parameters**
 
 ```text
 run.sh [local] <device_list> [fmt] [slots] [lanes] [rpn] [world_size] [rank_start] [ip_port]
@@ -106,44 +93,49 @@ run.sh cross <node_id> <node0_ip> [local_device_start]
 
 | Parameter | Description | Default |
 | :-- | :-- | :-- |
-| `device_list` | Comma-separated list of NPU numbers participating in the run on this machine | Required |
+| `device_list` | Comma-separated list of participating local NPU IDs | Required |
 | `fmt` | `0`=MXFP8, `1`=MXFP4, `2`=BF16 | 0 |
-| `slots` | Legacy command-line compatibility field, ignored by the current implementation | 2 |
-| `lanes` | Number of data QPs per peer, ranging over `1..4`; the completion notification reuses QP0 | 1 |
-| `rpn` | Number of ranks per node (node-major addressing), which must match the compile-time group size | 16 |
-| `world_size` | Total number of ranks, which must be no less than 2 | Number of devices |
-| `rank_start` | Starting rank ID of this node | 0 |
-| `ip_port` | Cross-machine bootstrap address (not used on a single machine) | - |
+| `slots` | Legacy argument accepted for compatibility and ignored | 2 |
+| `lanes` | Data QPs per peer, in `1..4`. Completion signals reuse QP0 | 1 |
+| `rpn` | Ranks per node in node-major order. Must match the build-time group size | Build-time value (default 16) |
+| `world_size` | Total ranks, at least 2 | Device count |
+| `rank_start` | First rank ID on this node | 0 |
+| `ip_port` | SHMEM initialization address. For multiple hosts, use a reachable address for node 0 | `tcp://127.0.0.1:8788` |
 
-### 3. Environment Variables
+### 3. Environment variables
 
 | Environment variable | Description | Default |
 | :-- | :-- | :-- |
-| `QMMA_OPT_COMM_INTERVAL` | Rows per round are `M0 × interval`. For the BF16 N128 tier, `M0=256` and the range is `1..32`. For other tiers, `M0=128` and the range is `1..64` | `clamp(⌈M/256⌉, 1, 32)` |
-| `QMMA_M` / `QMMA_K` / `QMMA_N` | The three dimensions of a single group of shapes | Read from CSV |
+| `QMMA_OPT_COMM_INTERVAL` | Rows per round equal `M0 × interval`. BF16 N128 uses `M0=256` and intervals in `1..32`. Other configurations use `M0=128` and intervals in `1..64` | `clamp(⌈M/256⌉, 1, 32)` |
+| `QMMA_M` / `QMMA_K` / `QMMA_N` | Three dimensions of a single shape | Read from CSV |
 | `QMMA_TEST_SHAPES` | Custom shape CSV path | `scripts/test_shapes.csv` |
 | `QMMA_BUILD_DIR` | Build directory | `build/ascend950_quant_matmul_alltoall` |
-| `QMMA_DATA_DIR` | Root directory of data, caches, and logs | `out/qmma/functional` |
-| `QMMA_LOG_DIR` | Root directory of rank logs | `QMMA_DATA_DIR/logs` |
-| `QMMA_SHMEM_HEAP_MB` | Symmetric heap size (MiB, must be even); computed automatically by shape when not set | Auto |
+| `QMMA_DATA_DIR` | Root directory for data, cache and logs | `out/qmma/functional` |
+| `QMMA_LOG_DIR` | Root directory for rank logs | `QMMA_DATA_DIR/logs` |
+| `QMMA_SHMEM_HEAP_MB` | Symmetric heap size in MiB. Must be even. Calculated automatically by shape when unset | Automatic |
 
-### 4. Cross-Machine Run
+### 4. Run across hosts
 
-Both ends use the same build and the same shape/fmt/lane/round granularity, and execute respectively (`NODE0_IP` is the address of node 0).
-The default hierarchical group size of the build is 16, so the default cross-machine case is 16 ranks per node:
+Use the same build, matrix shapes, format, queue count and communication interval on both hosts. Set `NODE0_IP` to a reachable address for node 0 on both hosts.
+This example uses 16 NPUs per host. Replace `192.0.2.1` with the actual IP address of node 0 on both hosts and run the commands for the corresponding node.
 
 ```bash
-# Node 0 (16-card example)
+# Node 0 (16 NPUs)
 export NODE0_IP=192.0.2.1
 QMMA_RPN=16 QMMA_WORLD_SIZE=32 QMMA_LANES=2 QMMA_M=256 QMMA_N=8192 QMMA_K=64 \
   bash scripts/run.sh cross 0 "$NODE0_IP"
 
 # Node 1
+export NODE0_IP=192.0.2.1
 QMMA_RPN=16 QMMA_WORLD_SIZE=32 QMMA_LANES=2 QMMA_M=256 QMMA_N=8192 QMMA_K=64 \
   bash scripts/run.sh cross 1 "$NODE0_IP"
 ```
 
-- Positional parameters: `run.sh cross <node_id> <node0_ip>`;
-- `QMMA_RPN` is the number of ranks per node and must equal `CATCCOS_HIERARCHICAL_GROUP_SIZE`; `QMMA_WORLD_SIZE`
-  is the total number of ranks, and `QMMA_LANES` is the number of data QPs;
-- Results are written to `out/qmma/cross_node_P<P>/node<node_id>/`.
+- In `run.sh cross <node_id> <node0_ip> [local_device_start]`, `node_id` is 0 or 1. The only supported `local_device_start` is 0.
+- `QMMA_RPN` is the number of ranks per node and must equal `CATCCOS_HIERARCHICAL_GROUP_SIZE`. `QMMA_WORLD_SIZE`
+  is the total number of ranks. `QMMA_LANES` sets the data QP count. `QMMA_FMT` selects the format and defaults to 0.
+- Results go to `out/qmma/cross_node_P<RankSize>/node<node_id>/`.
+
+## Related documentation
+
+[Operator overview](../../docs/en/operators.md) · [`ascend950_quant_matmul_alltoall.hpp` template](../../docs/en/api/dgemm/kernel/ascend950_quant_matmul_alltoall.md) · [`ascend950_hierarchical_barrier.hpp` template](../../docs/en/api/comm/kernel/ascend950_hierarchical_barrier.md) · [Two-rank pipeline diagram](../../docs/en/design/pipeline.md)

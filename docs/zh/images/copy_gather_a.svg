@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="296" viewBox="0 0 1040 296" role="img" aria-labelledby="title description">
+<title id="title">BlockSchedulerCopyGatherA   /   先列，再行，最后换卡</title>
+<desc id="description">两张卡各有 2 行块、4 列块。格内数字为任务号，卡 0 的最后一块为 7，卡 1 的第一块为 8。</desc>
+<g font-family="HarmonyOS Sans SC, sans-serif">
+<rect x="0" y="0" width="1040" height="296" rx="12" fill="#F8FAFD"/>
+<text x="26" y="38" font-size="23" fill="#172F4D" font-weight="700" text-anchor="start">BlockSchedulerCopyGatherA   /   先列，再行，最后换卡</text>
+<text x="26" y="67" font-size="16" fill="#486480" font-weight="400" text-anchor="start">两张卡各有 2 行块、4 列块。格内数字为任务号，卡 0 的最后一块为 7，卡 1 的第一块为 8。</text>
+<text x="253" y="115" font-size="18" fill="#172F4D" font-weight="700" text-anchor="middle">来源卡 0</text>
+<rect x="51" y="134" width="98" height="59" rx="5" fill="#DBEDFF"/>
+<text x="100.0" y="169.96" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">0</text>
+<rect x="154" y="134" width="98" height="59" rx="5" fill="#DBEDFF"/>
+<text x="203.0" y="169.96" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">1</text>
+<rect x="257" y="134" width="98" height="59" rx="5" fill="#DBEDFF"/>
+<text x="306.0" y="169.96" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">2</text>
+<rect x="360" y="134" width="98" height="59" rx="5" fill="#DBEDFF"/>
+<text x="409.0" y="169.96" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">3</text>
+<rect x="51" y="198" width="98" height="59" rx="5" fill="#DBEDFF"/>
+<text x="100.0" y="233.96" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">4</text>
+<rect x="154" y="198" width="98" height="59" rx="5" fill="#DBEDFF"/>
+<text x="203.0" y="233.96" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">5</text>
+<rect x="257" y="198" width="98" height="59" rx="5" fill="#DBEDFF"/>
+<text x="306.0" y="233.96" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">6</text>
+<rect x="360" y="198" width="98" height="59" rx="5" fill="#DBEDFF"/>
+<text x="409.0" y="233.96" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">7</text>
+<text x="764" y="115" font-size="18" fill="#172F4D" font-weight="700" text-anchor="middle">来源卡 1</text>
+<rect x="562" y="134" width="98" height="59" rx="5" fill="#D4F5EB"/>
+<text x="611.0" y="169.96" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">8</text>
+<rect x="665" y="134" width="98" height="59" rx="5" fill="#D4F5EB"/>
+<text x="714.0" y="169.96" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">9</text>
+<rect x="768" y="134" width="98" height="59" rx="5" fill="#D4F5EB"/>
+<text x="817.0" y="169.96" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">10</text>
+<rect x="871" y="134" width="98" height="59" rx="5" fill="#D4F5EB"/>
+<text x="920.0" y="169.96" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">11</text>
+<rect x="562" y="198" width="98" height="59" rx="5" fill="#D4F5EB"/>
+<text x="611.0" y="233.96" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">12</text>
+<rect x="665" y="198" width="98" height="59" rx="5" fill="#D4F5EB"/>
+<text x="714.0" y="233.96" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">13</text>
+<rect x="768" y="198" width="98" height="59" rx="5" fill="#D4F5EB"/>
+<text x="817.0" y="233.96" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">14</text>
+<rect x="871" y="198" width="98" height="59" rx="5" fill="#D4F5EB"/>
+<text x="920.0" y="233.96" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">15</text>
+</g>
+</svg>

@@ -1,121 +1,67 @@
-# CATCCOS
+<h1 align="center">CATCCOS</h1>
 
-[简体中文](README.md)
+<p align="center">
+  <a href="README.md"><strong>中文</strong></a> |
+  <a href="README_en.md"><strong>English</strong></a>
+</p>
 
-CATCCOS (**CA**NN **T**emplates for **C**ompute-**C**ommunication **O**verlap **S**ubroutines) provides C++ templates and a Python DSL for Ascend NPUs. Combine matrix operations and inter-device communication in a single kernel so that one block can transfer while another is being computed.
+<p align="center">
+  <a href="docs/README_en.md"><strong>Documentation</strong></a> |
+  <a href="docs/en/operators.md"><strong>Operators</strong></a> |
+  <a href="docs/en/api/README.md"><strong>C++ API</strong></a> |
+  <a href="docs/en/FAQ.md"><strong>FAQ</strong></a>
+</p>
 
-[Documentation](docs/README_en.md) · [C++ quick start](docs/en/quickstart.md) · [Python DSL quick start](docs/en/dsl/quickstart.md) · [DSL examples](python/tla_dist_dsl/README_en.md)
+## 📌 Introduction
 
-## 🧩 Layered Template Design
+CATCCOS (**CA**NN **T**emplates for **C**ompute-**C**ommunication **O**verlap **S**ubroutines) is a library for overlapping computation and communication across Ascend NPUs. In [AllGather + MatMul](examples/allgather_matmul/README_en.md), each NPU starts multiplying its local matrices while receiving data from its peers. As each block arrives, the NPU can process it while the next block is in transit.
 
-![api_level](docs/en/images/api_level.drawio.svg)
+**C++ templates** follow the [CATLASS](https://gitcode.com/cann/catlass) [layered design](docs/en/design/README.md). The [Device layer](docs/en/api/dgemm/device/device_dgemm.md) launches the operator from the host. The Kernel schedules rounds of computation and communication. The Block layer assigns matrix blocks and transfers to cores. The Tile layer performs the operations within each block. You can reuse the matrix multiplication templates and change the [scheduling strategy](docs/en/design/swizzle.md) or [transport](docs/en/design/transport.md).
 
-[Layered APIs](docs/en/api/api.md) · [Operators](docs/en/operators.md) · [Communication scheduling](docs/en/comm_swizzle/comm_swizzle_algorithm.md)
+<p align="center">
+  <img src="docs/images/allgather_matmul_layers_en.svg" alt="AllGather + MatMul templates for matrix multiplication on AIC and data transfer on AIV" width="100%">
+</p>
+
+## ⚡️ Quick Start
+
+Start with **MatMul + ReduceScatter** on two NPUs. Each NPU computes a local matrix product. The two NPUs add the products element by element and split the sum by row. Rank 0 keeps the top half and rank 1 keeps the bottom half.
+
+- [Run the example](docs/en/quickstart.md) — Choose [Atlas A2/A3](examples/matmul_reduce_scatter/README_en.md) or [Ascend 950](examples/ascend950_matmul_reduce_scatter/README_en.md). Run `build.sh` and `run.sh` and check for `PASS` on each test case.
+- [Develop an operator](docs/en/operators/implementation_patterns.md) — Assemble compute and communication templates and schedule work across cores.
+- [Double buffering](docs/en/design/pipeline.md) — Use the two-rank examples to trace the input and output regions of each round and see when buffers can be reused.
 
 ## 📁 Directory Structure
 
 ```text
 catccos
-├── 3rdparty    # Dependencies including CATLASS and SHMEM
-├── docs        # Documentation (index: docs/README_en.md, operators: docs/en/operators.md)
-├── examples    # Kernel usage samples
-├── include     # Template header files
-├── pre-commit  # Configuration files for CI code checks and automatic formatting
-├── python      # TLA Dist DSL, fusion examples and tests
-├── tests       # Unit tests and dynamic tiling tests
-├── tools       # AscendTimer instrumentation and timing tool
-└── utils       # Common helper code such as operator registration, logging, and shared memory
+├── 3rdparty                # CATLASS and SHMEM submodules
+├── docs                    # Guides, design notes, and API references
+├── examples                # C++ examples, build scripts, and result checks
+├── include/catccos         # C++ template headers
+│   ├── comm                # Communication scheduling, transfers, and synchronization
+│   ├── dgemm               # Distributed matrix multiplication and fused kernels
+│   └── epilogue            # Quantization, dequantization, and activation
+├── pre-commit              # Code checks and formatting rules
+├── tests                   # C++ unit tests and dynamic tiling tests
+├── tools                   # AscendTimer utilities
+└── utils                   # Operator registration, logging, and memory management
 ```
 
-## 💻 Requirements for C++ Examples
+## 💻 Hardware and Software Requirements
 
-See the [DSL build guide](docs/en/dsl/build.md) for the Python toolchain and hardware requirements.
+Use a [CANN-compatible Linux distribution](https://www.hiascend.com/hardware/compatibility) on `aarch64` or `x86_64`. Install the drivers, firmware, and [CANN toolkit](https://www.hiascend.com/en/cann/download) for your device.
 
-- Hardware platforms:
-  - **CPU**: `aarch64`/`x86_64`
-  - **NPU**: Atlas A2 products, Atlas A3 products, and Ascend 950PR&950DT products
-  - For the specific hardware support scope of each operator, see the "Hardware Platform" column in [Operator Overview](docs/en/operators.md).
+| Ascend products | CANN for C++ templates |
+| --- | --- |
+| Atlas A2 / A3 | 8.5.0 or later |
+| Ascend 950PR&950DT series products | 9.0.0 or later, 9.1.0 or later for SHMEM UDMA |
 
-  When installing CANN, refer to [CANN Quick Installation](https://www.hiascend.com/cann/download?versionId=794&ids=d803%2Ch0501%2Ch0601%2Ch0703&currentTab=1), download the required software package by version, product series, CPU architecture, and operating system, and run the installation command provided on the page. If you are not sure about the product series, click “我不知道硬件信息” (I do not know the hardware information) on the page and follow the prompts to confirm.
+These requirements follow the pinned [CATLASS](https://gitcode.com/cann/catlass/blob/3c6444de040dfbbf0c46a60b2aefd64dd4530ad6/README_en.md) and [SHMEM](https://gitcode.com/cann/shmem/blob/7719d8845c83cf240c28ee243b7a33c5716deee6/docs/quickstart_en.md) versions. SHMEM UDMA on Ascend 950 also requires HDK 25.5.6 or later. SIMT UDMA requires CANN 9.2.0 or later. SHMEM UDMA (CANN 9.1.0+ and HDK 25.5.6+) is used by C++ examples that initiate UDMA transfers through SHMEM. Running PyTorch extensions or generating and checking ACLNN reference results with `torch_npu` also requires the `cann-ops` package for the target hardware. See the [operator list](docs/en/operators.md) for supported devices, transports, and data types.
 
-- Software versions:
-  - `gcc >= 7.5, < 13` (tested with `7.5`, `8.3`, `9.3`, and `11.4`; version 9.3 or later is recommended.)
-  - When building samples with the default Unix Makefiles generator, `CMake >= 3.20` is required (the kernel build rules use `DEPFILE`).
-  - `python >= 3.10, < 3.13` (the NumPy and SciPy versions currently constrained by `requirements.txt` do not support Python 3.13.)
+| Dependency | Version |
+| --- | --- |
+| GCC | 7.5 ≤ GCC < 13 |
+| CMake | 3.20 or later |
+| Python | 3.10–3.12 for generating test data and checking results. See [requirements.txt](requirements.txt). |
 
-- CANN versions:
-
-| CANN package type | Version requirement      | How to obtain                                                                                          |
-| ----------------- | ------------------------ | ------------------------------------------------------------------------------------------------------ |
-| Community edition | 8.5.0.alpha002 and later | [Community CANN package download](https://www.hiascend.com/developer/download/community/result?cann=8.5.0.alpha002) |
-| Commercial edition| 8.5.0 and later          | Contact the corresponding Support/SupportE                                                            |
-
-- Install the CANN development kit package:
-```bash
-chmod +x Ascend-cann-toolkit_<version>_linux-<arch>.run
-./Ascend-cann-toolkit_<version>_linux-<arch>.run --install
-```
-
-If CANN is installed through conda, the toolchain directory layout may differ from that of a `.run` installation: `bisheng` may be located in
-`$ASCEND_HOME_PATH/compiler/ccec_compiler/bin/bisheng` instead of
-`$ASCEND_HOME_PATH/tools/bisheng_compiler/bin/bisheng`. The CMake scripts of CATCCOS probe both paths. If they still cannot be found, pass `-DCCEC=/path/to/bisheng` explicitly during CMake configuration.
-
-## 🚀 C++ Quick Start
-
-The following steps run `matmul_allreduce` on two devices.
-
-1. Install Python dependencies
-
-  Run the following command in the root directory of CATCCOS:
-
-  ```bash
-  python3 -m pip install -r requirements.txt
-  ```
-
-2. Configure environment variables (optional)
-
-  ```bash
-  # Configures the CANN-, SHMEM-, and CATLASS-related environment variables in one place (uses the SHMEM build configuration for Atlas A2 products by default)
-  source ./examples/utils/setup.sh
-
-  # Operators for Ascend 950PR&950DT products require an explicit SoC type (takes effect when SHMEM is compiled for the first time)
-  source ./examples/utils/setup.sh -soc_type Ascend950
-  ```
-
-Note:
-- When configuring environment variables, if CANN is not installed in the default path, set the `ASCEND_HOME_PATH` environment variable first.
-- If installing CANN through conda upgrades the default `python3` to 3.13 or later, create and activate a Python 3.10 to 3.12 environment before running `python3 -m pip install -r requirements.txt`.
-- On aarch64, `bisheng` (clang 15.x) may automatically select the highest-version GCC backend in the system instead of following `update-alternatives`. If the system has GCC 14, install the matching standard library development package as well, for example `sudo apt install libstdc++-14-dev`. Otherwise, standard C++ header missing errors such as `fatal error: cstdint file not found` may occur when SHMEM is built for the first time.
-- On some aarch64 glibc versions, `bisheng` may trigger clang-related NEON/SVE vector declaration compatibility issues in `/usr/include/aarch64-linux-gnu/bits/math-vector.h`. It is recommended that you use the OS/glibc environment that comes with CANN or has been verified first. If the local development environment cannot be adjusted for the moment, place a local `bits/math-vector.h` compatibility stub ahead of the compilation include path as a temporary workaround. Remove the workaround before moving to the production environment.
-- If you use the build scripts under `examples`, skip this step (the `build.sh` of each operator automatically sources it and passes the required parameters).
-- The build options of `setup.sh` take effect only when SHMEM is built for the **first** time (`3rdparty/shmem/install` does not exist). To switch the device model, delete this directory and run the script again, for example:
-  ```bash
-  rm -rf 3rdparty/shmem/install
-  source ./examples/utils/setup.sh -soc_type Ascend950
-  ```
-
-3. Build the operator sample
-Enter the operator directory under examples and run the build script to build the kernel code in examples.
-
-```bash
-cd examples/matmul_allreduce
-bash scripts/build.sh
-```
-
-4. Run the operator sample
-Run the run script in the sample directory to execute the operator sample program.
-
-```bash
-# bash scripts/run.sh <device_list>
-# device_list is the list of device IDs to use. For example, the following command runs the task on two devices.
-bash scripts/run.sh 0,1
-```
-
-The following output indicates that the operator runs successfully and the accuracy comparison passes.
-```bash
-error num: 0
-PASS
-```
-
-## 🛠 Code Check
-For code check, refer to [pre-commit-guide.md](./docs/en/pre-commit-guide.md).
+[Build and runtime FAQ](docs/en/FAQ.md) · [Pre-commit checks](docs/en/pre-commit-guide.md)

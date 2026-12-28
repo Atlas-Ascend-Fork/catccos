@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="564" viewBox="0 0 1040 564" role="img" aria-labelledby="title description">
+<title id="title">QuantMatmul + AllToAll   /   Send columns and join rows by source</title>
+<desc id="description">Aᵢ [769, 256] × B [256, 1024]. Each rank computes its own 769 rows. Blue marks rank 0 and green marks rank 1.</desc>
+<g font-family="HarmonyOS Sans SC, sans-serif">
+<rect x="0" y="0" width="1040" height="564" rx="12" fill="#F8FAFD"/>
+<text x="26" y="38" font-size="23" fill="#172F4D" font-weight="700" text-anchor="start">QuantMatmul + AllToAll   /   Send columns and join rows by source</text>
+<text x="26" y="67" font-size="16" fill="#486480" font-weight="400" text-anchor="start">Aᵢ [769, 256] × B [256, 1024]. Each rank computes its own 769 rows. Blue marks rank 0 and green marks rank 1.</text>
+<text x="89" y="111" font-size="17" fill="#172F4D" font-weight="700" text-anchor="middle">Rows of Aᵢ</text>
+<text x="268" y="111" font-size="17" fill="#172F4D" font-weight="700" text-anchor="middle">AIC compute</text>
+<text x="465" y="111" font-size="17" fill="#172F4D" font-weight="700" text-anchor="middle">Output columns</text>
+<text x="714" y="111" font-size="17" fill="#172F4D" font-weight="700" text-anchor="middle">Y₀ on rank 0</text>
+<text x="920" y="111" font-size="17" fill="#172F4D" font-weight="700" text-anchor="middle">Y₁ on rank 1</text>
+<text x="88" y="138" font-size="14" fill="#486480" font-weight="500" text-anchor="middle">4 rounds per rank</text>
+<text x="267" y="138" font-size="14" fill="#486480" font-weight="500" text-anchor="middle">Left half  |  Right half</text>
+<text x="466" y="138" font-size="14" fill="#486480" font-weight="500" text-anchor="middle">Local write · Remote PUT</text>
+<text x="715" y="138" font-size="15" fill="#486480" font-weight="500" text-anchor="middle">Columns [0, 512)</text>
+<text x="920" y="138" font-size="15" fill="#486480" font-weight="500" text-anchor="middle">Columns [512, 1024)</text>
+<rect x="24" y="152" width="133" height="35" rx="5" fill="#DBEDFF"/>
+<text x="90.5" y="174.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[0, 256)</text>
+<rect x="178" y="152" width="89" height="35" rx="5" fill="#DBEDFF"/>
+<text x="222.5" y="174.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">0 → 0</text>
+<rect x="617" y="152" width="190" height="35" rx="5" fill="#DBEDFF"/>
+<text x="712.0" y="174.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[0, 256)</text>
+<rect x="271" y="152" width="89" height="35" rx="5" fill="#DBEDFF"/>
+<text x="315.5" y="174.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">0 → 1</text>
+<rect x="822" y="152" width="190" height="35" rx="5" fill="#DBEDFF"/>
+<text x="917.0" y="174.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[0, 256)</text>
+<rect x="378" y="152" width="179" height="35" rx="5" fill="#EFF4FA"/>
+<text x="467.5" y="174.94" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">Direct  |  Slot 0</text>
+<path d="M569 169h35m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="24" y="191" width="133" height="35" rx="5" fill="#DBEDFF"/>
+<text x="90.5" y="213.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[256, 512)</text>
+<rect x="178" y="191" width="89" height="35" rx="5" fill="#DBEDFF"/>
+<text x="222.5" y="213.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">0 → 0</text>
+<rect x="617" y="191" width="190" height="35" rx="5" fill="#DBEDFF"/>
+<text x="712.0" y="213.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[256, 512)</text>
+<rect x="271" y="191" width="89" height="35" rx="5" fill="#DBEDFF"/>
+<text x="315.5" y="213.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">0 → 1</text>
+<rect x="822" y="191" width="190" height="35" rx="5" fill="#DBEDFF"/>
+<text x="917.0" y="213.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[256, 512)</text>
+<rect x="378" y="191" width="179" height="35" rx="5" fill="#EFF4FA"/>
+<text x="467.5" y="213.94" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">Direct  |  Slot 1</text>
+<path d="M569 208h35m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="24" y="230" width="133" height="35" rx="5" fill="#DBEDFF"/>
+<text x="90.5" y="252.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[512, 768)</text>
+<rect x="178" y="230" width="89" height="35" rx="5" fill="#DBEDFF"/>
+<text x="222.5" y="252.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">0 → 0</text>
+<rect x="617" y="230" width="190" height="35" rx="5" fill="#DBEDFF"/>
+<text x="712.0" y="252.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[512, 768)</text>
+<rect x="271" y="230" width="89" height="35" rx="5" fill="#DBEDFF"/>
+<text x="315.5" y="252.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">0 → 1</text>
+<rect x="822" y="230" width="190" height="35" rx="5" fill="#DBEDFF"/>
+<text x="917.0" y="252.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[512, 768)</text>
+<rect x="378" y="230" width="179" height="35" rx="5" fill="#EFF4FA"/>
+<text x="467.5" y="252.94" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">Direct  |  Slot 0</text>
+<path d="M569 247h35m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="24" y="269" width="133" height="35" rx="5" fill="#DBEDFF"/>
+<text x="90.5" y="291.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[768, 769)</text>
+<rect x="178" y="269" width="89" height="35" rx="5" fill="#DBEDFF"/>
+<text x="222.5" y="291.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">0 → 0</text>
+<rect x="617" y="269" width="190" height="35" rx="5" fill="#DBEDFF"/>
+<text x="712.0" y="291.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[768, 769)</text>
+<rect x="271" y="269" width="89" height="35" rx="5" fill="#DBEDFF"/>
+<text x="315.5" y="291.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">0 → 1</text>
+<rect x="822" y="269" width="190" height="35" rx="5" fill="#DBEDFF"/>
+<text x="917.0" y="291.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[768, 769)</text>
+<rect x="378" y="269" width="179" height="35" rx="5" fill="#EFF4FA"/>
+<text x="467.5" y="291.94" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">Direct  |  Slot 1</text>
+<path d="M569 286h35m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="24" y="323" width="133" height="35" rx="5" fill="#D4F5EB"/>
+<text x="90.5" y="345.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[0, 256)</text>
+<rect x="178" y="323" width="89" height="35" rx="5" fill="#D4F5EB"/>
+<text x="222.5" y="345.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">1 → 0</text>
+<rect x="617" y="323" width="190" height="35" rx="5" fill="#D4F5EB"/>
+<text x="712.0" y="345.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[769, 1025)</text>
+<rect x="271" y="323" width="89" height="35" rx="5" fill="#D4F5EB"/>
+<text x="315.5" y="345.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">1 → 1</text>
+<rect x="822" y="323" width="190" height="35" rx="5" fill="#D4F5EB"/>
+<text x="917.0" y="345.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[769, 1025)</text>
+<rect x="378" y="323" width="179" height="35" rx="5" fill="#EFF4FA"/>
+<text x="467.5" y="345.94" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">Slot 0  |  Direct</text>
+<path d="M569 340h35m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="24" y="362" width="133" height="35" rx="5" fill="#D4F5EB"/>
+<text x="90.5" y="384.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[256, 512)</text>
+<rect x="178" y="362" width="89" height="35" rx="5" fill="#D4F5EB"/>
+<text x="222.5" y="384.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">1 → 0</text>
+<rect x="617" y="362" width="190" height="35" rx="5" fill="#D4F5EB"/>
+<text x="712.0" y="384.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[1025, 1281)</text>
+<rect x="271" y="362" width="89" height="35" rx="5" fill="#D4F5EB"/>
+<text x="315.5" y="384.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">1 → 1</text>
+<rect x="822" y="362" width="190" height="35" rx="5" fill="#D4F5EB"/>
+<text x="917.0" y="384.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[1025, 1281)</text>
+<rect x="378" y="362" width="179" height="35" rx="5" fill="#EFF4FA"/>
+<text x="467.5" y="384.94" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">Slot 1  |  Direct</text>
+<path d="M569 379h35m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="24" y="401" width="133" height="35" rx="5" fill="#D4F5EB"/>
+<text x="90.5" y="423.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[512, 768)</text>
+<rect x="178" y="401" width="89" height="35" rx="5" fill="#D4F5EB"/>
+<text x="222.5" y="423.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">1 → 0</text>
+<rect x="617" y="401" width="190" height="35" rx="5" fill="#D4F5EB"/>
+<text x="712.0" y="423.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[1281, 1537)</text>
+<rect x="271" y="401" width="89" height="35" rx="5" fill="#D4F5EB"/>
+<text x="315.5" y="423.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">1 → 1</text>
+<rect x="822" y="401" width="190" height="35" rx="5" fill="#D4F5EB"/>
+<text x="917.0" y="423.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[1281, 1537)</text>
+<rect x="378" y="401" width="179" height="35" rx="5" fill="#EFF4FA"/>
+<text x="467.5" y="423.94" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">Slot 0  |  Direct</text>
+<path d="M569 418h35m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="24" y="440" width="133" height="35" rx="5" fill="#D4F5EB"/>
+<text x="90.5" y="462.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[768, 769)</text>
+<rect x="178" y="440" width="89" height="35" rx="5" fill="#D4F5EB"/>
+<text x="222.5" y="462.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">1 → 0</text>
+<rect x="617" y="440" width="190" height="35" rx="5" fill="#D4F5EB"/>
+<text x="712.0" y="462.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[1537, 1538)</text>
+<rect x="271" y="440" width="89" height="35" rx="5" fill="#D4F5EB"/>
+<text x="315.5" y="462.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">1 → 1</text>
+<rect x="822" y="440" width="190" height="35" rx="5" fill="#D4F5EB"/>
+<text x="917.0" y="462.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[1537, 1538)</text>
+<rect x="378" y="440" width="179" height="35" rx="5" fill="#EFF4FA"/>
+<text x="467.5" y="462.94" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">Slot 1  |  Direct</text>
+<path d="M569 457h35m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<text x="26" y="516" font-size="16" fill="#172F4D" font-weight="600" text-anchor="start">In round 2, rank 1 multiplies A₁ [512, 768) by B and sends the first 512 columns via slot 0 to Y₀ [1281, 1537) on rank 0.</text>
+<text x="26" y="543" font-size="16" fill="#486480" font-weight="400" text-anchor="start">Round 3 has one row left. Each rank receives a [1538, 512] matrix with rows ordered by source rank.</text>
+</g>
+</svg>

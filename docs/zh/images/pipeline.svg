@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="354" viewBox="0 0 1040 354" role="img" aria-labelledby="title description">
+<title id="title">双缓冲流水   /   同一槽先写后读，隔一轮复用</title>
+<desc id="description">以 QuantMatmul + AllToAll 为例。每一列表示一段可能重叠的工作，不代表相同耗时。</desc>
+<g font-family="HarmonyOS Sans SC, sans-serif">
+<rect x="0" y="0" width="1040" height="354" rx="12" fill="#F8FAFD"/>
+<text x="26" y="38" font-size="23" fill="#172F4D" font-weight="700" text-anchor="start">双缓冲流水   /   同一槽先写后读，隔一轮复用</text>
+<text x="26" y="67" font-size="16" fill="#486480" font-weight="400" text-anchor="start">以 QuantMatmul + AllToAll 为例。每一列表示一段可能重叠的工作，不代表相同耗时。</text>
+<text x="220" y="113" font-size="17" fill="#486480" font-weight="550" text-anchor="middle">启动</text>
+<text x="396" y="113" font-size="17" fill="#486480" font-weight="550" text-anchor="middle">重叠</text>
+<text x="572" y="113" font-size="17" fill="#486480" font-weight="550" text-anchor="middle">重叠</text>
+<text x="748" y="113" font-size="17" fill="#486480" font-weight="550" text-anchor="middle">重叠</text>
+<text x="924" y="113" font-size="17" fill="#486480" font-weight="550" text-anchor="middle">收尾</text>
+<text x="75" y="166" font-size="18" fill="#172F4D" font-weight="700" text-anchor="middle">AIC 计算</text>
+<rect x="136" y="131" width="167" height="56" rx="5" fill="#DBEDFF"/>
+<text x="219.5" y="164.44" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">第 0 轮  ·  槽 0</text>
+<rect x="312" y="131" width="167" height="56" rx="5" fill="#D4F5EB"/>
+<text x="395.5" y="164.44" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">第 1 轮  ·  槽 1</text>
+<rect x="488" y="131" width="167" height="56" rx="5" fill="#DBEDFF"/>
+<text x="571.5" y="164.44" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">第 2 轮  ·  槽 0</text>
+<rect x="664" y="131" width="167" height="56" rx="5" fill="#D4F5EB"/>
+<text x="747.5" y="164.44" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">第 3 轮  ·  槽 1</text>
+<rect x="840" y="131" width="167" height="56" rx="5" fill="#EFF4FA"/>
+<text x="923.5" y="164.44" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">—</text>
+<text x="75" y="234" font-size="18" fill="#172F4D" font-weight="700" text-anchor="middle">AIV 发送</text>
+<rect x="136" y="199" width="167" height="56" rx="5" fill="#EFF4FA"/>
+<text x="219.5" y="232.44" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">—</text>
+<rect x="312" y="199" width="167" height="56" rx="5" fill="#DBEDFF"/>
+<text x="395.5" y="232.44" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">第 0 轮  ·  槽 0</text>
+<rect x="488" y="199" width="167" height="56" rx="5" fill="#D4F5EB"/>
+<text x="571.5" y="232.44" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">第 1 轮  ·  槽 1</text>
+<rect x="664" y="199" width="167" height="56" rx="5" fill="#DBEDFF"/>
+<text x="747.5" y="232.44" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">第 2 轮  ·  槽 0</text>
+<rect x="840" y="199" width="167" height="56" rx="5" fill="#D4F5EB"/>
+<text x="923.5" y="232.44" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">第 3 轮  ·  槽 1</text>
+<text x="28" y="298" font-size="17" fill="#172F4D" font-weight="550" text-anchor="start">开始发送   AIC 写完当前目标卡的分片并发布进度，AIV 确认就绪后发起搬运。</text>
+<text x="28" y="329" font-size="17" fill="#172F4D" font-weight="550" text-anchor="start">复用槽 0    第 0 轮发送不再读取槽 0，参与核会合并释放该槽。第 2 轮才可覆盖它。</text>
+</g>
+</svg>

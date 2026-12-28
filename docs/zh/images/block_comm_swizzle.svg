@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="381" viewBox="0 0 1040 381" role="img" aria-labelledby="title description">
+<title id="title">BlockCommSwizzle   /   调度方向与目标卡</title>
+<desc id="description">每张卡 2 行块 × 2 列块。分核为 [2, 2]。按数字 0 至 15 遍历，颜色区分不同的数据块。</desc>
+<g font-family="HarmonyOS Sans SC, sans-serif">
+<rect x="0" y="0" width="1040" height="381" rx="12" fill="#F8FAFD"/>
+<text x="26" y="38" font-size="23" fill="#172F4D" font-weight="700" text-anchor="start">BlockCommSwizzle   /   调度方向与目标卡</text>
+<text x="26" y="67" font-size="16" fill="#486480" font-weight="400" text-anchor="start">每张卡 2 行块 × 2 列块。分核为 [2, 2]。按数字 0 至 15 遍历，颜色区分不同的数据块。</text>
+<text x="277" y="112" font-size="18" fill="#172F4D" font-weight="700" text-anchor="middle">方向 0   ·   先切换数据块</text>
+<text x="131" y="146" font-size="16" fill="#486480" font-weight="500" text-anchor="middle">卡 0</text>
+<text x="226" y="146" font-size="16" fill="#486480" font-weight="500" text-anchor="middle">卡 1</text>
+<text x="321" y="146" font-size="16" fill="#486480" font-weight="500" text-anchor="middle">卡 2</text>
+<text x="416" y="146" font-size="16" fill="#486480" font-weight="500" text-anchor="middle">卡 3</text>
+<text x="49" y="191" font-size="15" fill="#486480" font-weight="500" text-anchor="middle">块 0</text>
+<rect x="85" y="163" width="90" height="43" rx="5" fill="#DBEDFF"/>
+<text x="130.0" y="190.62" font-size="18" fill="#104F99" font-weight="600" text-anchor="middle">0</text>
+<rect x="180" y="163" width="90" height="43" rx="5" fill="#DBEDFF"/>
+<text x="225.0" y="190.62" font-size="18" fill="#104F99" font-weight="600" text-anchor="middle">4</text>
+<rect x="275" y="163" width="90" height="43" rx="5" fill="#DBEDFF"/>
+<text x="320.0" y="190.62" font-size="18" fill="#104F99" font-weight="600" text-anchor="middle">2</text>
+<rect x="370" y="163" width="90" height="43" rx="5" fill="#DBEDFF"/>
+<text x="415.0" y="190.62" font-size="18" fill="#104F99" font-weight="600" text-anchor="middle">6</text>
+<text x="49" y="238" font-size="15" fill="#486480" font-weight="500" text-anchor="middle">块 1</text>
+<rect x="85" y="210" width="90" height="43" rx="5" fill="#D4F5EB"/>
+<text x="130.0" y="237.62" font-size="18" fill="#096452" font-weight="600" text-anchor="middle">7</text>
+<rect x="180" y="210" width="90" height="43" rx="5" fill="#D4F5EB"/>
+<text x="225.0" y="237.62" font-size="18" fill="#096452" font-weight="600" text-anchor="middle">1</text>
+<rect x="275" y="210" width="90" height="43" rx="5" fill="#D4F5EB"/>
+<text x="320.0" y="237.62" font-size="18" fill="#096452" font-weight="600" text-anchor="middle">5</text>
+<rect x="370" y="210" width="90" height="43" rx="5" fill="#D4F5EB"/>
+<text x="415.0" y="237.62" font-size="18" fill="#096452" font-weight="600" text-anchor="middle">3</text>
+<text x="49" y="285" font-size="15" fill="#486480" font-weight="500" text-anchor="middle">块 2</text>
+<rect x="85" y="257" width="90" height="43" rx="5" fill="#FFECCB"/>
+<text x="130.0" y="284.62" font-size="18" fill="#924809" font-weight="600" text-anchor="middle">10</text>
+<rect x="180" y="257" width="90" height="43" rx="5" fill="#FFECCB"/>
+<text x="225.0" y="284.62" font-size="18" fill="#924809" font-weight="600" text-anchor="middle">14</text>
+<rect x="275" y="257" width="90" height="43" rx="5" fill="#FFECCB"/>
+<text x="320.0" y="284.62" font-size="18" fill="#924809" font-weight="600" text-anchor="middle">8</text>
+<rect x="370" y="257" width="90" height="43" rx="5" fill="#FFECCB"/>
+<text x="415.0" y="284.62" font-size="18" fill="#924809" font-weight="600" text-anchor="middle">12</text>
+<text x="49" y="332" font-size="15" fill="#486480" font-weight="500" text-anchor="middle">块 3</text>
+<rect x="85" y="304" width="90" height="43" rx="5" fill="#EFF4FA"/>
+<text x="130.0" y="331.62" font-size="18" fill="#334E69" font-weight="600" text-anchor="middle">13</text>
+<rect x="180" y="304" width="90" height="43" rx="5" fill="#EFF4FA"/>
+<text x="225.0" y="331.62" font-size="18" fill="#334E69" font-weight="600" text-anchor="middle">11</text>
+<rect x="275" y="304" width="90" height="43" rx="5" fill="#EFF4FA"/>
+<text x="320.0" y="331.62" font-size="18" fill="#334E69" font-weight="600" text-anchor="middle">15</text>
+<rect x="370" y="304" width="90" height="43" rx="5" fill="#EFF4FA"/>
+<text x="415.0" y="331.62" font-size="18" fill="#334E69" font-weight="600" text-anchor="middle">9</text>
+<text x="777" y="112" font-size="18" fill="#172F4D" font-weight="700" text-anchor="middle">方向 1   ·   先切换卡维位置</text>
+<text x="631" y="146" font-size="16" fill="#486480" font-weight="500" text-anchor="middle">卡 0</text>
+<text x="726" y="146" font-size="16" fill="#486480" font-weight="500" text-anchor="middle">卡 1</text>
+<text x="821" y="146" font-size="16" fill="#486480" font-weight="500" text-anchor="middle">卡 2</text>
+<text x="916" y="146" font-size="16" fill="#486480" font-weight="500" text-anchor="middle">卡 3</text>
+<text x="549" y="191" font-size="15" fill="#486480" font-weight="500" text-anchor="middle">块 0</text>
+<rect x="585" y="163" width="90" height="43" rx="5" fill="#DBEDFF"/>
+<text x="630.0" y="190.62" font-size="18" fill="#104F99" font-weight="600" text-anchor="middle">0</text>
+<rect x="680" y="163" width="90" height="43" rx="5" fill="#DBEDFF"/>
+<text x="725.0" y="190.62" font-size="18" fill="#104F99" font-weight="600" text-anchor="middle">8</text>
+<rect x="775" y="163" width="90" height="43" rx="5" fill="#DBEDFF"/>
+<text x="820.0" y="190.62" font-size="18" fill="#104F99" font-weight="600" text-anchor="middle">1</text>
+<rect x="870" y="163" width="90" height="43" rx="5" fill="#DBEDFF"/>
+<text x="915.0" y="190.62" font-size="18" fill="#104F99" font-weight="600" text-anchor="middle">9</text>
+<text x="549" y="238" font-size="15" fill="#486480" font-weight="500" text-anchor="middle">块 1</text>
+<rect x="585" y="210" width="90" height="43" rx="5" fill="#D4F5EB"/>
+<text x="630.0" y="237.62" font-size="18" fill="#096452" font-weight="600" text-anchor="middle">11</text>
+<rect x="680" y="210" width="90" height="43" rx="5" fill="#D4F5EB"/>
+<text x="725.0" y="237.62" font-size="18" fill="#096452" font-weight="600" text-anchor="middle">2</text>
+<rect x="775" y="210" width="90" height="43" rx="5" fill="#D4F5EB"/>
+<text x="820.0" y="237.62" font-size="18" fill="#096452" font-weight="600" text-anchor="middle">10</text>
+<rect x="870" y="210" width="90" height="43" rx="5" fill="#D4F5EB"/>
+<text x="915.0" y="237.62" font-size="18" fill="#096452" font-weight="600" text-anchor="middle">3</text>
+<text x="549" y="285" font-size="15" fill="#486480" font-weight="500" text-anchor="middle">块 2</text>
+<rect x="585" y="257" width="90" height="43" rx="5" fill="#FFECCB"/>
+<text x="630.0" y="284.62" font-size="18" fill="#924809" font-weight="600" text-anchor="middle">5</text>
+<rect x="680" y="257" width="90" height="43" rx="5" fill="#FFECCB"/>
+<text x="725.0" y="284.62" font-size="18" fill="#924809" font-weight="600" text-anchor="middle">13</text>
+<rect x="775" y="257" width="90" height="43" rx="5" fill="#FFECCB"/>
+<text x="820.0" y="284.62" font-size="18" fill="#924809" font-weight="600" text-anchor="middle">4</text>
+<rect x="870" y="257" width="90" height="43" rx="5" fill="#FFECCB"/>
+<text x="915.0" y="284.62" font-size="18" fill="#924809" font-weight="600" text-anchor="middle">12</text>
+<text x="549" y="332" font-size="15" fill="#486480" font-weight="500" text-anchor="middle">块 3</text>
+<rect x="585" y="304" width="90" height="43" rx="5" fill="#EFF4FA"/>
+<text x="630.0" y="331.62" font-size="18" fill="#334E69" font-weight="600" text-anchor="middle">14</text>
+<rect x="680" y="304" width="90" height="43" rx="5" fill="#EFF4FA"/>
+<text x="725.0" y="331.62" font-size="18" fill="#334E69" font-weight="600" text-anchor="middle">7</text>
+<rect x="775" y="304" width="90" height="43" rx="5" fill="#EFF4FA"/>
+<text x="820.0" y="331.62" font-size="18" fill="#334E69" font-weight="600" text-anchor="middle">15</text>
+<rect x="870" y="304" width="90" height="43" rx="5" fill="#EFF4FA"/>
+<text x="915.0" y="331.62" font-size="18" fill="#334E69" font-weight="600" text-anchor="middle">6</text>
+</g>
+</svg>

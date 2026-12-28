@@ -1,8 +1,36 @@
-# Ascend 950 AllToAll + MatMul 融合示例
+# Ascend 950 AllToAll + MatMul（分窗融合）
 
-适用于 Ascend 950PR / 950DT。MXFP8（默认）和 BF16 共用一个融合 kernel，按行分窗重叠 AllToAll 通信与 MatMul 计算，使用 FP32 累加并输出 BF16。
+[main.cpp](main.cpp) · [English](README_en.md)
 
-## 构建与运行
+## 功能说明
+
+每卡持有 A 的一个 K 轴分片，按目标卡切成 RankSize 个行块。目标 j 从每个来源取第 j 个行块，沿 K 轴拼接后与本地 B 相乘。内核按行分窗，将 AllToAll 与矩阵乘重叠，使用 FP32 累加，最后转为 BF16。
+
+| 支持产品型号 | 通信方式 |
+| --- | --- |
+| Ascend 950PR&950DT 系列产品 | 通信方式为本卡 AIC 直读、同机 UDMA PUT、跨机 RDMA PUT。MXFP8 路径同时交换 A 的缩放因子。 |
+
+## 样例参数说明
+
+`RankSize` 为总卡数，`M` 为每卡输出行数，`localK = K/RankSize`。下表给出每卡逻辑形状，MXFP8 乘加按对应的缩放因子还原输入。
+
+| 参数 | 输入输出 | Shape | 类型 | 说明 |
+| --- | --- | --- | --- | --- |
+| `A` | 输入 | `[RankSize × M, localK]` | MXFP8 E4M3 / BF16 | 行主序，按目标 rank 连续排列。 |
+| `B` | 输入 | `[K, N]` | 与 A 相同 | 列主序，本卡持有完整 K 维。 |
+| `AScale` | 输入 | `[RankSize × M, localK/32]` | FP8 E8M0 | 仅 MXFP8，存为 `[RankSize × M, localK/64, 2]`。 |
+| `BScale` | 输入 | `[K/32, N]` | FP8 E8M0 | 仅 MXFP8，B 采用 `ColumnMajor` 存储，物理打包形状为 `[N, ceil(K/64), 2]`。 |
+| `C` | 输出 | `[M, N]` | BF16 | 行主序，沿全部来源的 K 分片累加。 |
+
+`test_shapes.csv` 的 `M,K,N` 分别表示每卡通信前的行数、完整归约维度 `K` 和输出列数。每卡实际持有的 K 分片为 `localK = K/RankSize`，通信后每卡输出 `[M,N]`。
+
+## 使用约束
+
+- 单机或双机，每机最多 16 卡，测试脚本支持总卡数 2、4、8、16、32。两机卡数相同，编译时的 `GROUP_SIZE` 和运行时的 `LOCAL_RANKS` 均设为每机参与卡数。
+- `M`、`N`、`K` 均为正整数，`N` 为 16 的倍数，`K` 能被 `RankSize` 整除。MXFP8 要求 `localK` 为 64 的倍数。
+- `WINDOW_ROWS` 为 256 的正整数倍，`RING_SLOTS` 至少为 2。启动前会检查 NPU 空闲状态，AIV 数量及 `2 × AIC 核数` 均须不小于 `RankSize + 1`。
+
+## 编译运行与验证
 
 加载本机 CANN 环境，从仓库根目录进入示例目录。数据生成和校验需要 Python 3.10+ 和 NumPy。
 
@@ -10,8 +38,6 @@
 source /path/to/cann/set_env.sh
 cd examples/ascend950_alltoall_matmul_fused
 ```
-
-支持单机或双机，每机最多 16 卡，总卡数为 2、4、8、16 或 32。两机参与卡数须相同。构建时的 `GROUP_SIZE` 和运行时的 `LOCAL_RANKS` 都填每机参与卡数。
 
 ### 单机 8 卡（UDMA）
 
@@ -45,9 +71,9 @@ DTYPE=mxfp8 M=10000 N=4096 K=8192 bash scripts/run.sh
 DTYPE=bf16  M=3667  N=3328 K=12288 bash scripts/run.sh
 ```
 
-脚本默认生成输入并校验结果。所有节点都输出 `[PASS]` 表示通过。
+默认 `CHECK_RESULT=1`，脚本生成输入并逐元素比较结果。所有节点均应输出 `[PASS]`，校验日志为 `LOG_DIR/correctness.log`。设置 `CHECK_RESULT=0` 后，`[PASS]` 只表示执行成功。
 
-## 算子入参与输入张量
+## 命令行与模板调用
 
 `run.sh` 为每张卡启动一个进程，按以下顺序调用仓库 `build/bin/` 下的可执行文件。输入格式由环境变量 `DTYPE` 指定，默认 `mxfp8`。
 
@@ -62,14 +88,7 @@ a2a_matmul rank_size rank_id ip_port M N K [data_path] [device_id_list]
 | `M`、`N`、`K` | `M` 是每卡输出行数，`N` 是输出列数（16 的正整数倍），`K` 是 AllToAll 拼接后的完整归约维度。每卡的 `localK = K / rank_size` 必须为正整数。 |
 | `data_path`、`device_id_list` | 可选的输入输出目录和本机物理卡号列表（如 `0,1,2,3`）。使用脚本时，`DATA_PATH` 留空会自动生成数据。 |
 
-| `DTYPE` | 每卡输入 | 每卡输出 |
-| --- | --- | --- |
-| `bf16` | BF16 的 A、B | BF16 的 C |
-| `mxfp8` | FP8 E4M3 的 A、B，以及 E8M0 的 AScale、BScale。`localK` 须为 64 的倍数。 | BF16 的 C |
-
-A 为行主序 `[rank_size × M, localK]`，按目标 rank 连续排列。B 为列主序 `[K, N]`，C 为行主序 `[M, N]`。MXFP8 每 32 个 K 元素共用一个 scale，AScale 和 BScale 的形状分别为 `[rank_size × M, localK/64, 2]` 和 `[N, K/64, 2]`。
-
-MXFP8 按 `localK` 选择 256、128 或 64 的 K tile，再从 1～4 段中选择能整除 `localK / TileK` 的最大分组，一次搬入该组对应的 A/B scale。分组始终留在同一个来源的 K 分片内，不要求 `localK` 是 1024 的倍数。例如 `localK=512/768/1536` 分别搬入 2/3/3 段；1536 分两组搬入，2304 分三组搬入。没有更大合法分组时使用 1 段。实测扩大到最多 8 段未显示稳定的额外收益，因此默认保留 4 段上限，当前最大 tile 的 A/B 与 scale 缓冲合计为 432 KiB，实际 L1 用量另有编译期检查。
+MXFP8 按 `localK` 选择 256、128 或 64 的 K tile，再从 1～4 段中选择能整除 `localK / TileK` 的最大分组，一次搬入该组对应的 A/B scale。分组始终留在同一个来源的 K 分片内，不要求 `localK` 是 1024 的倍数。例如 `localK=512/768/1536` 分别搬入 2/3/3 段；1536 分两组搬入，2304 分三组搬入。没有更大合法分组时使用 1 段。分组上限为 4 段。当前最大 tile 的 A/B 与 scale 缓冲合计为 432 KiB，实际 L1 用量另有编译期检查。
 
 在 C++ kernel 入口，两种格式都先传 `problemShape = {rank_size × M, N, localK}`、本卡 rank、总卡数和窗高，再传张量指针。BF16 使用 `ptrA, ptrB, ptrC`，MXFP8 使用 `ptrA, ptrB, ptrScaleA, ptrScaleB, ptrC`。最后依次传 SHMEM 对称区基址、上一轮末票号和槽数。
 
@@ -86,3 +105,7 @@ MXFP8 按 `localK` 选择 256、128 或 64 的 K tile，再从 1～4 段中选�
 RDMA 还使用本地 SHMEM 发送暂存区，复用发送槽前须确认上一笔使用该槽的 RDMA 请求已完成。连续调用时，各 rank 在轮次之间通过屏障同步，沿用同一布局时票号继续递增。槽数通过 `RING_SLOTS` 指定，至少为 2；用户堆按布局所需大小分配。窗高支持 256 的正整数倍。
 
 Host 从当前设备读取 AIC 核数，kernel 使用实际启动的核数分配计算和尾窗任务。尾窗以 16 行为单位切分 M，遍历允许的分块数，并用各核前面窗口与尾窗累计处理的对齐行数估算负载，选择峰值最小的切分。行数为 256 整倍数的最后一窗也参与同一比较，包括完整的通信窗口。普通分块始终作为候选，同分时保留普通分块。所有重切分或重分配候选都要求最忙核的累计 MatMul 次数不超过普通分块，包括 M 分块数不变、只改变核分配的情况；N 方向有不完整块时保留普通分块。策略不依赖固定机型、核数或特定 shape。
+
+## 相关文档
+
+[算子总览](../../docs/zh/operators.md) · [`ascend950_alltoall_matmul_fused.hpp` 模板](../../docs/zh/api/dgemm/kernel/ascend950_alltoall_matmul_fused.md) · [`ascend950_hierarchical_barrier.hpp` 模板](../../docs/zh/api/comm/kernel/ascend950_hierarchical_barrier.md)

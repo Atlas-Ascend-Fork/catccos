@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="354" viewBox="0 0 1040 354" role="img" aria-labelledby="title description">
+<title id="title">Double buffering   /   Write before reading and reuse slots every other round</title>
+<desc id="description">QuantMatmul + AllToAll. Each column groups work that may overlap. The durations can vary.</desc>
+<g font-family="HarmonyOS Sans SC, sans-serif">
+<rect x="0" y="0" width="1040" height="354" rx="12" fill="#F8FAFD"/>
+<text x="26" y="38" font-size="23" fill="#172F4D" font-weight="700" text-anchor="start">Double buffering   /   Write before reading and reuse slots every other round</text>
+<text x="26" y="67" font-size="16" fill="#486480" font-weight="400" text-anchor="start">QuantMatmul + AllToAll. Each column groups work that may overlap. The durations can vary.</text>
+<text x="220" y="113" font-size="17" fill="#486480" font-weight="550" text-anchor="middle">Start</text>
+<text x="396" y="113" font-size="17" fill="#486480" font-weight="550" text-anchor="middle">Overlap</text>
+<text x="572" y="113" font-size="17" fill="#486480" font-weight="550" text-anchor="middle">Overlap</text>
+<text x="748" y="113" font-size="17" fill="#486480" font-weight="550" text-anchor="middle">Overlap</text>
+<text x="924" y="113" font-size="17" fill="#486480" font-weight="550" text-anchor="middle">Finish</text>
+<text x="75" y="166" font-size="18" fill="#172F4D" font-weight="700" text-anchor="middle">AIC compute</text>
+<rect x="136" y="131" width="167" height="56" rx="5" fill="#DBEDFF"/>
+<text x="219.5" y="164.44" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">Round 0  ·  slot 0</text>
+<rect x="312" y="131" width="167" height="56" rx="5" fill="#D4F5EB"/>
+<text x="395.5" y="164.44" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">Round 1  ·  slot 1</text>
+<rect x="488" y="131" width="167" height="56" rx="5" fill="#DBEDFF"/>
+<text x="571.5" y="164.44" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">Round 2  ·  slot 0</text>
+<rect x="664" y="131" width="167" height="56" rx="5" fill="#D4F5EB"/>
+<text x="747.5" y="164.44" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">Round 3  ·  slot 1</text>
+<rect x="840" y="131" width="167" height="56" rx="5" fill="#EFF4FA"/>
+<text x="923.5" y="164.44" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">—</text>
+<text x="75" y="234" font-size="18" fill="#172F4D" font-weight="700" text-anchor="middle">AIV send</text>
+<rect x="136" y="199" width="167" height="56" rx="5" fill="#EFF4FA"/>
+<text x="219.5" y="232.44" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">—</text>
+<rect x="312" y="199" width="167" height="56" rx="5" fill="#DBEDFF"/>
+<text x="395.5" y="232.44" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">Round 0  ·  slot 0</text>
+<rect x="488" y="199" width="167" height="56" rx="5" fill="#D4F5EB"/>
+<text x="571.5" y="232.44" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">Round 1  ·  slot 1</text>
+<rect x="664" y="199" width="167" height="56" rx="5" fill="#DBEDFF"/>
+<text x="747.5" y="232.44" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">Round 2  ·  slot 0</text>
+<rect x="840" y="199" width="167" height="56" rx="5" fill="#D4F5EB"/>
+<text x="923.5" y="232.44" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">Round 3  ·  slot 1</text>
+<text x="28" y="298" font-size="17" fill="#172F4D" font-weight="550" text-anchor="start">The AIC writes the destination shard and signals readiness. The AIV checks the signal before sending.</text>
+<text x="28" y="329" font-size="17" fill="#172F4D" font-weight="550" text-anchor="start">Once round 0 stops reading slot 0, the cores synchronize and release it. Round 2 can then overwrite slot 0.</text>
+</g>
+</svg>

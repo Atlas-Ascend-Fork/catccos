@@ -1,138 +1,88 @@
-# `ascend950_dispatch_ffn_combine` Sample
+# Ascend 950 Dispatch + FFN + Combine
 
-This sample completes the routing, dispatch, two-stage FFN, combine, and unpermute of MoE on Ascend 950PR&950DT products. The operator inputs and outputs are BF16, and the two matrix multiplications of the FFN use E4M3 data with E8M0 block scales.
+[main.cpp](main.cpp) · [简体中文](README.md)
 
-The main execution flow is as follows:
+## Overview
 
-```text
-BF16 tokens
-  -> moe_init_routing_v2
-  -> per-token MXFP8 quant + packed dispatch
-  -> MXFP8 GMM1
-  -> SwiGLU + dynamic MXFP8 quant
-  -> MXFP8 GMM2
-  -> BF16 combine
-  -> moe_token_unpermute
-  -> BF16 output
-```
+Each selected expert processes a token through two MXFP8 grouped matrix multiplications with SwiGLU and dynamic quantization between them. The BF16 expert results return to their source rank, which combines them using gate weights and restores the original token order.
 
-## Directory Structure
+| Supported hardware | Communication |
+| --- | --- |
+| Ascend 950PR&950DT series products | Dispatch uses MTE GET to gather packed quantized tokens and scales. Combine uses MTE to write results back to the source rank's SHMEM receive buffer. |
 
-```text
-ascend950_dispatch_ffn_combine/
-├── CMakeLists.txt
-├── README.md
-├── ascend950_dispatch_ffn_combine_device.h
-├── ascend950_dispatch_ffn_combine_host.h
-├── main.cpp
-└── scripts/
-    ├── build.sh
-    ├── run.sh
-    └── test_shapes.csv
-```
+## Sample parameters
 
-## Environment Preparation
+`M` is the number of tokens per rank, `K` the feature width and `N` the output width of the first FFN stage. `RankSize` is the number of NPUs, `T = TOPK` and `L = expert_num / RankSize`. The table uses tensor names and storage shapes from the PyTorch entry point.
 
-- NPU for Ascend 950PR&950DT products, with available drivers and CANN environment.
-- Repository dependencies are initialized, and CATLASS and ACLSHMEM are built and installed.
-- `3rdparty/shmem/install/set_env.sh` exists and can be loaded normally.
-- Python 3 has PyTorch, NumPy, and SciPy installed; when `torch_npu` is installed, the NPU is used to generate goldens; otherwise it automatically falls back to the CPU.
+| Parameter | Direction | Shape | Type | Description |
+| --- | --- | --- | --- | --- |
+| `x` | Input | `[M, K]` | BF16 | Local input tokens. |
+| `expert_idx` | Input | `[M, T]` | INT32 | T distinct global expert IDs per row. |
+| `gate_weight` | Input | `[M, T]` | FP32 | Combine weight for each routing slot. |
+| `w1` | Input | `[L, N, K]` | FP8 E4M3 | One set of up-projection weights per local expert. |
+| `w1_scale` | Input | `[L, N, K/32]` | FP8 E8M0 | Groups of 32 values along K. |
+| `w2` | Input | `[L, K, N/2]` | FP8 E4M3 | Down-projection weights. The input width after SwiGLU is N/2. |
+| `w2_scale` | Input | `[L, K, N/64]` | FP8 E8M0 | Groups of 32 values along N/2. |
+| `y` | Output | `[M, K]` | BF16 | Combined output in the original input row order. |
 
-## Build
+`x`, output `y` and routing tensors use contiguous `RowMajor` storage. PyTorch keeps the three-dimensional shapes listed above, while the kernel interprets each expert's `w1` and `w2` weights as `ColumnMajor`.
 
-Execute in the repository root directory:
+## Constraints
+
+- `M`, `K` and `N` must be positive integers. `K` must be a multiple of 256 and `N` a multiple of 512.
+- `expert_num >= TOPK` and `expert_num` must be divisible by the number of ranks.
+- `device_id_list` may contain up to 8 NPUs.
+
+## Build, run and verify
+
+Follow the [repository README](../../README_en.md) to load CANN and set up CATLASS and SHMEM. Check that `3rdparty/shmem/install/set_env.sh` is available. Data generation requires NumPy, SciPy and a version of PyTorch that supports `torch.float8_e8m0fnu`. If `torch_npu` imports successfully, the reference generator performs routing and inverse reordering on the first NPU. Otherwise, it performs those steps on the CPU.
+
+From the repository root, build `build/bin/ascend950_dispatch_ffn_combine` and run it on devices 0 and 1 with 16 global experts.
 
 ```bash
 cd examples/ascend950_dispatch_ffn_combine
 bash scripts/build.sh
-```
-
-The executable is generated at:
-
-```text
-build/bin/ascend950_dispatch_ffn_combine
-```
-
-## Running and Accuracy Verification
-
-```bash
-bash scripts/run.sh <device_id_list> [expert_num]
-```
-
-Parameter description:
-
-| Parameter | Description | Default value |
-|---|---|---|
-| `device_id_list` | Comma-separated NPU numbers, which also determines the number of ranks | Required |
-| `expert_num` | Global number of experts, which must be divisible by the number of ranks | `16` |
-
-For example, running on cards 0 and 1:
-
-```bash
 bash scripts/run.sh 0,1 16
 ```
 
-The script reads `scripts/test_shapes.csv` in sequence, generates input and golden data, launches one rank per card, and verifies the output of each rank. All cases should display `PASS` in the logs.
+Run `bash scripts/run.sh device_id_list [expert_num]`. Pass comma-separated NPU IDs in `device_id_list`. `expert_num` defaults to 16. For each `M,K,N` row in [scripts/test_shapes.csv](scripts/test_shapes.csv), the script generates inputs and reference data and starts one process per NPU.
 
-Run parameters can be adjusted through environment variables:
+### Runtime settings
 
-| Environment variable | Description | Default value |
-|---|---|---|
-| `TOPK` | Number of experts selected per token | `6` |
-| `GMM1_M_TILE` | M-dimension tile of GMM1; optional `128` or `256` | `128` |
-| `ROUTING_MODE` | Routing data mode; optional `random` or `balanced` | `random` |
-| `CSV_FILE` | Custom shape CSV file | `scripts/test_shapes.csv` |
-| `EXEC_BIN` | Custom executable path | `build/bin/ascend950_dispatch_ffn_combine` |
-| `IPPORT` | ACLSHMEM communication address | `tcp://127.0.0.1:27008` |
+| Environment variable | Description | Default |
+| --- | --- | --- |
+| `TOPK` | Experts selected per token | `6` |
+| `GMM1_M_TILE` | Tile size along M for the first grouped matrix multiplication, either 128 or 256 | `128` |
+| `ROUTING_MODE` | Routing distribution, either `random` or `balanced` | `random` |
+| `CSV_FILE` | Custom test case file | `scripts/test_shapes.csv` |
+| `EXEC_BIN` | Custom executable path | `build/bin/ascend950_dispatch_ffn_combine` under the repository root |
+| `IPPORT` | SHMEM initialization address | `tcp://127.0.0.1:27008` |
+| `OUTPUT_FILE_WAIT_RETRIES` | Maximum checks for each rank's output file size to stabilize, at 0.1-second intervals | `600` |
 
-Example: run on four cards with balanced routing and M tile 256:
+This example runs balanced routing on four NPUs and sets the M tile size for the first matrix multiplication to 256.
 
 ```bash
 ROUTING_MODE=balanced GMM1_M_TILE=256 bash scripts/run.sh 0,1,2,3 16
 ```
 
-## Configuring Test Shapes
+### Verify the results
 
-`scripts/test_shapes.csv` uses the following format:
+In this sample's `output/` directory, the script compares `output_<rank>.bin` with `out_gather_combine_<rank>.bin` for each rank. Each `verify_<rank>.log` should report `PASS`. `run.sh` returns a nonzero status if any process fails, an output file is incomplete at timeout or a comparison fails.
 
-```csv
-M,K,N
-4,7168,4096
-64,7168,4096
-256,7168,1024
-512,7168,4096
-```
+## PyTorch eager integration
 
-The current MXFP8 implementation requires:
-
-- `M`, `K`, and `N` are all positive integers.
-- `K` is divisible by `256`.
-- `N` is divisible by `512`.
-- `expert_num >= TOPK`, and `expert_num` is divisible by the number of ranks.
-- `device_id_list` contains at most 8 cards.
-
-## Outputs
-
-Test data and results are written to the `output/` directory of the current sample. The main files include:
-
-- `output_<rank>.bin`: Operator output.
-- `out_gather_combine_<rank>.bin`: Golden output.
-- `verify_<rank>.log`: Per-rank accuracy verification log.
-
-If any rank fails to execute, the output files are incomplete, or the accuracy verification does not show `PASS`, `run.sh` returns a non-zero status.
-
-## PyTorch Eager Integration
-
-In an environment with CANN and torch_npu installed, build the PyTorch binding for Ascend 950PR&950DT products from the repository root directory.
+With CANN and torch_npu installed, build the PyTorch bindings from the repository root.
 
 ```bash
 source examples/utils/setup.sh -soc_type Ascend950
-cmake -S . -B build-torch -DCATLASS_BISHENG_ARCH=a5 -DCATCCOS_TORCH_EXTENSION=ON   -DCATCCOS_BUILD_TESTS=OFF -DCMAKE_PREFIX_PATH="$(python3 -c 'import torch; print(torch.utils.cmake_prefix_path)')"
+cmake -S . -B build-torch -DCATLASS_BISHENG_ARCH=a5 \
+  -DCATCCOS_TORCH_EXTENSION=ON -DCATCCOS_BUILD_TESTS=OFF \
+  -DCMAKE_PREFIX_PATH="$(python3 -c 'import torch; print(torch.utils.cmake_prefix_path)')"
 cmake --build build-torch --target catccos_torch -j8
 export LD_LIBRARY_PATH="$PWD/build-torch/lib:$LD_LIBRARY_PATH"
 ```
 
-Each rank uses one process, selects the NPU first, and then calls init, forward, and finalize in the same order.
+Use one process per rank. Before calling the operator, set `device_id`, `rank` and `world_size`, prepare the inputs listed above and replace `tcp://host:port` with an initialization address reachable by all processes. All processes must initialize, compute and release resources in the same order.
 
 ```python
 import torch
@@ -145,8 +95,8 @@ y = torch.ops.catccos.ascend950_dispatch_ffn_combine(x, expert_idx, gate_weight,
 torch.ops.catccos.finalize()
 ```
 
-All tensors must be located on the NPU selected by init, with contiguous strides and `ACL_FORMAT_ND` storage.
-`x` and `y` are BF16 `[M,K]`; global expert IDs (int32, distinct within each row) and gate (float32) are `[M,TopK]`.
-`w1` and `w2` are E4M3 `[localExperts,N,K]` and `[localExperts,K,N/2]`,
-with corresponding E8M0 scales `[localExperts,N,K/32]` and `[localExperts,K,N/64]`.
-M>0, K is a multiple of 256, and N is a multiple of 512. Call sequentially within the same process, and coordinate finalize across ranks.
+All tensors must reside on the NPU selected by `init` and use contiguous `ACL_FORMAT_ND` storage. The [PyTorch binding](../torch_binding/src/torch_bindings.cpp) checks `M × TOPK × RankSize ≤ INT32_MAX` and the capacities of UB and symmetric memory. Coordinate the call to `finalize` after all ranks finish computing.
+
+## Related documentation
+
+[Operator overview](../../docs/en/operators.md) · [`ascend950_alltoall_gmm.hpp` template](../../docs/en/api/dgemm/kernel/ascend950_alltoall_gmm.md) · [`ascend950_gmm_alltoall.hpp` template](../../docs/en/api/dgemm/kernel/ascend950_gmm_alltoall.md)

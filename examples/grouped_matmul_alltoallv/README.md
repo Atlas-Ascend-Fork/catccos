@@ -1,31 +1,57 @@
-### 使用方式
+# GroupedMatMul + AllToAllV
 
-1. **编译项目**  
-   进入示例目录并执行编译脚本：
-   ```bash
-   cd examples/grouped_matmul_alltoallv
-   bash scripts/build.sh
-   ```
+[main.cpp](main.cpp) · [English](README_en.md)
 
-2. **运行GroupedMatMul-AllToAllV示例程序**  
-   在示例目录下执行运行脚本：
-   ```bash
-   bash scripts/run.sh <device_list> [ep_size] [expert_num]
-   ```
+## 功能说明
 
-   - **参数说明**：
-     - `device_list`: 指定用于运行的设备（NPU）编号列表，以逗号分隔。
+各卡先用本地专家的权重执行分组矩阵乘，再按 token 计数表将结果送回来源卡。每个来源按全局专家顺序接收 M 行。
 
-     - `ep_size`: 指定专家并行数，需与用于运行的设备(NPU)数量保持一致，未显示指定时默认值为2。
+| 支持产品型号 | 通信方式 |
+| --- | --- |
+| Atlas A2 系列产品、Atlas A3 系列产品 | AIV 通过 MTE GET 从专家所在卡的 SHMEM 读取属于本卡的结果行块。 |
 
-     - `expert_num`: 指定专家数，未显示指定时默认值为8。
+## 样例参数说明
 
-        示例：使用第6和第7个NPU设备运行2卡GroupedMatMul-AllToAllV, 专家并行数为2, 专家数为8：
-       ```bash
-       # 修改运行参数配置时可能需要同步shape文件
-       bash scripts/run.sh 6,7 2 8
-       ```
+`RankSize` 为参与通信的卡数，每卡一个 rank。`E` 为专家总数，`L = E / RankSize` 为每卡专家数。下表给出每卡的逻辑形状。
 
-   - **配置计算规模**：  
-     矩阵形状参数（M、K、N）可在配置文件 `scripts/test_shapes.csv` 中进行设置。  
-     修改该文件以定义测试用例的输入维度。
+| 参数 | 输入输出 | Shape | 类型 | 说明 |
+| --- | --- | --- | --- | --- |
+| `A` | 输入 | `[M, K]` | FP16 | 按本地专家和来源 rank 分组的输入。 |
+| `B` | 输入 | `[L, K, N]` | FP16 | 每个本地专家一份行主序权重。 |
+| `localTokensPerExpert` | 输入 | `[E]` | INT32 | 本卡作为来源，分配给各全局专家的行数。 |
+| `globalTokensPerLocalExpert` | 输入 | `[RankSize, L]` | INT32 | 各来源分配给本卡每个专家的行数。 |
+| `C` | 输出 | `[M, N]` | FP16 | 回传给本卡的有效结果。 |
+
+参数表中的专家侧输入 `A` 与回传结果 `C` 均按 `M` 行描述，对应样例数据脚本的均衡路由场景。一般非均衡路由时，专家输入行数是本卡专家接收总行数，回传结果行数是本卡原始发送总行数。
+
+## 使用约束
+
+- `M`、`K`、`N` 均为正整数，`run.sh` 在单机最多启动 8 个 rank。
+- `E` 须为 `RankSize` 的正整数倍。计数为非负整数，每个来源分配给所有专家的行数之和为 M。
+- 样例生成器按 `M / RankSize` 为各目标卡分配行数，M 须能被 `RankSize` 整除。Host 还要求 `AIC 核数 × 10` 能被 `RankSize` 整除。
+
+默认 `scripts/test_shapes.csv` 的第二组用例使用 `M = 3124`，不能被 8 整除。8 卡运行前将该行的 `M` 调整为 8 的倍数。
+
+## 编译运行与验证
+
+按[仓库说明](../../README.md)准备环境，在仓库根目录执行以下命令。
+
+```bash
+cd examples/grouped_matmul_alltoallv
+bash scripts/build.sh
+bash scripts/run.sh 0,1 2 8
+```
+
+脚本用法为 `bash scripts/run.sh <device_list> [ep_size] [expert_num]`。`device_list` 为逗号分隔的设备编号列表。`ep_size` 默认为 2，需与设备数相同。`expert_num` 默认为 8，上例使用 8 个专家。
+
+在 [test_shapes.csv](scripts/test_shapes.csv) 中按 `M,K,N` 列顺序设置用例。脚本逐行生成输入与参考结果。
+
+使用 4 卡或 8 卡时，必须显式传入匹配的 `ep_size`，例如 `bash scripts/run.sh 0,1,2,3 4 8`。
+
+### 结果验证
+
+脚本逐卡比较 `output/output_<rank>.bin` 与 `output/golden_<rank>.bin`。每个文件按 `RankSize × M` 行保存，前 M 行有效，其余补零。每项校验均应显示 `PASS`。
+
+## 相关文档
+
+[`grouped_matmul_alltoallv.hpp` 模板](../../docs/zh/api/dgemm/kernel/grouped_matmul_alltoallv.md) · [算子总览](../../docs/zh/operators.md)

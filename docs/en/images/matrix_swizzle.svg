@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="402" viewBox="0 0 1040 402" role="img" aria-labelledby="title description">
+<title id="title">Swizzle   /   Two traversal orders for the same 4 × 4 grid</title>
+<desc id="description">Read task IDs from 0 to 15. Colors distinguish adjacent groups, each spanning two rows or two columns.</desc>
+<g font-family="HarmonyOS Sans SC, sans-serif">
+<rect x="0" y="0" width="1040" height="402" rx="12" fill="#F8FAFD"/>
+<text x="26" y="38" font-size="23" fill="#172F4D" font-weight="700" text-anchor="start">Swizzle   /   Two traversal orders for the same 4 × 4 grid</text>
+<text x="26" y="67" font-size="16" fill="#486480" font-weight="400" text-anchor="start">Read task IDs from 0 to 15. Colors distinguish adjacent groups, each spanning two rows or two columns.</text>
+<text x="258" y="112" font-size="18" fill="#172F4D" font-weight="650" text-anchor="middle">Direction 0   ·   Two rows per group, down first</text>
+<rect x="64" y="135" width="93" height="46" rx="5" fill="#DBEDFF"/>
+<text x="110.5" y="164.46" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">0</text>
+<rect x="162" y="135" width="93" height="46" rx="5" fill="#DBEDFF"/>
+<text x="208.5" y="164.46" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">2</text>
+<rect x="260" y="135" width="93" height="46" rx="5" fill="#DBEDFF"/>
+<text x="306.5" y="164.46" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">4</text>
+<rect x="358" y="135" width="93" height="46" rx="5" fill="#DBEDFF"/>
+<text x="404.5" y="164.46" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">6</text>
+<rect x="64" y="185" width="93" height="46" rx="5" fill="#DBEDFF"/>
+<text x="110.5" y="214.46" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">1</text>
+<rect x="162" y="185" width="93" height="46" rx="5" fill="#DBEDFF"/>
+<text x="208.5" y="214.46" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">3</text>
+<rect x="260" y="185" width="93" height="46" rx="5" fill="#DBEDFF"/>
+<text x="306.5" y="214.46" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">5</text>
+<rect x="358" y="185" width="93" height="46" rx="5" fill="#DBEDFF"/>
+<text x="404.5" y="214.46" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">7</text>
+<rect x="64" y="235" width="93" height="46" rx="5" fill="#D4F5EB"/>
+<text x="110.5" y="264.46" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">14</text>
+<rect x="162" y="235" width="93" height="46" rx="5" fill="#D4F5EB"/>
+<text x="208.5" y="264.46" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">12</text>
+<rect x="260" y="235" width="93" height="46" rx="5" fill="#D4F5EB"/>
+<text x="306.5" y="264.46" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">10</text>
+<rect x="358" y="235" width="93" height="46" rx="5" fill="#D4F5EB"/>
+<text x="404.5" y="264.46" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">8</text>
+<rect x="64" y="285" width="93" height="46" rx="5" fill="#D4F5EB"/>
+<text x="110.5" y="314.46" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">15</text>
+<rect x="162" y="285" width="93" height="46" rx="5" fill="#D4F5EB"/>
+<text x="208.5" y="314.46" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">13</text>
+<rect x="260" y="285" width="93" height="46" rx="5" fill="#D4F5EB"/>
+<text x="306.5" y="314.46" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">11</text>
+<rect x="358" y="285" width="93" height="46" rx="5" fill="#D4F5EB"/>
+<text x="404.5" y="314.46" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">9</text>
+<text x="258" y="374" font-size="16" fill="#486480" font-weight="500" text-anchor="middle">Top group moves right. Bottom group moves left.</text>
+<text x="769" y="112" font-size="18" fill="#172F4D" font-weight="650" text-anchor="middle">Direction 1   ·   Two columns per group, right first</text>
+<rect x="575" y="135" width="93" height="46" rx="5" fill="#DBEDFF"/>
+<text x="621.5" y="164.46" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">0</text>
+<rect x="673" y="135" width="93" height="46" rx="5" fill="#DBEDFF"/>
+<text x="719.5" y="164.46" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">1</text>
+<rect x="771" y="135" width="93" height="46" rx="5" fill="#D4F5EB"/>
+<text x="817.5" y="164.46" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">14</text>
+<rect x="869" y="135" width="93" height="46" rx="5" fill="#D4F5EB"/>
+<text x="915.5" y="164.46" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">15</text>
+<rect x="575" y="185" width="93" height="46" rx="5" fill="#DBEDFF"/>
+<text x="621.5" y="214.46" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">2</text>
+<rect x="673" y="185" width="93" height="46" rx="5" fill="#DBEDFF"/>
+<text x="719.5" y="214.46" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">3</text>
+<rect x="771" y="185" width="93" height="46" rx="5" fill="#D4F5EB"/>
+<text x="817.5" y="214.46" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">12</text>
+<rect x="869" y="185" width="93" height="46" rx="5" fill="#D4F5EB"/>
+<text x="915.5" y="214.46" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">13</text>
+<rect x="575" y="235" width="93" height="46" rx="5" fill="#DBEDFF"/>
+<text x="621.5" y="264.46" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">4</text>
+<rect x="673" y="235" width="93" height="46" rx="5" fill="#DBEDFF"/>
+<text x="719.5" y="264.46" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">5</text>
+<rect x="771" y="235" width="93" height="46" rx="5" fill="#D4F5EB"/>
+<text x="817.5" y="264.46" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">10</text>
+<rect x="869" y="235" width="93" height="46" rx="5" fill="#D4F5EB"/>
+<text x="915.5" y="264.46" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">11</text>
+<rect x="575" y="285" width="93" height="46" rx="5" fill="#DBEDFF"/>
+<text x="621.5" y="314.46" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">6</text>
+<rect x="673" y="285" width="93" height="46" rx="5" fill="#DBEDFF"/>
+<text x="719.5" y="314.46" font-size="19" fill="#104F99" font-weight="600" text-anchor="middle">7</text>
+<rect x="771" y="285" width="93" height="46" rx="5" fill="#D4F5EB"/>
+<text x="817.5" y="314.46" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">8</text>
+<rect x="869" y="285" width="93" height="46" rx="5" fill="#D4F5EB"/>
+<text x="915.5" y="314.46" font-size="19" fill="#096452" font-weight="600" text-anchor="middle">9</text>
+<text x="769" y="374" font-size="16" fill="#486480" font-weight="500" text-anchor="middle">Left group moves down. Right group moves up.</text>
+</g>
+</svg>

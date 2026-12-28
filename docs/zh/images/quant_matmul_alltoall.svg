@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="564" viewBox="0 0 1040 564" role="img" aria-labelledby="title description">
+<title id="title">QuantMatmul + AllToAll   /   按列分发乘积，按来源拼接行</title>
+<desc id="description">Aᵢ [769, 256] × B [256, 1 024]。每卡计算自己的 769 行，蓝色来自卡 0，绿色来自卡 1。</desc>
+<g font-family="HarmonyOS Sans SC, sans-serif">
+<rect x="0" y="0" width="1040" height="564" rx="12" fill="#F8FAFD"/>
+<text x="26" y="38" font-size="23" fill="#172F4D" font-weight="700" text-anchor="start">QuantMatmul + AllToAll   /   按列分发乘积，按来源拼接行</text>
+<text x="26" y="67" font-size="16" fill="#486480" font-weight="400" text-anchor="start">Aᵢ [769, 256] × B [256, 1 024]。每卡计算自己的 769 行，蓝色来自卡 0，绿色来自卡 1。</text>
+<text x="89" y="111" font-size="17" fill="#172F4D" font-weight="700" text-anchor="middle">输入 Aᵢ 的行</text>
+<text x="268" y="111" font-size="17" fill="#172F4D" font-weight="700" text-anchor="middle">AIC 计算</text>
+<text x="465" y="111" font-size="17" fill="#172F4D" font-weight="700" text-anchor="middle">乘积的目标列</text>
+<text x="714" y="111" font-size="17" fill="#172F4D" font-weight="700" text-anchor="middle">卡 0 的 Y₀</text>
+<text x="920" y="111" font-size="17" fill="#172F4D" font-weight="700" text-anchor="middle">卡 1 的 Y₁</text>
+<text x="88" y="138" font-size="14" fill="#486480" font-weight="500" text-anchor="middle">两卡各 4 轮</text>
+<text x="267" y="138" font-size="14" fill="#486480" font-weight="500" text-anchor="middle">前半列  |  后半列</text>
+<text x="466" y="138" font-size="14" fill="#486480" font-weight="500" text-anchor="middle">本卡直写 · 跨卡 PUT</text>
+<text x="715" y="138" font-size="15" fill="#486480" font-weight="500" text-anchor="middle">列 [0, 512)</text>
+<text x="920" y="138" font-size="15" fill="#486480" font-weight="500" text-anchor="middle">列 [512, 1024)</text>
+<rect x="24" y="152" width="133" height="35" rx="5" fill="#DBEDFF"/>
+<text x="90.5" y="174.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[0, 256)</text>
+<rect x="178" y="152" width="89" height="35" rx="5" fill="#DBEDFF"/>
+<text x="222.5" y="174.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">0 → 0</text>
+<rect x="617" y="152" width="190" height="35" rx="5" fill="#DBEDFF"/>
+<text x="712.0" y="174.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[0, 256)</text>
+<rect x="271" y="152" width="89" height="35" rx="5" fill="#DBEDFF"/>
+<text x="315.5" y="174.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">0 → 1</text>
+<rect x="822" y="152" width="190" height="35" rx="5" fill="#DBEDFF"/>
+<text x="917.0" y="174.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[0, 256)</text>
+<rect x="378" y="152" width="179" height="35" rx="5" fill="#EFF4FA"/>
+<text x="467.5" y="174.94" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">直写  |  槽 0</text>
+<path d="M569 169h35m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="24" y="191" width="133" height="35" rx="5" fill="#DBEDFF"/>
+<text x="90.5" y="213.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[256, 512)</text>
+<rect x="178" y="191" width="89" height="35" rx="5" fill="#DBEDFF"/>
+<text x="222.5" y="213.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">0 → 0</text>
+<rect x="617" y="191" width="190" height="35" rx="5" fill="#DBEDFF"/>
+<text x="712.0" y="213.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[256, 512)</text>
+<rect x="271" y="191" width="89" height="35" rx="5" fill="#DBEDFF"/>
+<text x="315.5" y="213.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">0 → 1</text>
+<rect x="822" y="191" width="190" height="35" rx="5" fill="#DBEDFF"/>
+<text x="917.0" y="213.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[256, 512)</text>
+<rect x="378" y="191" width="179" height="35" rx="5" fill="#EFF4FA"/>
+<text x="467.5" y="213.94" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">直写  |  槽 1</text>
+<path d="M569 208h35m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="24" y="230" width="133" height="35" rx="5" fill="#DBEDFF"/>
+<text x="90.5" y="252.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[512, 768)</text>
+<rect x="178" y="230" width="89" height="35" rx="5" fill="#DBEDFF"/>
+<text x="222.5" y="252.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">0 → 0</text>
+<rect x="617" y="230" width="190" height="35" rx="5" fill="#DBEDFF"/>
+<text x="712.0" y="252.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[512, 768)</text>
+<rect x="271" y="230" width="89" height="35" rx="5" fill="#DBEDFF"/>
+<text x="315.5" y="252.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">0 → 1</text>
+<rect x="822" y="230" width="190" height="35" rx="5" fill="#DBEDFF"/>
+<text x="917.0" y="252.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[512, 768)</text>
+<rect x="378" y="230" width="179" height="35" rx="5" fill="#EFF4FA"/>
+<text x="467.5" y="252.94" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">直写  |  槽 0</text>
+<path d="M569 247h35m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="24" y="269" width="133" height="35" rx="5" fill="#DBEDFF"/>
+<text x="90.5" y="291.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[768, 769)</text>
+<rect x="178" y="269" width="89" height="35" rx="5" fill="#DBEDFF"/>
+<text x="222.5" y="291.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">0 → 0</text>
+<rect x="617" y="269" width="190" height="35" rx="5" fill="#DBEDFF"/>
+<text x="712.0" y="291.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[768, 769)</text>
+<rect x="271" y="269" width="89" height="35" rx="5" fill="#DBEDFF"/>
+<text x="315.5" y="291.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">0 → 1</text>
+<rect x="822" y="269" width="190" height="35" rx="5" fill="#DBEDFF"/>
+<text x="917.0" y="291.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">[768, 769)</text>
+<rect x="378" y="269" width="179" height="35" rx="5" fill="#EFF4FA"/>
+<text x="467.5" y="291.94" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">直写  |  槽 1</text>
+<path d="M569 286h35m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="24" y="323" width="133" height="35" rx="5" fill="#D4F5EB"/>
+<text x="90.5" y="345.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[0, 256)</text>
+<rect x="178" y="323" width="89" height="35" rx="5" fill="#D4F5EB"/>
+<text x="222.5" y="345.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">1 → 0</text>
+<rect x="617" y="323" width="190" height="35" rx="5" fill="#D4F5EB"/>
+<text x="712.0" y="345.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[769, 1025)</text>
+<rect x="271" y="323" width="89" height="35" rx="5" fill="#D4F5EB"/>
+<text x="315.5" y="345.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">1 → 1</text>
+<rect x="822" y="323" width="190" height="35" rx="5" fill="#D4F5EB"/>
+<text x="917.0" y="345.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[769, 1025)</text>
+<rect x="378" y="323" width="179" height="35" rx="5" fill="#EFF4FA"/>
+<text x="467.5" y="345.94" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">槽 0  |  直写</text>
+<path d="M569 340h35m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="24" y="362" width="133" height="35" rx="5" fill="#D4F5EB"/>
+<text x="90.5" y="384.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[256, 512)</text>
+<rect x="178" y="362" width="89" height="35" rx="5" fill="#D4F5EB"/>
+<text x="222.5" y="384.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">1 → 0</text>
+<rect x="617" y="362" width="190" height="35" rx="5" fill="#D4F5EB"/>
+<text x="712.0" y="384.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[1025, 1281)</text>
+<rect x="271" y="362" width="89" height="35" rx="5" fill="#D4F5EB"/>
+<text x="315.5" y="384.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">1 → 1</text>
+<rect x="822" y="362" width="190" height="35" rx="5" fill="#D4F5EB"/>
+<text x="917.0" y="384.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[1025, 1281)</text>
+<rect x="378" y="362" width="179" height="35" rx="5" fill="#EFF4FA"/>
+<text x="467.5" y="384.94" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">槽 1  |  直写</text>
+<path d="M569 379h35m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="24" y="401" width="133" height="35" rx="5" fill="#D4F5EB"/>
+<text x="90.5" y="423.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[512, 768)</text>
+<rect x="178" y="401" width="89" height="35" rx="5" fill="#D4F5EB"/>
+<text x="222.5" y="423.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">1 → 0</text>
+<rect x="617" y="401" width="190" height="35" rx="5" fill="#D4F5EB"/>
+<text x="712.0" y="423.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[1281, 1537)</text>
+<rect x="271" y="401" width="89" height="35" rx="5" fill="#D4F5EB"/>
+<text x="315.5" y="423.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">1 → 1</text>
+<rect x="822" y="401" width="190" height="35" rx="5" fill="#D4F5EB"/>
+<text x="917.0" y="423.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[1281, 1537)</text>
+<rect x="378" y="401" width="179" height="35" rx="5" fill="#EFF4FA"/>
+<text x="467.5" y="423.94" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">槽 0  |  直写</text>
+<path d="M569 418h35m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="24" y="440" width="133" height="35" rx="5" fill="#D4F5EB"/>
+<text x="90.5" y="462.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[768, 769)</text>
+<rect x="178" y="440" width="89" height="35" rx="5" fill="#D4F5EB"/>
+<text x="222.5" y="462.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">1 → 0</text>
+<rect x="617" y="440" width="190" height="35" rx="5" fill="#D4F5EB"/>
+<text x="712.0" y="462.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[1537, 1538)</text>
+<rect x="271" y="440" width="89" height="35" rx="5" fill="#D4F5EB"/>
+<text x="315.5" y="462.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">1 → 1</text>
+<rect x="822" y="440" width="190" height="35" rx="5" fill="#D4F5EB"/>
+<text x="917.0" y="462.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">[1537, 1538)</text>
+<rect x="378" y="440" width="179" height="35" rx="5" fill="#EFF4FA"/>
+<text x="467.5" y="462.94" font-size="16" fill="#334E69" font-weight="600" text-anchor="middle">槽 1  |  直写</text>
+<path d="M569 457h35m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<text x="26" y="516" font-size="16" fill="#172F4D" font-weight="600" text-anchor="start">示例  ·  第 2 轮，卡 1 的 A₁ [512, 768) 乘 B，前 512 列经槽 0 发往卡 0，写入 Y₀ [1 281, 1 537)。</text>
+<text x="26" y="543" font-size="16" fill="#486480" font-weight="400" text-anchor="start">第 3 轮只剩 1 行。每卡最终得到 [1 538, 512]，纵向按来源卡号排列。</text>
+</g>
+</svg>

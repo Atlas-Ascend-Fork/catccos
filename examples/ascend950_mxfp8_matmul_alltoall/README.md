@@ -1,101 +1,68 @@
-# `ascend950_mxfp8_matmul_alltoall` 示例（切 M 轴 / 切 N 轴）
+# Ascend 950 MXFP8 MatMul + AllToAll（切 N 轴）
+
+[main.cpp](main.cpp) · [English](README_en.md)
 
 ## 功能说明
 
-- 算子功能：完成 MXFP8 量化的 Matmul 计算与 AlltoAll 通信的融合，**先计算后通信**，
-  支持沿 **M 轴**（首维）和沿 **N 轴**（末维）两种 AlltoAll 切分方式：
-  - **切 M 轴**：将每卡计算结果沿 M 维均匀分成 `rankSize` 份分发，通信后每卡仍持有
-    `(M, N)` 全量结果，但行段来自不同卡（行所有权置换）。
-  - **切 N 轴**：将每卡计算结果沿 N 维均匀分成 `rankSize` 份分发，通信后每卡持有
-    `(rankSize*M, N/rankSize)`（行聚集 + 列分散），详见 [语义对比](#语义对比)。
-- 计算公式：假设每卡 `A_i` 的 shape 为 `(M, K)`（各卡行分片、互不相同），共享权重
-  `B` 的 shape 为 `(K, N)`，`rankSize` 为 NPU 卡数，`blockSize = 32`。
+每卡对 MXFP8 输入按缩放因子反量化，得到逻辑乘积 `C_i = A_i @ B`，再沿 N 轴均分。令 `w = N/RankSize`，目标卡 j 收集各来源的第 j 个列块，输出满足 `D_j[i*M:(i+1)*M, :] = C_i[:, j*w:(j+1)*w]`。
 
-  - **切 M 轴**（M-axis split）：
+| 支持产品型号 | 通信方式 |
+| --- | --- |
+| Ascend 950PR&950DT 系列产品 | UDMA GET。各卡直接保留自己的列块，通过 UDMA 从其他来源的对称区读取所需列块。 |
 
-    $$
-    computeOut_i = \sum_{0}^{\left \lfloor \frac{K}{blockSize=32} \right \rfloor} (A_i @ B * (aScale_i * bScale)) + bias \\
-    permutedOut_i = computeOut_i.view(rankSize,\ M / rankSize,\ N) \\
-    output = AlltoAll(permutedOut_i).view(M,\ N)
-    $$
+## 样例参数说明
 
-    通信语义：
-    - 每卡 `i` 计算 `C_i = dequant(A_i) @ dequant(B)` 得到 `(M, N)` 全量结果。
-    - 将 `C_i` 沿 M 维均匀分成 `rankSize` 份，`chunkM = M / rankSize`，
-      `chunk[j] = C_i[j*chunkM : (j+1)*chunkM, :]` 发给 rank `j`。
-    - AlltoAll 后每卡 `j` 持有输出 `D_j`，shape 为 `(M, N)`，其中行块
-      `[i*chunkM : (i+1)*chunkM]` 来自 rank `i`（即各卡不同行段拼装而成）。
+`RankSize` 为参与通信的卡数，每卡一个 rank。下表给出每卡的逻辑形状。
 
-  - **切 N 轴**（N-axis split）：
+| 参数 | 输入输出 | Shape | 类型 | 说明 |
+| --- | --- | --- | --- | --- |
+| `A` | 输入 | `[M, K]` | MXFP8 E4M3 | 各卡独立的行分片。 |
+| `B` | 输入 | `[K, N]` | MXFP8 E4M3 | 各卡使用相同权重，按行存储。 |
+| `aScale` | 输入 | `[M, K/32]` | FP8 E8M0 | A 每行沿 K 轴每 32 个值共用一个缩放因子。 |
+| `bScale` | 输入 | `[K/32, N]` | FP8 E8M0 | B 每列沿 K 轴每 32 个值共用一个缩放因子。 |
+| `D` | 输出 | `[RankSize × M, N/RankSize]` | FP16 | 第 i 段对应来源 i 的 M 行。 |
 
-    $$
-    computeOut_i = \sum_{0}^{\left \lfloor \frac{K}{blockSize=32} \right \rfloor} (A_i @ B * (aScale_i * bScale)) + bias \\
-    permutedOut_i = computeOut_i.view(M,\ rankSize,\ N / rankSize).permute(1,\ 0,\ 2) \\
-    output = AlltoAll(permutedOut_i).view(rankSize * M,\ N / rankSize)
-    $$
+## 使用约束
 
-    通信语义：
-    - 每卡 `i` 计算 `C_i = dequant(A_i) @ dequant(B)` 得到 `(M, N)` 全量结果。
-    - 将 `C_i` 沿 N 维均匀分成 `rankSize` 份，`chunkN = N / rankSize`，
-      `chunk[j] = C_i[:, j*chunkN : (j+1)*chunkN]` 发给 rank `j`。
-    - AlltoAll 后每卡 `j` 持有输出 `D_j`，shape 为 `(rankSize*M, N/rankSize)`，
-      其中行块 `[i*M : (i+1)*M]` 来自 rank `i`（列段属于自己的卡）。
+- `M`、`K`、`N` 均为正整数，运行脚本在单机最多启动 8 个 rank。
+- `run.sh` 跳过 M 或 N 不能被 RankSize 整除的用例。当前 `main.cpp` 选择 `N0=256`，还要求 `N/RankSize` 为 256 的倍数，确保一个矩阵块完全落在同一目标卡的列区间内。
+- Host 要求 `AIC 核数 × commInterval` 能被 `RankSize` 整除，本例 `commInterval=3`。
+- Host 内存分配要求 `K` 必须为 64 的倍数。相邻两组缩放因子成对存储，`aScale` 和 `bScale` 的存储形状分别为 `[M, K/64, 2]` 和 `[K/64, N, 2]`。
 
-## 语义对比
+### 切分方向
 
-| 维度 | 切 M 轴 | 切 N 轴 |
-| :--: | :------------------ | :----------------------------------- |
-| 切分轴 | M（首维） | N（末维） |
-| reshape | `view(rankSize, M/rankSize, N)` | `view(M, rankSize, N/rankSize).permute(1, 0, 2)` |
-| 输出 shape | `(M, N)`（形状不变，行所有权置换） | `(rankSize*M, N/rankSize)`（行聚集 + 列分散） |
-| 通信后每卡持有 | 全 M、全 N（行段来自不同卡） | 全 M（拼装）、N/rankSize（列段属于自己的卡） |
+当前 [模板实例化](ascend950_mxfp8_matmul_alltoall_device.h) 选择 `MatmulAllToAllMxSliceN`，[运行脚本](scripts/run.sh) 使用 [沿 N 轴的参考数据](scripts/gen_data_slice_n.py)。另一个 [沿 M 轴的脚本](scripts/gen_data_slice_m.py) 对比的是将每卡乘积切成 `[M/RankSize, N]` 行块、再拼成 `[M, N]` 的语义。两种结果元素总数相同，排列不同。仅更换参考数据脚本无法切换内核的切分方向。
 
-## 约束说明
+## 代码组织
 
-- `rankSize`（NPU 卡数）：支持 2、4、8 卡。
-- 切 M 轴时，`M` 必须能被 `rankSize` 整除（均匀 AllToAll 要求），`chunkM = M / rankSize`。
-- 切 N 轴时，`N` 必须能被 `rankSize` 整除（均匀 AllToAll 要求），`chunkN = N / rankSize`。
-- `K` 建议为 64 的倍数（MXFP8 scale 按 `blockSize=32` 分组对齐要求）。
-- 输入 `A_i` 为 `(M, K)`，各卡不同；输入 `B` 为 `(K, N)`，各卡相同（共享权重）。
-- 输入/输出数据类型：
-  - 输入矩阵 A/B：MX FP8（`float8_e4m3`）
-  - 输入 Scale：MX FP8 Scale（`float8_e8m0`），按 `blockSize=32` 分组
-  - 输出矩阵 D：`half`（`float16`）
+```text
+ascend950_mxfp8_matmul_alltoall/
+├── ascend950_mxfp8_matmul_alltoall_device.h  # Kernel 与通信模板实例化
+├── ascend950_mxfp8_matmul_alltoall_host.h    # Host 参数和算子封装
+├── main.cpp                                  # 输入、下发和校验
+└── scripts/                                  # 构建、运行和参考数据
+```
 
-## 使用方式
+## 编译运行与验证
 
-1. **编译项目**
-   进入示例目录并执行编译脚本：
-   ```bash
-   cd examples/ascend950_mxfp8_matmul_alltoall
-   bash scripts/build.sh
-   ```
+按[仓库说明](../../README.md)加载 CANN 环境并准备 Python 依赖。从仓库根目录执行以下命令。
 
-2. **运行 `ascend950_mxfp8_matmul_alltoall` 示例程序**
-   在示例目录下执行运行脚本：
-   ```bash
-   bash scripts/run.sh <device_list>
-   ```
+构建脚本会清空仓库根目录的 `build/`，请先保留需要的构建产物。
 
-   - **参数说明**：
-     - `device_list`：指定用于运行的设备（NPU）编号列表，以逗号分隔。
-     - 示例：使用第6和第7个NPU设备运行 `ascend950_mxfp8_matmul_alltoall` 双卡示例：
-       ```bash
-       bash scripts/run.sh 6,7
-       ```
+```bash
+cd examples/ascend950_mxfp8_matmul_alltoall
+bash scripts/build.sh
+bash scripts/run.sh 0,1
+```
 
-   - **切换切分方式**：
-      - 切 N 轴（默认）：`scripts/run.sh` 默认调用
-        `scripts/gen_data_slice_n.py` 生成 golden 数据，输出 shape 为 `(rankSize*M, N/rankSize)`。
-     - 切 M 轴：将 `scripts/run.sh` 中的数据生成脚本由 `gen_data_slice_n.py` 改为
-       `scripts/gen_data_slice_m.py`，输出 shape 为 `(M, N)`（行所有权置换）。
-       两种方式下 `verify_result.py` 的调用参数保持一致（输出元素总数均为 `M*N`）。
+脚本用法为 `bash scripts/run.sh device_list`。`device_list` 为逗号分隔的 NPU 编号，上例使用设备 6 和 7。
 
-   - **配置计算规模**：
-     矩阵形状参数（M、K、N）可在配置文件 `scripts/test_shapes.csv` 中进行设置。
-     修改该文件以定义测试用例的输入维度。
+在 [scripts/test_shapes.csv](scripts/test_shapes.csv) 中按 `M,K,N` 列顺序设置用例。
 
-   - **数据格式**：
-     - 输入矩阵A/B：MX FP8 (float8_e4m3)
-     - 输入Scale：MX FP8 Scale (float8_e8m0)
-     - 输出矩阵D：half (float16)
+### 结果验证
+
+脚本逐行生成输入和参考结果，启动各 rank 后调用 [verify_result.py](../utils/verify_result.py) 校验。每个 rank 的 `output_<rank>.bin` 都要与对应的 `golden_<rank>.bin` 比较通过。每项校验均应显示 `PASS`。
+
+## 相关文档
+
+[算子总览](../../docs/zh/operators.md) · [`ascend950_matmul_alltoall_mx_slice_n.hpp` 模板](../../docs/zh/api/dgemm/kernel/ascend950_matmul_alltoall_mx_slice_n.md)

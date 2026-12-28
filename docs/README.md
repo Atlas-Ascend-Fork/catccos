@@ -1,63 +1,47 @@
-# CATCCOS 文档
+# CATCCOS 项目文档
 
-[English](README_en.md)
+[English](README_en.md) · [代码仓](../README.md)
 
-## 从哪里开始
+CATCCOS 把矩阵乘、量化等计算与多卡通信编排到同一套算子模板中。以 [AllGather + MatMul](zh/operators/implementation_patterns.md) 为例，保留 CATLASS 的矩阵乘组件，增加跨卡搬运、任务调度和同步。
 
-| 开发任务 | C++ 模板 | Python DSL |
-| --- | --- | --- |
-| 运行第一个算子 | [快速上手](zh/quickstart.md) | [构建并验证 Matmul-ReduceScatter](zh/dsl/quickstart.md) |
-| 查找样例 | [算子与硬件支持](zh/operators.md) | [融合算子样例](../python/tla_dist_dsl/README.md) |
-| 编写 kernel | [分层 API](zh/api/api.md) | [通信 API 速查](zh/dsl/api.md) |
-| 设计计算和通信流水 | [实现模式](zh/operators/implementation_patterns.md) · [CommSwizzle 调度](zh/comm_swizzle/comm_swizzle_algorithm.md) | [QuantMatmul-AllToAll 分轮通信与带宽测试](zh/dsl/quant_matmul_alltoall.md) |
+## 1 开发实践
 
-提交代码前请阅读 [Pre-commit 指南](zh/pre-commit-guide.md)。下文介绍 C++ 模板的层级和源码目录。
+### 开发流程
 
-## 模板分层架构
+- `01` [快速开始](zh/quickstart.md)　在两张卡上编译、运行并校验 MatMul + ReduceScatter。
+- `02` [模板选择指南](zh/design/template_selection.md)　根据算子语义、芯片和通信方式选择 Kernel、Block 和 Tile。
+- `03` [Host 组装与 Kernel 开发](zh/operators/implementation_patterns.md) · [组装代码](zh/operators/allgather_matmul.md)　从输入张量到算子启动，逐层选择模板。
+- `04` [Kernel 流水与核间同步](zh/operators/implementation_patterns.md)　组织 AIC/AIV 流水和槽位同步。
+- `05` [Tile 搬运](zh/api/comm/tile/tile_remote_copy.md)　选择读写方向和通信方式，传入源、目的张量及布局。
+- `06` [后处理](zh/api/epilogue/block/README.md)　在矩阵乘后接入量化、反量化或激活函数。
 
-CATCCOS 沿 CATLASS 风格分为四层，自顶向下组合：
+### 调测与提交
 
-| 层级 | 命名空间 / 路径 | 职责 |
-|------|----------------|------|
-| **Kernel** | `Catccos::DGemm::Kernel::*`、`Catccos::Comm::Kernel::*` | 完整融合算子，编排计算与通信流水线 |
-| **Block** | `Catccos::DGemm::Block::*`、`Catccos::Comm::Block::*` | 单核 MMAD 或通信块逻辑及调度 |
-| **Tile** | `Catccos::Comm::Tile::*` | 远端数据搬运（Put/Get，MTE/UDMA/RDMA） |
-| **Basic** | `AscendC::*`、ACLSHMEM | 硬件指令与对称内存原语 |
+- [提交前检查](zh/pre-commit-guide.md)　配置和执行代码检查。
 
-头文件目录：
+## 2 算子样例
 
-```text
-include/catccos/
-├── catccos.hpp           # 核心工具（CommSwizzle、坐标辅助）
-├── dgemm/                # 分布式 GEMM 融合
-│   ├── kernel/           # 融合 Kernel 模板
-│   ├── block/            # 计算调度与 swizzle
-│   └── device/           # DeviceDGemm 主机侧启动器
-├── comm/                 # 远端内存与集合通信
-│   ├── block/
-│   ├── tile/
-│   └── kernel/           # 纯通信 Kernel
-├── epilogue/             # 量化/反量化 epilogue
-└── detail/               # CopyDirect、CopyTransport 等枚举
-```
+[算子清单](zh/operators.md)　按硬件平台、数据类型和通信方式选择样例。
 
-分层示意图见项目根目录 [README](../README.md) 中的 `docs/zh/images/api_level.drawio.svg`。
+| 样例 | 主要内容 |
+| --- | --- |
+| [AllGather + MatMul](../examples/allgather_matmul/README.md) | 聚集各卡输入 A，按来源卡依次写入矩阵乘结果。 |
+| [QuantMatmul + AllToAll](../examples/ascend950_quant_matmul_alltoall/README.md) | 分轮计算，按列分发乘积，复用两个发送槽。 |
+| [分层 AllToAll](../examples/ascend950_hierarchical_alltoall/README.md) | 按对端选择 MTE、UDMA、RDMA，分别传输数据和缩放因子。 |
+| [Dispatch + FFN + Combine](../examples/ascend950_dispatch_ffn_combine/README.md) | 将 Token 路由到专家，计算后按原始位置合并结果。 |
 
-## 硬件平台
+## 3 通算融合设计
 
-| 平台标识 | 说明 |
-|---------|------|
-| **Atlas A2系列产品、Atlas A3系列产品** | 标注这两个产品系列的算子同时支持Atlas A2系列产品和Atlas A3系列产品 |
-| **Ascend 950PR&950DT系列产品** | 标注为“Ascend 950PR&950DT系列产品”的算子仅支持该产品系列，示例目录前缀为 `ascend950_*` |
+- `01` [分层设计](zh/design/README.md)　Host、Kernel、Block 和 Tile 的分工。
+- `02` [通信方式与分组](zh/design/transport.md)　选择搬运方向、链路和队列。
+- `03` [Swizzle 策略](zh/design/swizzle.md)　按核号和任务号定位矩阵块及目标卡。
+- `04` [双缓冲流水](zh/design/pipeline.md)　对照双卡矩阵图理解计算与通信如何重叠。
+- `05` [同步机制](zh/design/synchronization.md)　判断何时可以读取结果或覆盖缓冲区。
 
-算子与平台的对应关系见 [算子总览](zh/operators.md)。
+## 4 C++ API
 
-## 相关目录
+[CATCCOS API 列表](zh/api/README.md)　按组件分类查找模板、函数原型、参数和调用示例。
 
-| 目录 | 说明 |
-|------|------|
-| [examples/](../examples/CMakeLists.txt) | C++ 样例和 PyTorch 绑定的构建入口 |
-| [python/tla_dist_dsl/](../python/tla_dist_dsl/README.md) | Python DSL、编译器和多卡样例 |
-| [include/catccos/](../include/catccos/catccos.hpp) | 模板头文件（header-only 库） |
-| [utils/](../utils/info.h) | 共享 Host 代码（算子注册、SHMEM 初始化等） |
-| [tools/](../tools/README.md) | AscendTimer 性能采集工具 |
+## 5 常见问题
+
+[FAQ](zh/FAQ.md)　出现异常时，按第一个失败的阶段查找原因。

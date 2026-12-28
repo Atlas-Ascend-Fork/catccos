@@ -1,14 +1,44 @@
-# GroupedMatmulAlltoAllvSmallM
+# GroupedMatMul + AllToAllV (small M)
 
-This sample is a migration template that calls SHMEM through the backbone `OperatorRegistry` / `CatccosOperator`. It supports Atlas A2 products, FP16, RowMajor A, and RowMajor/ColumnMajor B (transB=0/1).
+[main.cpp](main.cpp) · [简体中文](README.md)
 
-Run it in a Bash shell with initialized conda in the repository root directory. For build dependencies and tool version requirements, see [Repository Environment Preparation](../../README_en.md). The Python environment needs mutually compatible `torch`, `torch_npu`, `numpy`, and `scipy` installed; dual-golden generation actually calls the NPU. The current verification environment is CANN 9.1.1, PyTorch/torch_npu 2.12.0, and the `zystorch` environment.
+## Overview
 
-`setup.sh` initializes the repository submodules and, when needed, builds and loads SHMEM; the first run requires access to the submodule sources. If a SHMEM installation matching the submodule versions of this repository already exists, you can load its `install/set_env.sh` first, and the common setup reuses it. The following CANN default path can be changed to the local installation directory through `CANN_INSTALL_PATH`.
+Each rank performs grouped matrix multiplication using local expert weights and returns the results to the source ranks according to the token count table. Each source receives M rows in global expert order.
+
+| Supported hardware | Communication |
+| --- | --- |
+| Atlas A2 series products | The AIV uses MTE PUT to write each group's results to the source rank's SHMEM shard. |
+
+## Sample parameters
+
+`RankSize` is the number of participating NPUs, with one rank per NPU. `E` is the total number of experts and `L = E / RankSize` is the number per rank. The table lists logical shapes per rank.
+
+| Parameter | Direction | Shape | Type | Description |
+| --- | --- | --- | --- | --- |
+| `A` | Input | `[M, K]` | FP16 | Input grouped by local expert and source rank. |
+| `B` | Input | `[L, K, N]` | FP16 | One set of weights per local expert. `transB` controls the physical layout. |
+| `tokensPerExpert` | Input | `[RankSize, E]` | INT32 | Entry `i`, `j` counts the tokens that source rank i assigns to expert j. |
+| `C` | Output | `[M, N]` | FP16 | Valid results returned to this rank. |
+
+The expert-side input `A` and returned result `C` are both described with `M` rows because the sample data generator uses balanced routing. With non-uniform routing, the expert input row count is the total received by local experts, while the returned result row count is the total originally sent by this rank.
+
+## Constraints
+
+- The scripts run on a single host. CSV regression tests support 2, 4, 8 or 16 NPUs. Individual cases support 2 to 16 NPUs. Devices must be able to access one another through SHMEM. List distinct device IDs in ascending order.
+- M, N and K must be positive integers in the `uint32_t` range. A always uses row-major storage. Store B as `[K, N]` for `transB = 0` (default) or `[N, K]` for `transB = 1`.
+- For both layouts, the script generates the ACLNN reference from untransposed inputs first, which requires `K, N ≤ 65535`. The limits below apply to the 1 GiB SHMEM data region on each NPU. Inputs, outputs, synchronization flags, workspace and reference data require additional memory.
+- `local_experts` defaults to 2 and must be a positive integer. `RankSize × local_experts` must fit in `uint32_t`. M must be divisible by `RankSize`. All ranks use the same nonnegative count table, with each row summing to M. The row order in A must match the counts.
+- Symmetric memory is partitioned by destination rank. The shared data must satisfy `2 × RankSize × M × N < 1073741824` bytes. The sample allocates A to the required capacity and fills unused rows with zeros.
+
+## Build, run and verify
+
+### Build and run one case
+
+Run the commands from the repository root in Bash. Follow the [repository README](../../README_en.md) to prepare a CANN toolkit, PyTorch and `torch_npu` environment for the target hardware. If a compatible SHMEM installation is available, source its `install/set_env.sh` first.
 
 ```bash
 source "${CANN_INSTALL_PATH:-/usr/local/Ascend/ascend-toolkit}/set_env.sh"
-conda activate zystorch
 source examples/utils/setup.sh
 export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"
 python -c 'import torch, torch_npu, numpy, scipy'
@@ -18,44 +48,32 @@ CATCCOS_SEED=2026 bash examples/grouped_matmul_alltoallv_small_m/scripts/run.sh 
     /tmp/catccos-build/bin "$run_root/case"
 ```
 
-`0,2` is an example of two devices; replace it with the device IDs available on the local machine that support SHMEM mutual access. The build directory should be empty or nonexistent on first use, and can later be shared by the four samples of this branch; after switching the source directory, the CANN/SHMEM installation, or switching to Ascend 950PR&950DT products, use a new directory instead to avoid reusing the old CMake cache. This sample targets Atlas A2 products, with the build target `dav-c220`. At runtime, keep the complete `bin` directory, which contains the executable and its dependent `libgrouped_matmul_alltoallv_small_m_impl.so`, and load the preceding environment in the running terminal.
+The target is `dav-c220`. Start with an empty build directory and use a new directory after changing the source, CANN, SHMEM or hardware. Keep the entire `bin/` directory, including `libgrouped_matmul_alltoallv_small_m_impl.so`.
 
-CSV batch regression (reads [scripts/test_shapes.csv](scripts/test_shapes.csv) of this sample):
+### Run a CSV batch
 
 ```bash
 bash examples/grouped_matmul_alltoallv_small_m/scripts/run.sh 0,2 /tmp/catccos-build/bin
 ```
 
-The CSV invocation format is `run.sh device_id_list [bin_dir [new_output_dir]]`. `bin_dir` defaults to `/tmp/catccos-build/bin`, consistent with the default build directory of `build.sh`; when the output directory is not specified, a temporary directory is created automatically and its path is printed. The result of each row is placed under `case-<index>/`, and a run or accuracy check failure of any row makes the whole batch return a non-zero exit code. The specified output directory must not exist yet.
-
-The first three CSV columns follow the `M,K,N` order of other samples, and the following columns record `transB`, `local_experts`, and `seed`. The current cases cover aligned sizes and unaligned tail blocks, as well as transB=0/1. CSV regression supports 2, 4, 8, and 16 cards. The fixed seed=2026 makes the data reproducible in the same Python/PyTorch environment, avoiding accuracy determination fluctuations caused by re-drawing random inputs each time. After modifying the shapes, seeds, or toolchain, re-verification is required; the shapes alone cannot guarantee that arbitrary random inputs pass.
-
-Script parameters for a single custom shape:
+The columns in [scripts/test_shapes.csv](scripts/test_shapes.csv) are `M,K,N,transB,local_experts,seed`. Each row supplies the seed for its data. Custom cases take `M N K` in that order and use random data by default. Set `CATCCOS_SEED=2026` to reproduce a case in the same environment.
 
 ```text
+run.sh device_id_list [bin_dir [new_output_dir]]
 run.sh device_id_list M N K bin_dir new_output_dir [local_experts [transB]]
-```
-
-The custom mode still uses random inputs by default; set `CATCCOS_SEED=2026` before the command to reproduce the inputs. This setting takes effect through the optional `--seed` parameter of the common generator, and the CSV mode uses the seeds recorded in each row. `new_output_dir` must not exist yet.
-
-Binary parameters:
-
-```text
 grouped_matmul_alltoallv_small_m rank_size rank_id ip_port M N K data_path [device_id_list [local_experts [transB]]]
 ```
 
-The B file of each expert is stored as K×N / N×K for transB=0/1 respectively. M is the number of output tokens per rank, `local_experts` defaults to 2, and EP equals the number of ranks. The common generator requires M to be divisible by the number of ranks. The inputs are `a_gm_<id>.bin`, `b_gm_<id>.bin`, and `global_tokens_per_expert_<id>.bin`; the sample allocates the capacity required by the kernel and fills the remaining A space with zeros. Of the output `output_<id>.bin`, the first M rows are valid results, and the rest are zero-padded to ranks × M rows, consistent with the common golden file.
+`bin_dir` defaults to `/tmp/catccos-build/bin`. If you specify `new_output_dir`, it must not exist yet. Omit it for a temporary directory in batch mode. The script sets `ASCEND_RT_VISIBLE_DEVICES` and passes local IDs `0,1,…` to the program. For direct launches, start one process per rank and use the same layout, shape and communication parameters on every rank.
 
-`run.sh` directly calls `gen_data_gmm_alltoallv.py gmmata --double-golden` to generate the CPU FP32 and ACLNN FP16 dual goldens, launches each rank to execute once, and then calls the common `verify_result.py --golden_low`. The accuracy formula and threshold follow the common implementation. All data of a single case is located under `output/` in its output directory; the generation log is `gen-data.log`, the run log is `rank-<id>.log`, and the verification log is `verify-<id>.log`; a run or verification failure returns a non-zero exit code.
+`CATCCOS_PORT` defaults to 18871 and `CATCCOS_TIMEOUT` to 120 seconds per rank, excluding generation and verification time. Concurrent jobs need separate ports, output directories and idle devices.
 
-The custom mode supports 2–16 cards, and M must be divisible by the number of cards; for example, the M=32 case provided with the repository can be used with 2, 4, 8, and 16 cards. The device IDs in the script must be unique and sorted in ascending order (required by the visible device list of the current CANN). All modes require M/N/K to be positive integers; transA is fixed to 0, and transB defaults to 0.
+### Verify the results
 
-The shared data area is sharded by target rank, requiring `2 × ranks × M × N < 1073741824` bytes. `local_experts` must be a positive integer, and `ranks × local_experts` must not exceed the uint32_t upper limit. When you provide your own token table, all ranks must use the same non-negative int32 table with shape `[ranks, ranks × local_experts]`, the sum of each row equaling M; the expert grouping of A and the source rank order must be consistent with the table. The common generator already satisfies these conventions.
+Input files are `a_gm_<id>.bin`, `b_gm_<id>.bin` and `global_tokens_per_expert_<id>.bin`. The first M rows in `output_<id>.bin` are valid. Zero padding extends the file to `RankSize × M` rows.
 
-Using `run.sh` also requires `K <= 65535` and `N <= 65535`, which is the inner-axis limit of the current A2 common ACLNN dual-golden invocation; the preceding kernel constraints must still be satisfied at the same time. The generator first computes the golden with non-transposed inputs and then dumps the files according to transB, so both transB=0/1 have this limit.
+The script runs `gen_data_gmm_alltoallv.py gmmata --double-golden` to generate CPU FP32 and ACLNN FP16 references and `verify_result.py --golden_low` to compare results. In batch mode, each row gets a `case-<number>/` directory. The `output/` subdirectory holds the data. The files `gen-data.log`, `rank-<id>.log` and `verify-<id>.log` record generation, execution and verification, respectively. All checks should report `PASS`. Any failure returns a nonzero exit code.
 
-The preceding capacity constraints target the fixed 1 GiB SHMEM data area per card and do not represent the total memory requirement; memory must also be reserved for synchronization flags, A/B/C, and the workspace, and generating dual goldens also requires host memory and NPU memory. M/N/K must be representable as uint32_t, and even if the capacity constraints are satisfied, sufficient actual memory must be guaranteed.
+## Related documentation
 
-`run.sh` launches all ranks with the local loopback address, suitable for single-machine multi-card; it writes the device list into `ASCEND_RT_VISIBLE_DEVICES` and passes the local indices `0,1,...` within the visible devices to the binary. When calling the binary directly, the device numbers must also be consistent with its visible device range, one process must be launched for each rank, and the shape, layout, and communication parameters of each rank must be kept consistent.
-
-The startup port can be set through `CATCCOS_PORT` (default 18871), and the run timeout in seconds of each rank can be set through `CATCCOS_TIMEOUT` (default 120, excluding data generation and accuracy verification). When running multiple tasks concurrently, use different ports, output directories, and idle devices.
+[`grouped_matmul_alltoallv_small_m.hpp` template](../../docs/en/api/dgemm/kernel/grouped_matmul_alltoallv_small_m.md) · [Operator overview](../../docs/en/operators.md)

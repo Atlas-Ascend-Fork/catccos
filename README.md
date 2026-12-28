@@ -1,121 +1,67 @@
-# CATCCOS
+<h1 align="center">CATCCOS</h1>
 
-[English](README_en.md)
+<p align="center">
+  <a href="README.md"><strong>中文</strong></a> |
+  <a href="README_en.md"><strong>English</strong></a>
+</p>
 
-CATCCOS（**CA**NN **T**emplates for **C**ompute-**C**ommunication **O**verlap **S**ubroutines）是昇腾计算-通信融合算子模板库。开发者可以用 C++ 模板或 Python DSL 将矩阵计算和跨卡通信编排到同一个 kernel 中，让不同数据块的计算与通信并行执行。
+<p align="center">
+  <a href="docs/README.md"><strong>项目文档</strong></a> |
+  <a href="docs/zh/operators.md"><strong>算子清单</strong></a> |
+  <a href="docs/zh/api/README.md"><strong>C++ API</strong></a> |
+  <a href="docs/zh/FAQ.md"><strong>常见问题</strong></a>
+</p>
 
-[文档索引](docs/README.md) · [C++ 快速上手](docs/zh/quickstart.md) · [Python DSL 快速上手](docs/zh/dsl/quickstart.md) · [DSL 样例](python/tla_dist_dsl/README.md)
+## 📌 简介
 
-## 🧩 模板分层设计
+CATCCOS（**CA**NN **T**emplates for **C**ompute-**C**ommunication **O**verlap **S**ubroutines）是面向昇腾多卡场景的通算融合算子模板库。以 [AllGather + MatMul](examples/allgather_matmul/README.md) 为例，每张卡先用本卡数据做矩阵乘，同时接收其他卡的数据。随后，当前批次的计算可与下一批数据的接收并行执行。
 
-![api_level](docs/zh/images/api_level.drawio.svg)
+**C++ 模板** 沿用 [CATLASS](https://gitcode.com/cann/catlass) 的[分层设计](docs/zh/design/README.md)。[Device 层](docs/zh/api/dgemm/device/device_dgemm.md)在 Host 侧启动算子，Kernel 层编排多轮计算与通信，Block 层为各核分配矩阵块和通信任务，Tile 层执行块内计算与数据搬运。开发者可以复用矩阵乘模板，按需替换[分块调度](docs/zh/design/swizzle.md)和[通信方式](docs/zh/design/transport.md)。
 
-[分层 API](docs/zh/api/api.md) · [算子总览](docs/zh/operators.md) · [通信调度](docs/zh/comm_swizzle/comm_swizzle_algorithm.md)
+<p align="center">
+  <img src="docs/images/allgather_matmul_layers.svg" alt="AllGather + MatMul 的 C++ 模板分层，AIC 计算矩阵乘，AIV 搬运输入" width="100%">
+</p>
+
+## ⚡️ 快速上手
+
+建议从双卡 **MatMul + ReduceScatter** 开始。两张卡分别计算矩阵乘，将结果逐元素相加，再沿行均分。卡 0 保留上半部分，卡 1 保留下半部分。
+
+- [快速开始](docs/zh/quickstart.md)　按机型选择样例，执行 `build.sh` 和 `run.sh`，确认每组用例均打印 `PASS`。
+- [算子开发](docs/zh/operators/implementation_patterns.md)　以 AllGather + MatMul 为例，学习如何在 Host 侧组装模板、传入参数并启动 Kernel。
+- [双缓冲流水](docs/zh/design/pipeline.md)　对照双卡示意图，查看每轮计算和通信读写的矩阵区域，以及缓冲区的复用时机。
 
 ## 📁 目录结构说明
 
 ```text
 catccos
-├── 3rdparty    # CATLASS、SHMEM 等依赖
-├── docs        # 文档（索引见 docs/README.md，算子见 docs/zh/operators.md）
-├── examples    # kernel使用样例
-├── include     # 模板头文件
-├── pre-commit  # CI 代码检查与自动格式化的配置文件
-├── python      # TLA Dist DSL、通算融合样例和测试
-├── tests       # 单元测试与动态 tiling 测试
-├── tools       # AscendTimer 打点计时工具
-└── utils       # 算子注册、日志、共享内存等通用辅助代码
+├── 3rdparty                # CATLASS、SHMEM 子模块
+├── docs                    # 开发指南、设计说明、API 参考和常见问题
+├── examples                # C++ 算子样例、编译运行脚本和精度校验
+├── include/catccos         # C++ 模板头文件
+│   ├── comm                # 通信调度、跨卡搬运与同步
+│   ├── dgemm               # 分布式矩阵乘与通算融合 Kernel
+│   └── epilogue            # 量化、反量化和激活等后处理
+├── pre-commit              # 代码检查与格式化配置
+├── tests                   # C++ 单元测试与动态 Tiling 测试
+├── tools                   # AscendTimer 计时工具
+└── utils                   # 算子注册、日志与内存管理
 ```
 
-## 💻 C++ 样例的软硬件要求
+## 💻 软硬件配套说明
 
-Python DSL 的工具链和硬件要求见[源码构建指南](docs/zh/dsl/build.md)。
+支持 `aarch64` 和 `x86_64` 架构下的 [CANN 兼容 Linux 系统](https://www.hiascend.com/hardware/compatibility)。请按产品型号安装配套的驱动、固件和 [CANN toolkit](https://www.hiascend.com/zh/cann/download)。
 
-- 硬件平台:
-  - **CPU**: `aarch64`/`x86_64`
-  - **NPU**: Atlas A2系列产品、Atlas A3系列产品、Ascend 950PR&950DT系列产品
-  - 各算子的具体硬件支持范围以[算子总览](docs/zh/operators.md)中的“硬件平台”列为准。
+| 昇腾产品 | C++ 所需 CANN 版本 |
+| --- | --- |
+| Atlas A2 / A3 系列 | 8.5.0 及以上 |
+| Ascend 950PR&950DT 系列产品 | 9.0.0 及以上（SHMEM UDMA 需 9.1.0 及以上） |
 
-  安装 CANN 时，请参考 [CANN 快速安装](https://www.hiascend.com/cann/download?versionId=794&ids=d803%2Ch0501%2Ch0601%2Ch0703&currentTab=1)，按版本、产品系列、CPU 架构和操作系统下载对应软件包，并执行页面提供的安装命令。不确定产品系列时，点击页面中的“我不知道硬件信息”按提示确认。
+上表依据仓库配套的 [CATLASS](https://gitcode.com/cann/catlass/blob/3c6444de040dfbbf0c46a60b2aefd64dd4530ad6/README.md) 和 [SHMEM](https://gitcode.com/cann/shmem/blob/7719d8845c83cf240c28ee243b7a33c5716deee6/docs/quickstart.md) 整理。使用 SHMEM UDMA 时还需 HDK 25.5.6 及以上版本。SIMT UDMA 要求 CANN 9.2.0 及以上版本。 SHMEM UDMA（CANN 9.1.0+、HDK 25.5.6+）用于基于 SHMEM 接口发起 UDMA 搬运的 C++ 样例。使用 `torch_npu` 生成或校验 ACLNN 参考结果、运行 PyTorch 扩展时，还需安装对应硬件平台的 `cann-ops` 软件包。各样例支持的硬件、通信方式与数据类型见[算子清单](docs/zh/operators.md)。
 
-- 软件版本:
-  - `gcc >= 7.5, < 13`（已测试`7.5`，`8.3`，`9.3`，`11.4`，建议使用9.3以上版本。）
-  - 使用默认的 Unix Makefiles 生成器构建样例时，要求 `CMake >= 3.20`（内核编译规则使用 `DEPFILE`）。
-  - `python >= 3.10, < 3.13`（当前 `requirements.txt` 约束的 NumPy 和 SciPy 版本不支持 Python 3.13。）
+| 依赖 | 版本要求 |
+| --- | --- |
+| GCC | 7.5 ≤ GCC < 13 |
+| CMake | 3.20 及以上 |
+| Python | 3.10–3.12，用于生成测试数据和校验结果。依赖见 [requirements.txt](requirements.txt)。 |
 
-- CANN版本:
-
-| CANN包类别 | 版本要求                    | 获取方式                                                                                                             |
-| ---------- | --------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| 社区版     | 8.5.0.alpha002 及之后版本 | [社区CANN包下载地址](https://www.hiascend.com/developer/download/community/result?cann=8.5.0.alpha002) |
-| 商用版     | 8.5.0及之后版本           | 请咨询对应Support/SupportE获取                                                                                       |
-
-- 安装CANN开发套件包:
-```bash
-chmod +x Ascend-cann-toolkit_<version>_linux-<arch>.run
-./Ascend-cann-toolkit_<version>_linux-<arch>.run --install
-```
-
-若通过 conda 渠道安装 CANN，工具链目录布局可能与 `.run` 安装不同：`bisheng` 可能位于
-`$ASCEND_HOME_PATH/compiler/ccec_compiler/bin/bisheng`，而不是
-`$ASCEND_HOME_PATH/tools/bisheng_compiler/bin/bisheng`。CATCCOS 的 CMake 会同时探测上述两种路径；若仍无法找到，可在 CMake 配置时显式传入 `-DCCEC=/path/to/bisheng`。
-
-## 🚀 C++ 快速上手
-
-以下步骤在两张卡上运行 `matmul_allreduce`。
-
-1. 安装 Python 依赖
-
-  在 CATCCOS 根目录下执行：
-
-  ```bash
-  python3 -m pip install -r requirements.txt
-  ```
-
-2. 配置环境变量(可选)
-
-  ```bash
-  # 用于统一配置 CANN、SHMEM、CATLASS 相关环境变量（默认使用Atlas A2系列产品的SHMEM构建配置）
-  source ./examples/utils/setup.sh
-
-  # Ascend 950PR&950DT系列产品的算子需指定 SoC 类型（首次编译 SHMEM 时生效）
-  source ./examples/utils/setup.sh -soc_type Ascend950
-  ```
-
-注意：
-- 配置环境变量时，若 CANN 未安装到默认路径，需先配置 `ASCEND_HOME_PATH` 环境变量。
-- 若 conda 安装 CANN 后将默认 `python3` 升级到 3.13 或更高版本，请新建并激活 Python 3.10 到 3.12 的环境后再执行 `python3 -m pip install -r requirements.txt`。
-- `bisheng`（clang 15.x）在 aarch64 上可能自动选择系统中最高版本的 GCC 后端，而不一定跟随 `update-alternatives`。若系统存在 GCC 14，请同时安装匹配的标准库开发包，例如 `sudo apt install libstdc++-14-dev`，否则首次构建 SHMEM 时可能出现 `fatal error: cstdint file not found` 等标准 C++ 头文件缺失错误。
-- 在部分 aarch64 系统 glibc 版本上，`bisheng` 可能触发 `/usr/include/aarch64-linux-gnu/bits/math-vector.h` 中 clang 相关的 NEON/SVE 向量声明兼容性问题。建议优先使用 CANN 配套或已验证的 OS / glibc 环境；若本地开发环境暂时无法调整，可通过在编译 include 路径前置一个本地 `bits/math-vector.h` 兼容 stub 作为临时规避，迁移到正式环境前应移除该 workaround。
-- 若使用 `examples` 下的编译脚本，可跳过此步骤（各算子 `build.sh` 会自动 source 并传入所需参数）。
-- `setup.sh` 的编译选项仅在 **首次** 构建 SHMEM（`3rdparty/shmem/install` 不存在）时生效；切换设备型号需删除该目录后重新执行，例如：
-  ```bash
-  rm -rf 3rdparty/shmem/install
-  source ./examples/utils/setup.sh -soc_type Ascend950
-  ```
-
-3. 编译算子样例
-进入examples下对应的算子目录并执行编译脚本，即可编译examples中的kernel代码。
-
-```bash
-cd examples/matmul_allreduce
-bash scripts/build.sh
-```
-
-4. 执行算子样例
-在示例目录下执行运行脚本，执行算子样例程序。
-
-```bash
-# bash scripts/run.sh <device_list>
-# device_list为选择的设备编号，以启动两卡执行任务为例
-bash scripts/run.sh 0,1
-```
-
-出现如下执行结果，说明算子运行成功，精度比较通过。
-```bash
-error num: 0
-PASS
-```
-
-## 🛠 代码检查说明
-代码检查请参考[pre-commit-guide.md](./docs/zh/pre-commit-guide.md)文档。
+[编译与运行常见问题](docs/zh/FAQ.md) · [提交前检查](docs/zh/pre-commit-guide.md)

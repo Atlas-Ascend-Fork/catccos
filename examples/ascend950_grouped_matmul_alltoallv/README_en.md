@@ -1,37 +1,64 @@
-### Usage
+# Ascend 950 GroupedMatMul + AllToAllV
 
-1. **Build the project**
-   Enter the sample directory and run the build script:
-   ```bash
-   cd examples/ascend950_grouped_matmul_alltoallv
-   bash scripts/build.sh
-   ```
+[main.cpp](main.cpp) · [简体中文](README.md)
 
-   The default `remote_atomic` build updates the target rank's progress counter with a remote atomic add. For PCIe links without remote atomic add support, build `local_atomic` so each rank publishes progress locally for its peers to read. Use the same mode on all ranks.
+## Overview
 
-   ```bash
-   CATCCOS_ALLTOALLV_REMOTE_ATOMIC=OFF bash scripts/build.sh
-   ```
+Each rank groups inputs by local expert and computes `C_e = A_e @ B_e` for each expert. It splits each result into variable-length row blocks by destination rank. After AllToAllV exchanges the blocks, each destination concatenates them in global expert order.
 
-2. **Run the `ascend950_grouped_matmul_alltoallv` sample program**
-   Run the run script in the sample directory:
-   ```bash
-   bash scripts/run.sh <device_list> [ep_size] [expert_num]
-   ```
+| Supported hardware | Communication |
+| --- | --- |
+| Ascend 950PR&950DT series products | Each receiver uses the count table and MTE GET to fetch its output blocks from symmetric memory on each expert's rank. |
 
-   - **Parameter description**:
-     - `device_list`: Specifies the comma-separated list of device (NPU) IDs used for running.
+## Sample parameters
 
-     - `ep_size`: Specifies the expert parallelism, which must be consistent with the number of devices (NPUs) used for running. If not explicitly specified, the default value is 2.
+`RankSize` is the number of NPUs, `E` is the global expert count and `P` is the expert parallelism degree (`ep_size`). Each rank hosts `L = E/P` experts. The table lists logical shapes per rank.
 
-     - `expert_num`: Specifies the number of experts. If not explicitly specified, the default value is 8.
+| Parameter | Direction | Shape | Type | Description |
+| --- | --- | --- | --- | --- |
+| `A` | Input | `[M, K]` | FP16 | Grouped by local expert and then ordered by destination rank. |
+| `B` | Input | `[L, K, N]` | FP16 | One K × N weight matrix per local expert. |
+| `localTokensPerExpert` | Input | `[E]` | INT32 | Rows this rank receives from each global expert. |
+| `globalTokensPerLocalExpert` | Input | `[RankSize, L]` | INT32 | Rows each local expert sends to each destination. The first dimension indexes destination ranks. |
+| `D` | Output | `[T, N]` | FP16 | Capacity for RankSize × M rows. The number of valid rows equals the sum of this rank's receive counts. |
 
-         Example: Use the 6th and 7th NPU devices to run the 2-card `ascend950_grouped_matmul_alltoallv` sample, with expert parallelism of 2 and 8 experts:
-       ```bash
-       # When modifying the run parameter configuration, the shape file may need to be updated in sync
-       bash scripts/run.sh 6,7 2 8
-       ```
+`A`, `B` and the output matrix use contiguous `RowMajor` storage. The Shape column describes the logical valid output, while device buffers and files are allocated for up to `RankSize × M` rows.
 
-   - **Configure the compute scale**:
-     Matrix shape parameters (M, K, N) can be set in the configuration file `scripts/test_shapes.csv`.
-     Modify this file to define the input dimensions of test cases.
+## Constraints
+
+- `M`, `K` and `N` must be positive integers. `run.sh` supports up to 8 ranks on a single host.
+- Set `ep_size` to the number of NPUs in this sample. `expert_num` must be a positive multiple of `ep_size`. Both count tables must describe the same token routing.
+- The generator assigns `M/RankSize` rows per destination, so `M` must be divisible by `RankSize`. When `P = RankSize`, the first M output rows on each rank are valid.
+- The host checks that `AIC count × commInterval` is divisible by `RankSize`. This sample sets `commInterval` to 10.
+
+The second default case in `scripts/test_shapes.csv` uses `M = 3124`, which is not divisible by 8. Change that row to an `M` divisible by 8 before an 8-NPU run.
+
+## Build, run and verify
+
+Follow the [repository README](../../README_en.md) to load the CANN environment and set up Python dependencies. Run these commands from the repository root.
+
+```bash
+cd examples/ascend950_grouped_matmul_alltoallv
+bash scripts/build.sh
+bash scripts/run.sh 0,1 2 8
+```
+
+Run `bash scripts/run.sh device_list [ep_size] [expert_num]`. `ep_size` defaults to 2 and `expert_num` to 8. Pass comma-separated NPU IDs in `device_list`. The example uses devices 6 and 7.
+
+The default `remote_atomic` strategy updates progress on the destination using remote atomic additions. If the PCIe link lacks remote atomic addition support, use the alternative build command below. With `local_atomic`, each rank updates its own counters and peers read them remotely. All ranks must use the same strategy.
+
+```bash
+CATCCOS_ALLTOALLV_REMOTE_ATOMIC=OFF bash scripts/build.sh
+```
+
+Specify test cases in [scripts/test_shapes.csv](scripts/test_shapes.csv) in `M,K,N` column order.
+
+When running on 4 or 8 NPUs, pass the matching `ep_size` explicitly, for example `bash scripts/run.sh 0,1,2,3 4 8`.
+
+### Verify the results
+
+For each row, the script generates inputs and reference results, launches all ranks and runs [verify_result.py](../utils/verify_result.py). Each rank's `output_<rank>.bin` must match its corresponding `golden_<rank>.bin`. Each check should report `PASS`.
+
+## Related documentation
+
+[Operator overview](../../docs/en/operators.md) · [`grouped_matmul_alltoallv_tla.hpp` template](../../docs/en/api/dgemm/kernel/grouped_matmul_alltoallv_tla.md)

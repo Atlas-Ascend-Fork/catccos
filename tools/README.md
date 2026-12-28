@@ -60,7 +60,7 @@ python3 tests/dynamic_tiling/utils/process.py examples/matmul_reduce_scatter/out
 
 运行后在 `output_timer/` 下生成：
 
-```
+```text
 output_timer/
 ├── timer_rank_0.csv                        # Duration CSV：每核每项仅 duration(us)
 ├── timer_rank_1.csv
@@ -71,7 +71,7 @@ output_timer/
 
 ### Duration CSV 格式
 
-```
+```text
 group_id,core_type,sub_group_id,KERNEL_TIMING_duration(us),AIC_0_duration(us),AIC_1_duration(us),AIV_0_duration(us),AIV_1_duration(us),AIC_IterCount,AIV_IterCount
 0,AIC,0,1234.56,100.0,105.0,0,0,2,0
 0,AIV,0,1234.56,0,0,95.0,98.0,0,2
@@ -82,7 +82,7 @@ group_id,core_type,sub_group_id,KERNEL_TIMING_duration(us),AIC_0_duration(us),AI
 
 比 Duration CSV 多出 start_cycle 和 end_cycle 列，用于后处理生成时间线：
 
-```
+```text
 group_id,core_type,sub_group_id,KERNEL_TIMING_start_cycle,KERNEL_TIMING_end_cycle,KERNEL_TIMING_duration_us,AIC_0_start_cycle,AIC_0_end_cycle,AIC_0_duration_us,...
 ```
 

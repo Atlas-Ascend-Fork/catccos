@@ -1,22 +1,34 @@
-# `ascend950_mxfp8_alltoall_matmul_split_k_urma` 示例
+# Ascend 950 MXFP8 AllToAll + MatMul（Split K，URMA）
 
-本示例演示Ascend 950PR&950DT系列产品上基于 URMA 通信的 MXFP8 split-K AllToAll MatMul，并提供默认实现和
-原子累加实现。
+[main.cpp](main.cpp) · [English](README_en.md)
 
 ## 功能说明
 
-每个 rank 持有 A 的一个 K 维分片。经过 AllToAll 通信和矩阵乘计算后，各 rank 分别输出 C 的一个
-M 维分片：
+每个来源持有 A 的一个 K 轴分片，并沿 M 轴把该分片均分给各目标卡。rank j 收集各来源的第 j 段，按来源对齐 B 的对应 K 分片，完成局部矩阵乘后沿 K 轴累加。
 
-```text
-输入 A:      [M, localK]
-逻辑输入 B:  [localK * rankSize, N]
-输出 C:      [M / rankSize, N]
-```
+| 支持产品型号 | 通信方式 |
+| --- | --- |
+| Ascend 950PR&950DT 系列产品 | UDMA PUT（URMA）。A 和 `aScale` 分别写入目标卡的对称区，B 和 `bScale` 保存在本卡。 |
 
-B 在 GM 中按 `[N, localK * rankSize]` 存储，kernel 按逻辑形状
-`[localK * rankSize, N]` 读取。A scale 和 B scale 使用 MX packed scale，K 方向每 32 个元素共享一个
-scale。
+## 样例参数说明
+
+`RankSize` 为参与卡数，`localK` 为每卡输入 A 的列数，完整归约维度 `K = RankSize × localK`。下表给出每卡逻辑形状。
+
+| 参数 | 输入输出 | Shape | 类型 | 说明 |
+| --- | --- | --- | --- | --- |
+| `A` | 输入 | `[M, localK]` | MXFP8 E4M3 | 按行存储，各卡持有不同 K 分片。 |
+| `B` | 输入 | `[K, N]` | MXFP8 E4M3 | 列主序，在 GM 中存为 `[N, K]`。 |
+| `aScale` | 输入 | `[M, localK/32]` | FP8 E8M0 | A 每行沿 localK 轴每 32 个值一组。 |
+| `bScale` | 输入 | `[K/32, N]` | FP8 E8M0 | B 采用 `ColumnMajor` 存储，物理打包形状为 `[N, ceil(K/64), 2]`，每列沿完整 K 轴每 32 个值一组。 |
+| `C` | 输出 | `[M/RankSize, N]` | FP16 | 本卡负责的 M/RankSize 行，已累加所有 K 分片。 |
+
+`test_shapes.csv` 的列为 `M,localK,N`，其中 `M` 是通信前每卡的行数，输出有效行数为 `M/RankSize`，第二列是每卡 K 分片 `localK`，完整归约维度为 `fullK = RankSize × localK`。
+
+## 使用约束
+
+- [test_shapes.csv](scripts/test_shapes.csv) 表头是 `M,K,N`，其中第二列填写 `localK`。三个维度都为正整数。
+- `M` 须能被 `RankSize` 整除，`localK` 为 512 的倍数。MX 缩放因子按相邻两组打包。
+- 运行脚本最多支持 8 卡，`RankSize` 不能超过启动的 `blockNum`。
 
 ## 实现选项
 
@@ -27,9 +39,19 @@ scale。
 
 原子累加实现的 FP16 舍入路径与默认实现不同。运行脚本会根据所选实现使用相应的精度基准进行校验。
 
-## 构建与运行
+## 代码组织
 
-在示例目录下构建并运行默认实现：
+```text
+ascend950_mxfp8_alltoall_matmul_split_k_urma/
+├── ascend950_mxfp8_alltoall_matmul_split_k_urma_device.h  # Split-K Kernel 实例化
+├── ascend950_mxfp8_alltoall_matmul_split_k_urma_host.h    # Host 参数和输出布局
+├── main.cpp                                               # 输入、下发和校验
+└── scripts/                                               # 构建、运行和参考数据
+```
+
+## 编译运行与验证
+
+按[仓库说明](../../README.md)加载 CANN 环境。生成参考数据还需要 `torch_npu.npu_quant_matmul`。从仓库根目录构建并运行默认实现。
 
 ```bash
 cd examples/ascend950_mxfp8_alltoall_matmul_split_k_urma
@@ -56,15 +78,11 @@ bash scripts/build.sh all
 bash scripts/run.sh 12,13,14,15
 ```
 
-## 精度校验
+### 结果验证
 
 `scripts/run.sh` 会为每组测试 shape 生成输入和参考结果，执行多 rank 算子，并自动完成精度校验。
-任意一组校验失败时，脚本将返回非零状态。
+默认实现使用 `golden_<rank>.bin`，`local_atomic` 还会读取 `golden_local_atomic_<rank>.bin`。请确认各 rank 都打印 `PASS`。任意一组校验失败时，脚本返回非零状态。
 
-## Shape 配置与约束
+## 相关文档
 
-测试 shape 在 `scripts/test_shapes.csv` 中配置，字段为 `M,localK,N`。当前示例要求：
-
-- `M` 能被 `rankSize` 整除；
-- `localK` 能被 512 整除；
-- `rankSize` 不大于 8。
+[算子总览](../../docs/zh/operators.md) · [`ascend950_alltoall_matmul_split_k_urma.hpp` 模板](../../docs/zh/api/dgemm/kernel/ascend950_alltoall_matmul_split_k_urma.md) · [`ascend950_alltoall_matmul_split_k_urma_local_atomic.h` 模板](../../docs/zh/api/dgemm/kernel/ascend950_alltoall_matmul_split_k_urma_local_atomic.md)

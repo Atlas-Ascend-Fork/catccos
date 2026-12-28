@@ -1,34 +1,57 @@
-# `ascend950_mxfp8_alltoall_matmul_split_k_urma` Sample
+# Ascend 950 MXFP8 AllToAll + MatMul (Split K, URMA)
 
-This sample demonstrates MXFP8 split-K AllToAll MatMul based on URMA communication on Ascend 950PR&950DT products, and provides a default implementation and an
-atomic accumulation implementation.
+[main.cpp](main.cpp) · [简体中文](README.md)
 
-## Function Description
+## Overview
 
-Each rank holds one K-dimension shard of A. After AllToAll communication and matrix multiplication, each rank outputs one
-M-dimension shard of C:
+Each source holds a shard of A along K and splits it evenly along M among the destinations. Rank j gathers segment j from every source, matches each segment to the corresponding K shard of B, computes the partial products and accumulates them along K.
+
+| Supported hardware | Communication |
+| --- | --- |
+| Ascend 950PR&950DT series products | UDMA PUT (URMA) writes A and `aScale` separately to the destination's symmetric memory. B and `bScale` stay local. |
+
+## Sample parameters
+
+`RankSize` is the number of participating NPUs and `localK` is the number of columns in each rank's input A. The full reduction dimension is `K = RankSize × localK`. The table lists logical shapes per rank.
+
+| Parameter | Direction | Shape | Type | Description |
+| --- | --- | --- | --- | --- |
+| `A` | Input | `[M, localK]` | MXFP8 E4M3 | Row-major, with a different K shard on each rank. |
+| `B` | Input | `[K, N]` | MXFP8 E4M3 | Column-major, stored as `[N, K]` in GM. |
+| `aScale` | Input | `[M, localK/32]` | FP8 E8M0 | Groups of 32 values along localK in each row of A. |
+| `bScale` | Input | `[K/32, N]` | FP8 E8M0 | Groups of 32 values along the full K dimension in each column of B. |
+| `C` | Output | `[M/RankSize, N]` | FP16 | This rank's M/RankSize rows after accumulation across all K shards. |
+
+The columns in `test_shapes.csv` are `M,localK,N`. `M` is the per-rank row count before communication, the valid output has `M/RankSize` rows, and the second column is the per-rank K shard `localK`. The full reduction dimension is `fullK = RankSize × localK`.
+
+## Constraints
+
+- The header of [test_shapes.csv](scripts/test_shapes.csv) is `M,K,N`. Enter `localK` in the second column. All three dimensions must be positive integers.
+- `M` must be divisible by `RankSize` and `localK` must be a multiple of 512. Adjacent groups store their MX scales in pairs.
+- The run script supports up to 8 NPUs. `RankSize` must not exceed the launch parameter `blockNum`.
+
+## Implementation options
+
+| Implementation | Build and run options | Description |
+| --- | --- | --- |
+| Default | `default` | Accumulate results across K shards before writing the output |
+| Atomic accumulation | `local_atomic` | Write the local shard's result directly to the output and accumulate other ranks' results with FP16 atomic additions |
+
+Atomic accumulation rounds FP16 values differently from the default implementation. The run script uses the reference for the selected implementation.
+
+## Source layout
 
 ```text
-Input A:      [M, localK]
-Logical input B:  [localK * rankSize, N]
-Output C:      [M / rankSize, N]
+ascend950_mxfp8_alltoall_matmul_split_k_urma/
+├── ascend950_mxfp8_alltoall_matmul_split_k_urma_device.h  # Split-K kernel instantiation
+├── ascend950_mxfp8_alltoall_matmul_split_k_urma_host.h    # Host arguments and output layout
+├── main.cpp                                               # Input, launch and verification
+└── scripts/                                               # Build, run and reference-data scripts
 ```
 
-B is stored in GM as `[N, localK * rankSize]`, and the kernel reads it with the logical shape
-`[localK * rankSize, N]`. A scale and B scale use MX packed scales, with one scale shared by every 32 elements along K.
+## Build, run and verify
 
-## Implementation Options
-
-| Implementation | Build and run option | Description |
-| --- | --- | --- |
-| Default implementation | `default` | Accumulates the computation results of the K shards and then outputs them |
-| Atomic accumulation implementation | `local_atomic` | The local shard result is written directly to the output, and the shard results of other ranks are accumulated through FP16 atomic add |
-
-The FP16 rounding path of the atomic accumulation implementation differs from that of the default implementation. The run script verifies with the accuracy baseline corresponding to the selected implementation.
-
-## Build and Run
-
-Build and run the default implementation in the sample directory:
+Follow the [repository README](../../README_en.md) to load CANN. Reference generation also requires `torch_npu.npu_quant_matmul`. Build and run the default implementation from the repository root.
 
 ```bash
 cd examples/ascend950_mxfp8_alltoall_matmul_split_k_urma
@@ -36,34 +59,30 @@ bash scripts/build.sh
 bash scripts/run.sh 0,1,2,3
 ```
 
-Build and run the atomic accumulation implementation:
+Use these commands for the atomic accumulation implementation.
 
 ```bash
 bash scripts/build.sh local_atomic
 CATCCOS_SPLIT_K_URMA_VARIANT=local_atomic bash scripts/run.sh 0,1,2,3
 ```
 
-To build both implementations at the same time, run:
+This command builds both implementations.
 
 ```bash
 bash scripts/build.sh all
 ```
 
-The parameter of the run script is a comma-separated device ID list, for example:
+Pass a comma-separated list of device IDs to the run script.
 
 ```bash
 bash scripts/run.sh 12,13,14,15
 ```
 
-## Accuracy Verification
+## Verify the results
 
-`scripts/run.sh` generates inputs and reference results for each group of test shapes, executes the multi-rank operator, and completes the accuracy verification automatically.
-When any group fails verification, the script returns a non-zero status.
+For each test shape, `scripts/run.sh` generates inputs and references, runs the operator across ranks and checks numerical accuracy.
+The default implementation uses `golden_<rank>.bin`. The `local_atomic` implementation also reads `golden_local_atomic_<rank>.bin`. Confirm that every rank reports `PASS`. Any failed check causes the script to exit with a nonzero status.
 
-## Shape Configuration and Constraints
+## Related documentation
 
-Test shapes are configured in `scripts/test_shapes.csv`, with fields `M,localK,N`. The current sample requires:
-
-- `M` is divisible by `rankSize`;
-- `localK` is divisible by 512;
-- `rankSize` is no greater than 8.
+[Operator overview](../../docs/en/operators.md) · [`ascend950_alltoall_matmul_split_k_urma.hpp` template](../../docs/en/api/dgemm/kernel/ascend950_alltoall_matmul_split_k_urma.md) · [`ascend950_alltoall_matmul_split_k_urma_local_atomic.h` template](../../docs/en/api/dgemm/kernel/ascend950_alltoall_matmul_split_k_urma_local_atomic.md)

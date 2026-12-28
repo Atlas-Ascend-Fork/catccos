@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="494" viewBox="0 0 1040 494" role="img" aria-labelledby="title description">
+<title id="title">AllGather + MatMul   /   沿行聚集 A</title>
+<desc id="description">两卡各有 1 024 行。蓝色来自卡 0，绿色来自卡 1。下图以卡 0 为例，所有区间均为左闭右开。</desc>
+<g font-family="HarmonyOS Sans SC, sans-serif">
+<rect x="0" y="0" width="1040" height="494" rx="12" fill="#F8FAFD"/>
+<text x="26" y="38" font-size="23" fill="#172F4D" font-weight="700" text-anchor="start">AllGather + MatMul   /   沿行聚集 A</text>
+<text x="26" y="67" font-size="16" fill="#486480" font-weight="400" text-anchor="start">两卡各有 1 024 行。蓝色来自卡 0，绿色来自卡 1。下图以卡 0 为例，所有区间均为左闭右开。</text>
+<text x="145" y="108" font-size="18" fill="#172F4D" font-weight="700" text-anchor="middle">输入 A  ·  256 列</text>
+<text x="495" y="108" font-size="18" fill="#172F4D" font-weight="700" text-anchor="middle">卡 0 上的计算</text>
+<text x="880" y="108" font-size="18" fill="#172F4D" font-weight="700" text-anchor="middle">输出 C₀  ·  1 024 列</text>
+<rect x="25" y="126" width="240" height="41" rx="5" fill="#DBEDFF"/>
+<text x="145.0" y="152.28" font-size="17" fill="#104F99" font-weight="600" text-anchor="middle">A₀ [0, 384)</text>
+<path d="M281 146h42m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="340" y="126" width="320" height="41" rx="5" fill="#DBEDFF"/>
+<text x="500.0" y="151.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">本卡直接读 A₀   ×   B₀</text>
+<path d="M676 146h42m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="737" y="126" width="277" height="41" rx="5" fill="#DBEDFF"/>
+<text x="875.5" y="152.28" font-size="17" fill="#104F99" font-weight="600" text-anchor="middle">C₀ [0, 384)</text>
+<rect x="25" y="171" width="240" height="41" rx="5" fill="#DBEDFF"/>
+<text x="145.0" y="197.28" font-size="17" fill="#104F99" font-weight="600" text-anchor="middle">A₀ [384, 768)</text>
+<path d="M281 191h42m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="340" y="171" width="320" height="41" rx="5" fill="#DBEDFF"/>
+<text x="500.0" y="196.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">本卡直接读 A₀   ×   B₀</text>
+<path d="M676 191h42m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="737" y="171" width="277" height="41" rx="5" fill="#DBEDFF"/>
+<text x="875.5" y="197.28" font-size="17" fill="#104F99" font-weight="600" text-anchor="middle">C₀ [384, 768)</text>
+<rect x="25" y="216" width="240" height="41" rx="5" fill="#DBEDFF"/>
+<text x="145.0" y="242.28" font-size="17" fill="#104F99" font-weight="600" text-anchor="middle">A₀ [768, 1024)</text>
+<path d="M281 236h42m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="340" y="216" width="320" height="41" rx="5" fill="#DBEDFF"/>
+<text x="500.0" y="241.94" font-size="16" fill="#104F99" font-weight="600" text-anchor="middle">本卡直接读 A₀   ×   B₀</text>
+<path d="M676 236h42m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="737" y="216" width="277" height="41" rx="5" fill="#DBEDFF"/>
+<text x="875.5" y="242.28" font-size="17" fill="#104F99" font-weight="600" text-anchor="middle">C₀ [768, 1024)</text>
+<rect x="25" y="274" width="240" height="41" rx="5" fill="#D4F5EB"/>
+<text x="145.0" y="300.28" font-size="17" fill="#096452" font-weight="600" text-anchor="middle">A₁ [0, 384)</text>
+<path d="M281 294h42m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="340" y="274" width="320" height="41" rx="5" fill="#D4F5EB"/>
+<text x="500.0" y="299.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">第 0 轮  ·  MTE → 槽 0   ×   B₀</text>
+<path d="M676 294h42m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="737" y="274" width="277" height="41" rx="5" fill="#D4F5EB"/>
+<text x="875.5" y="300.28" font-size="17" fill="#096452" font-weight="600" text-anchor="middle">C₀ [1024, 1408)</text>
+<rect x="25" y="319" width="240" height="41" rx="5" fill="#D4F5EB"/>
+<text x="145.0" y="345.28" font-size="17" fill="#096452" font-weight="600" text-anchor="middle">A₁ [384, 768)</text>
+<path d="M281 339h42m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="340" y="319" width="320" height="41" rx="5" fill="#D4F5EB"/>
+<text x="500.0" y="344.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">第 1 轮  ·  MTE → 槽 1   ×   B₀</text>
+<path d="M676 339h42m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="737" y="319" width="277" height="41" rx="5" fill="#D4F5EB"/>
+<text x="875.5" y="345.28" font-size="17" fill="#096452" font-weight="600" text-anchor="middle">C₀ [1408, 1792)</text>
+<rect x="25" y="364" width="240" height="41" rx="5" fill="#D4F5EB"/>
+<text x="145.0" y="390.28" font-size="17" fill="#096452" font-weight="600" text-anchor="middle">A₁ [768, 1024)</text>
+<path d="M281 384h42m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="340" y="364" width="320" height="41" rx="5" fill="#D4F5EB"/>
+<text x="500.0" y="389.94" font-size="16" fill="#096452" font-weight="600" text-anchor="middle">第 2 轮  ·  MTE → 槽 0   ×   B₀</text>
+<path d="M676 384h42m-8 -7l8 7 -8 7" fill="none" stroke="#617D9B" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="737" y="364" width="277" height="41" rx="5" fill="#D4F5EB"/>
+<text x="875.5" y="390.28" font-size="17" fill="#096452" font-weight="600" text-anchor="middle">C₀ [1792, 2048)</text>
+<text x="26" y="452" font-size="17" fill="#172F4D" font-weight="500" text-anchor="start">卡 1 同样按来源排列 C₁ 的行。两卡各用自己的 B，输出形状均为 [2 048, 1 024]。</text>
+<text x="26" y="478" font-size="15" fill="#486480" font-weight="400" text-anchor="start">本卡的三段只表示行位置。AIC 可直接计算整个本卡分片，无需等待远端聚集。</text>
+</g>
+</svg>

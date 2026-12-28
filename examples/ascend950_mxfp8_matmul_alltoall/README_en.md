@@ -1,101 +1,68 @@
-# `ascend950_mxfp8_matmul_alltoall` Sample (M-axis split / N-axis split)
+# Ascend 950 MXFP8 MatMul + AllToAll (split along N)
 
-## Function Description
+[main.cpp](main.cpp) · [简体中文](README.md)
 
-- Operator function: Completes the fusion of MXFP8-quantized Matmul computation and AlltoAll communication, with **computation first and communication afterwards**,
-  supporting two AlltoAll splitting modes: along the **M axis** (first dimension) and along the **N axis** (last dimension):
-  - **M-axis split**: The computation result of each card is evenly split along the M dimension into `rankSize` portions and distributed. After communication, each card still holds
-    the complete `(M, N)` result, but the row segments come from different cards (row ownership permutation).
-  - **N-axis split**: The computation result of each card is evenly split along the N dimension into `rankSize` portions and distributed. After communication, each card holds
-    `(rankSize*M, N/rankSize)` (row gathering + column dispersal). For details, see [Semantic Comparison](#semantic-comparison).
-- Computation formula: Assume the shape of `A_i` of each card is `(M, K)` (row shards of different cards, mutually different), the shape of the shared weight
-  `B` is `(K, N)`, `rankSize` is the number of NPU cards, and `blockSize = 32`.
+## Overview
 
-  - **M-axis split**:
+Each rank applies the scales to dequantize its MXFP8 inputs, computes the logical product `C_i = A_i @ B` and splits it evenly along N. With `w = N/RankSize`, destination j gathers column block j from each source. Its output satisfies `D_j[i*M:(i+1)*M, :] = C_i[:, j*w:(j+1)*w]`.
 
-    $$
-    computeOut_i = \sum_{0}^{\left \lfloor \frac{K}{blockSize=32} \right \rfloor} (A_i @ B * (aScale_i * bScale)) + bias \\
-    permutedOut_i = computeOut_i.view(rankSize,\ M / rankSize,\ N) \\
-    output = AlltoAll(permutedOut_i).view(M,\ N)
-    $$
+| Supported hardware | Communication |
+| --- | --- |
+| Ascend 950PR&950DT series products | Each rank keeps its local column block and uses UDMA GET to fetch the required blocks from symmetric memory on other ranks. |
 
-    Communication semantics:
-    - Each card `i` computes `C_i = dequant(A_i) @ dequant(B)` to obtain the complete `(M, N)` result.
-    - `C_i` is evenly split along the M dimension into `rankSize` portions, with `chunkM = M / rankSize`,
-      and `chunk[j] = C_i[j*chunkM : (j+1)*chunkM, :]` is sent to rank `j`.
-    - After AlltoAll, each card `j` holds the output `D_j` with shape `(M, N)`, where the row block
-      `[i*chunkM : (i+1)*chunkM]` comes from rank `i` (that is, assembled from different row segments of each card).
+## Sample parameters
 
-  - **N-axis split**:
+`RankSize` is the number of participating NPUs, with one rank per NPU. The table lists logical shapes per rank.
 
-    $$
-    computeOut_i = \sum_{0}^{\left \lfloor \frac{K}{blockSize=32} \right \rfloor} (A_i @ B * (aScale_i * bScale)) + bias \\
-    permutedOut_i = computeOut_i.view(M,\ rankSize,\ N / rankSize).permute(1,\ 0,\ 2) \\
-    output = AlltoAll(permutedOut_i).view(rankSize * M,\ N / rankSize)
-    $$
+| Parameter | Direction | Shape | Type | Description |
+| --- | --- | --- | --- | --- |
+| `A` | Input | `[M, K]` | MXFP8 E4M3 | A distinct row shard on each rank. |
+| `B` | Input | `[K, N]` | MXFP8 E4M3 | Identical row-major weights on all ranks. |
+| `aScale` | Input | `[M, K/32]` | FP8 E8M0 | Each group of 32 values along K in a row of A shares one scale. |
+| `bScale` | Input | `[K/32, N]` | FP8 E8M0 | Each group of 32 values along K in a column of B shares one scale. |
+| `D` | Output | `[RankSize × M, N/RankSize]` | FP16 | Block i corresponds to the M rows from source i. |
 
-    Communication semantics:
-    - Each card `i` computes `C_i = dequant(A_i) @ dequant(B)` to obtain the complete `(M, N)` result.
-    - `C_i` is evenly split along the N dimension into `rankSize` portions, with `chunkN = N / rankSize`,
-      and `chunk[j] = C_i[:, j*chunkN : (j+1)*chunkN]` is sent to rank `j`.
-    - After AlltoAll, each card `j` holds the output `D_j` with shape `(rankSize*M, N/rankSize)`,
-      where the row block `[i*M : (i+1)*M]` comes from rank `i` (the column segments belong to this card).
+## Constraints
 
-## Semantic Comparison
+- `M`, `K` and `N` must be positive integers. `run.sh` supports up to 8 ranks on a single host.
+- `run.sh` skips cases where either M or N is not divisible by RankSize. The current `main.cpp` selects `N0=256`, so `N/RankSize` must also be a multiple of 256 to keep each matrix tile within one destination's column range.
+- The host requires `AIC count × commInterval` to be divisible by `RankSize`. This sample uses `commInterval=3`.
+- Use a multiple of 64 for `K` to match the data generator. Adjacent groups store their scales in pairs. The storage shapes of `aScale` and `bScale` are `[M, K/64, 2]` and `[K/64, N, 2]`, respectively.
 
-| Dimension | M-axis split | N-axis split |
-| :--: | :------------------ | :----------------------------------- |
-| Split axis | M (first dimension) | N (last dimension) |
-| reshape | `view(rankSize, M/rankSize, N)` | `view(M, rankSize, N/rankSize).permute(1, 0, 2)` |
-| Output shape | `(M, N)` (shape unchanged, row ownership permuted) | `(rankSize*M, N/rankSize)` (row gathering + column dispersal) |
-| What each card holds after communication | Full M, full N (row segments from different cards) | Full M (assembled), N/rankSize (the column segments belonging to this card) |
+### Split dimension
 
-## Constraint Description
+The current [template instantiation](ascend950_mxfp8_matmul_alltoall_device.h) selects `MatmulAllToAllMxSliceN` and the [run script](scripts/run.sh) uses the [reference for splitting along N](scripts/gen_data_slice_n.py). The separate [script for splitting along M](scripts/gen_data_slice_m.py) splits each product into `[M/RankSize, N]` row blocks and concatenates them into `[M, N]`. The two layouts have the same element count but different orders. Changing only the reference script leaves the kernel's split dimension unchanged.
 
-- `rankSize` (number of NPU cards): 2, 4, and 8 cards are supported.
-- With the M-axis split, `M` must be divisible by `rankSize` (required by uniform AllToAll), and `chunkM = M / rankSize`.
-- With the N-axis split, `N` must be divisible by `rankSize` (required by uniform AllToAll), and `chunkN = N / rankSize`.
-- `K` is recommended to be a multiple of 64 (alignment requirement of MXFP8 scales grouped by `blockSize=32`).
-- The input `A_i` is `(M, K)` and differs across cards; the input `B` is `(K, N)` and is the same across cards (shared weight).
-- Input/output data types:
-  - Input matrices A/B: MX FP8 (`float8_e4m3`)
-  - Input scales: MX FP8 Scale (`float8_e8m0`), grouped by `blockSize=32`
-  - Output matrix D: `half` (`float16`)
+## Source layout
 
-## Usage
+```text
+ascend950_mxfp8_matmul_alltoall/
+├── ascend950_mxfp8_matmul_alltoall_device.h  # Kernel and communication template instantiation
+├── ascend950_mxfp8_matmul_alltoall_host.h    # Host arguments and operator wrapper
+├── main.cpp                                  # Input, launch and verification
+└── scripts/                                  # Build, run and reference-data scripts
+```
 
-1. **Build the project**
-   Enter the sample directory and run the build script:
-   ```bash
-   cd examples/ascend950_mxfp8_matmul_alltoall
-   bash scripts/build.sh
-   ```
+## Build, run and verify
 
-2. **Run the `ascend950_mxfp8_matmul_alltoall` sample program**
-   Run the run script in the sample directory:
-   ```bash
-   bash scripts/run.sh <device_list>
-   ```
+Follow the [repository README](../../README_en.md) to load the CANN environment and set up Python dependencies. Run these commands from the repository root.
 
-   - **Parameter description**:
-     - `device_list`: Specifies the comma-separated list of device (NPU) IDs used for running.
-     - Example: Use the 6th and 7th NPU devices to run the 2-card `ascend950_mxfp8_matmul_alltoall` sample:
-       ```bash
-       bash scripts/run.sh 6,7
-       ```
+The build script clears `build/` in the repository root. Save any artifacts you need before running it.
 
-   - **Switching the split mode**:
-      - N-axis split (default): `scripts/run.sh` by default calls
-        `scripts/gen_data_slice_n.py` to generate golden data, and the output shape is `(rankSize*M, N/rankSize)`.
-      - M-axis split: Change the data generation script in `scripts/run.sh` from `gen_data_slice_n.py` to
-        `scripts/gen_data_slice_m.py`, and the output shape is `(M, N)` (row ownership permutation).
-        The invocation parameters of `verify_result.py` remain consistent in both modes (the total number of output elements is `M*N` in both cases).
+```bash
+cd examples/ascend950_mxfp8_matmul_alltoall
+bash scripts/build.sh
+bash scripts/run.sh 0,1
+```
 
-   - **Configure the compute scale**:
-     Matrix shape parameters (M, K, N) can be set in the configuration file `scripts/test_shapes.csv`.
-     Modify this file to define the input dimensions of test cases.
+Run `bash scripts/run.sh device_list` with comma-separated NPU IDs in `device_list`. The example uses devices 6 and 7.
 
-   - **Data format**:
-     - Input matrices A/B: MX FP8 (float8_e4m3)
-     - Input scales: MX FP8 Scale (float8_e8m0)
-     - Output matrix D: half (float16)
+Specify test cases in [scripts/test_shapes.csv](scripts/test_shapes.csv) in `M,K,N` column order.
+
+### Verify the results
+
+For each row, the script generates inputs and reference results, launches all ranks and runs [verify_result.py](../utils/verify_result.py). Each rank's `output_<rank>.bin` must match its corresponding `golden_<rank>.bin`. Each check should report `PASS`.
+
+## Related documentation
+
+[Operator overview](../../docs/en/operators.md) · [`ascend950_matmul_alltoall_mx_slice_n.hpp` template](../../docs/en/api/dgemm/kernel/ascend950_matmul_alltoall_mx_slice_n.md)

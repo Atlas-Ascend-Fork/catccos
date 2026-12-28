@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="376" viewBox="0 0 1000 376" role="img" aria-labelledby="title description">
+  <title id="title">AllGather + MatMul · C++</title>
+  <desc id="description">DeviceDGemm launches AllGatherMatmul. AIC runs BlockMmad and TileMmad. AIV runs CommBlock and TileRemoteCopy.</desc>
+  <rect width="1000" height="376" rx="14" fill="#f7f9fc"/>
+  <g font-family="HarmonyOS Sans SC, sans-serif" font-size="21" font-weight="600" fill="#233b5b">
+    <text x="26" y="39" font-size="23">AllGather + MatMul</text>
+    <text x="972" y="39" text-anchor="end" font-size="18" fill="#536782">C++ · Atlas A2 / A3</text>
+    <text x="26" y="91">Device</text>
+    <text x="26" y="155">Kernel</text>
+    <text x="26" y="261">Block</text>
+    <text x="26" y="329">Tile</text>
+    <g fill="#e5ebf5">
+      <rect x="162" y="60" width="810" height="46" rx="6"/>
+      <rect x="162" y="124" width="810" height="46" rx="6"/>
+    </g>
+    <path d="M567 106v18m0 46v13H358v13m209-13h209v13M358 278v18m418-18v18" stroke="#8da2bd" stroke-width="2.5" fill="none"/>
+    <g text-anchor="middle">
+      <text x="567" y="91">DeviceDGemm</text>
+      <text x="567" y="155">AllGatherMatmul</text>
+      <g fill="#114f94">
+        <text x="358" y="216" font-size="19">AIC · MatMul</text>
+        <rect x="162" y="228" width="392" height="50" rx="6" fill="#dbeeff"/>
+        <rect x="162" y="296" width="392" height="50" rx="6" fill="#dbeeff"/>
+        <text x="358" y="261">BlockMmad</text>
+        <text x="358" y="329">TileMmad</text>
+      </g>
+      <g fill="#076151">
+        <text x="776" y="216" font-size="19">AIV · AllGather</text>
+        <rect x="580" y="228" width="392" height="50" rx="6" fill="#d5f5ec"/>
+        <rect x="580" y="296" width="392" height="50" rx="6" fill="#d5f5ec"/>
+        <text x="776" y="261">CommBlock</text>
+        <text x="776" y="329">TileRemoteCopy · MTE PUT</text>
+      </g>
+    </g>
+  </g>
+</svg>

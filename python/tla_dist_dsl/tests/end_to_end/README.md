@@ -99,9 +99,9 @@ torchrun --standalone --nproc-per-node=2 \
 
 Run each command with two directly mapped Ascend 950 devices. The MTE cases
 exercise scalar access, pointer translation and thread, warp and block copies.
-The UDMA cases require direct mode and use [has_credit](../../../../docs/en/dsl/direct.md#has_credit)
+The UDMA cases require direct mode and use `has_credit`
 to guard warp and block submissions. The multi-QP case checks capacity before and after
-`quiet_block`. See the [RMA reference](../../../../docs/en/dsl/rma.md).
+`quiet_block`.
 
 ```bash
 torchrun --standalone --nproc-per-node=2 tests/end_to_end/test_simt_remote_access.py --engine mte
@@ -146,8 +146,7 @@ MTE cases include three atomic PUT copy geometries and the PUT
 variant of the atomic-state reset test.
 
 Build CATCCOS with `build.sh` and install its pinned `cann-shmem` dependency.
-CATCCOS uses the XSCALE or HNS_1825 backend selected by SHMEM at import time,
-as described in the [build instructions](../../../../docs/en/dsl/build.md).
+CATCCOS uses the XSCALE or HNS_1825 backend selected by SHMEM at import time.
 Engine selection and Host barriers use SHMEM's public Python bindings, with
 one transport per process group. From `python/tla_dist_dsl`, using the
 environment described above:
@@ -199,7 +198,7 @@ The first failure stops the run, releases resources and returns a nonzero status
 For AIV scalar `put_nbi` and `get_nbi`, RDMA requests contain at most
 `UINT32_MAX / sizeof(T)` whole elements of the payload type `T`. UDMA requests
 carry at most 256 MiB. The backend merges rows when both row strides
-match the copy width and splits each row separately otherwise. Call [`quiet`](../../../../docs/en/dsl/direct.md#quiet)
+match the copy width and splits each row separately otherwise. Call `quiet`
 to complete the requests on each queue.
 
 For HNS_1825 queue-pressure tests, size `MultiSubmitRemoteCase.count` in
@@ -208,7 +207,6 @@ two padded 8-row copies per quiet. Check every result after completion.
 
 RDMA/UDMA tests use `shmem.aclshmemx_init_attr` with the ROCE or UDMA engine
 and configure two queues with `shmem.aclshmemx_set_qp_num(engine, 2)`.
-See the [SHMEM Python API guide](../../../../docs/en/dsl/host.md#host-side-shmem-api).
 The `multi-qp/` cases
 run two AIVs against the same PE, using sub-block indices 0 and 1 as their
 QPs and checking both destination tiles. These cover GET and PUT with separate queue indices.

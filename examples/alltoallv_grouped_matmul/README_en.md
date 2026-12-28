@@ -1,31 +1,52 @@
-### Usage
+# AllToAllV + GroupedMatMul
 
-1. **Build the project**\
-   Enter the sample directory and run the build script:
-   ```bash
-   cd examples/alltoallv_grouped_matmul
-   bash scripts/build.sh
-   ```
+[main.cpp](main.cpp) · [简体中文](README.md)
 
-2. **Run the AllToAllV-GroupedMatMul sample program**\
-   Run the run script in the sample directory:
-   ```bash
-   bash scripts/run.sh <device_list> [ep_size] [expert_num]
-   ```
+## Overview
 
-   - **Parameter description**:
-     - `device_list`: Specifies the comma-separated list of device (NPU) IDs used for running.
+Each rank provides M token rows grouped by destination expert. The ranks exchange row blocks according to the count table, regroup the received rows by local expert and multiply each group by its expert's weights.
 
-     - `ep_size`: Specifies the expert parallelism, which must be consistent with the number of devices (NPUs) used for running. If not explicitly specified, the default value is 2.
+| Supported hardware | Communication |
+| --- | --- |
+| Atlas A2 and A3 series (Atlas A2 / Atlas A3) | Each rank uses MTE PUT to write each expert's input blocks to the destination's SHMEM. The destination processes them in local expert order, then source rank order. |
 
-     - `expert_num`: Specifies the number of experts. If not explicitly specified, the default value is 4.
+## Sample parameters
 
-         Example: Use the 6th and 7th NPU devices to run the 2-card AllToAllV-GroupedMatMul, with expert parallelism of 2 and 8 experts:
-       ```bash
-       # When modifying the run parameter configuration, the shape file may need to be updated in sync
-       bash scripts/run.sh 6,7 2 8
-       ```
+`RankSize` is the number of participating NPUs, with one rank per NPU. `E` is the total number of experts and `L = E / RankSize` is the number per rank. `T` counts all rows routed to this rank's experts from all sources. The table lists logical shapes per rank.
 
-   - **Configure the compute scale**:\
-     Matrix shape parameters (M, K, N) can be set in the configuration file `scripts/test_shapes.csv`.\
-     Modify this file to define the input dimensions of test cases.
+| Parameter | Direction | Shape | Type | Description |
+| --- | --- | --- | --- | --- |
+| `A` | Input | `[M, K]` | FP16 | Input grouped by destination expert. |
+| `B` | Input | `[L, K, N]` | FP16 | One row-major weight matrix per local expert. |
+| `localTokensPerExpert` | Input | `[E]` | INT32 | Rows this rank assigns to each global expert. |
+| `globalTokensPerLocalExpert` | Input | `[RankSize, L]` | INT32 | Rows each source assigns to each local expert. |
+| `C` | Output | `[T, N]` | FP16 | Valid local output rows grouped by expert. |
+
+## Constraints
+
+- `M`, `K` and `N` must be positive integers. `run.sh` supports up to 8 ranks on a single host.
+- `E` must be a positive multiple of `RankSize`. Counts must be nonnegative integers and sum to M across all experts for each source.
+
+## Build, run and verify
+
+Follow the [repository README](../../README_en.md) to set up the environment. Run these commands from the repository root.
+
+```bash
+cd examples/alltoallv_grouped_matmul
+bash scripts/build.sh
+bash scripts/run.sh 0,1 2 8
+```
+
+Run `bash scripts/run.sh <device_list> [ep_size] [expert_num]` with a comma-separated list of device IDs in `device_list`. `ep_size` defaults to 2 and must match the device count. `expert_num` defaults to 4. The example uses 8 experts.
+
+Specify test cases in [test_shapes.csv](scripts/test_shapes.csv) using the column order `M,K,N`. The script generates inputs and reference results for each row.
+
+When running on 4 or 8 NPUs, pass the matching `ep_size` explicitly, for example `bash scripts/run.sh 0,1,2,3 4 8`.
+
+### Verify the results
+
+The script compares `output/output_<rank>.bin` with `output/golden_<rank>.bin` on each rank. Each file stores `RankSize × M` rows, of which the first T are valid and the rest are zero-filled. Each check should report `PASS`.
+
+## Related documentation
+
+[`alltoallv_grouped_matmul.hpp` template](../../docs/en/api/dgemm/kernel/alltoallv_grouped_matmul.md) · [Operator overview](../../docs/en/operators.md)
