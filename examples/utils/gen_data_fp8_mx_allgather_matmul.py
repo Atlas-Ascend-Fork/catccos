@@ -573,11 +573,8 @@ def gen_golden_data():
         a_scale = a_scale.reshape(a_scale.shape[0], a_scale.shape[1] // 2, 2)
 
         if args.transA == 1:
-            a_fp8 = a_fp8.t()
+            a_fp8 = a_fp8.t().contiguous()
             a_scale = a_scale.permute(1, 0, 2)
-
-        if args.transA:
-            a_fp8 = a_fp8.transpose(0, 1).contiguous()
 
         a_gm_path = os.path.join(data_dir, f"input_a_{i}.bin")
         a_scale_gm_path = os.path.join(data_dir, f"input_a_scale_{i}.bin")
@@ -595,15 +592,12 @@ def gen_golden_data():
         b_scale = b_scale.reshape(b_scale.shape[0] // 2, 2, b_scale.shape[1])
 
         if args.transB == 1:
-            b_fp8 = b_fp8.t()
+            b_fp8 = b_fp8.t().contiguous()
             b_scale = b_scale.permute(2, 0, 1)
         else:
             b_scale = b_scale.permute(0, 2, 1)
 
         matrix_c = torch.matmul(allgathered_a, b_fp32)
-
-        if args.transB:
-            b_fp8 = b_fp8.transpose(0, 1).contiguous()
 
         b_gm_path = os.path.join(data_dir, f"input_b_{i}.bin")
         b_scale_gm_path = os.path.join(data_dir, f"input_b_scale_{i}.bin")
