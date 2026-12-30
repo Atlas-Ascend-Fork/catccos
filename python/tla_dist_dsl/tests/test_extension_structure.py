@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import ast
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,6 +26,32 @@ def _text(relative: str) -> str:
 def test_python_sources_parse() -> None:
     for source in list((ROOT / "catccos").rglob("*.py")) + list((ROOT / "examples").rglob("*.py")):
         ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+
+
+def test_quant_matmul_alltoall_selects_node_cache_before_import(tmp_path) -> None:
+    example = str(ROOT / "examples/fusion_ops/quant_matmul_alltoall.py")
+    env = dict(os.environ, LOCAL_WORLD_SIZE="2", CATLASS_DSL_CACHE_DIR=str(tmp_path), XDG_CACHE_HOME=str(tmp_path))
+
+    # Stop at the first CATLASS import, before it can build bitcode.
+    @patch.dict(sys.modules, catlass=None)
+    def cache_at_import(rank, *args, world_size=4):
+        worker = dict(env, RANK=str(rank), LOCAL_RANK=str(rank % 2), WORLD_SIZE=str(world_size))
+        with patch.dict(os.environ, worker, clear=True), patch.object(sys, "argv", [example, *args]):
+            try:
+                runpy.run_path(example, run_name="__main__")
+            except ModuleNotFoundError as exc:
+                assert exc.name == "catlass"
+                return Path(os.environ["CATLASS_DSL_CACHE_DIR"])
+
+    assert cache_at_import(0) == cache_at_import(1) == tmp_path / "node-0"
+    assert cache_at_import(2) == tmp_path / "node-1"
+    assert cache_at_import(0, world_size=2) == tmp_path
+    assert cache_at_import(2, "--dump-tlair") == tmp_path
+
+    del env["CATLASS_DSL_CACHE_DIR"]
+    assert cache_at_import(2) == tmp_path / "catlass" / "node-1"
+    del env["XDG_CACHE_HOME"]
+    assert cache_at_import(2) == Path.home() / ".cache" / "catlass" / "node-1"
 
 
 def test_example_preserves_torch_owned_acl_lifecycle() -> None:

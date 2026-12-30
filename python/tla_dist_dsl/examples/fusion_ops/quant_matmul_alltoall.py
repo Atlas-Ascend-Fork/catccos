@@ -15,6 +15,18 @@ import os
 import sys
 from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import patch
+
+# CATLASS and CATCCOS build bitcode on import. Select the same per-node
+# directory for that bitcode and the kernel compiled later by torchrun workers.
+if __name__ == "__main__" and "--dump-tlair" not in sys.argv[1:]:
+    _ranks_per_node = int(os.getenv("LOCAL_WORLD_SIZE", "0"))
+    if 0 < _ranks_per_node < int(os.getenv("WORLD_SIZE", "0")):
+        _node_id = int(os.environ["RANK"]) // _ranks_per_node
+        _cache_root = os.getenv("CATLASS_DSL_CACHE_DIR")
+        if not _cache_root:
+            _cache_root = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache") / "catlass"
+        os.environ["CATLASS_DSL_CACHE_DIR"] = str(Path(_cache_root).expanduser() / f"node-{_node_id}")
 
 from catlass import tla
 from catlass.core_api import _remap_tensor_like_prefix_fields_for_layout_trees, _resolve_arch_layout_tag
@@ -58,7 +70,6 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--warmup", type=int, default=5, help="Untimed launches in benchmark mode")
     parser.add_argument("--iterations", type=int, default=50, help="Timed launches in benchmark mode")
     parser.add_argument("--force-recompile", action="store_true")
-    parser.add_argument("--cache-dir", type=Path, default=Path(__file__).resolve().parent / "artifacts/runtime-cache")
     return parser
 
 
@@ -285,25 +296,20 @@ def run(args) -> int:
         for buffer, (dtype, shape, tag) in zip(buffers, specs)
     )
     kernel_args = (*inputs, tla.Int32(rank))
-    cache_dir = args.cache_dir.expanduser().resolve()
-    if inter_node:
-        cache_dir = cache_dir / f"node-{rank // ranks_per_node}"
-    compile_args = dict(arch_scope="aic.c310", cache_dir=str(cache_dir))
-    if device == 0:
-        artifact = tla_dist.compile(
-            quant_matmul_alltoall,
-            *kernel_args,
-            tla.Int32(1),
-            rank_size,
-            tiling,
-            **compile_args,
-            force_recompile=args.force_recompile,
-        )
-    dist.barrier()
-    if device != 0:
-        artifact = tla_dist.compile(
-            quant_matmul_alltoall, *kernel_args, tla.Int32(1), rank_size, tiling, **compile_args
-        )
+
+    def compile_kernel():
+        return tla_dist.compile(quant_matmul_alltoall, *kernel_args, tla.Int32(1), rank_size, tiling)
+
+    with patch.dict(
+        os.environ,
+        CATLASS_DSL_FORCE_RECOMPILE="1" if device == 0 and args.force_recompile else "0",
+    ):
+        # Compile on the first device of each node before the others reuse its cache.
+        if device == 0:
+            artifact = compile_kernel()
+        dist.barrier()
+        if device != 0:
+            artifact = compile_kernel()
 
     aicore_num = int(torch.npu.get_device_properties(device).cube_core_num)
 
