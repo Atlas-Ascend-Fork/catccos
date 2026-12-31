@@ -29,10 +29,10 @@ BRAND="catccos-agent"
 VERSION="1.0.0"
 
 # All skills to install (directory basenames under skills/)
-INCLUDED_SKILLS="orchestrator requirement-analyzer architecture-designer kernel-generator example-scaffolder torch-binding verifier test-integrator udma-backend-converter"
+INCLUDED_SKILLS="catccos-ops-dev catccos-ops-design catccos-ops-testcase-gen catccos-ops-code-gen catccos-ops-compile-debug catccos-ops-correctness-eval catccos-ops-code-review catccos-ops-torch-bind catccos-ops-performance-eval catccos-ops-performance-optim"
 
-# Knowledge base (always installed alongside skills)
-KNOWLEDGE_BASE="knowledge-base"
+# Knowledge base is included in the design skill
+KNOWLEDGE_BASE="catccos-ops-design/references"
 
 show_banner() {
     echo ""
@@ -166,6 +166,17 @@ step "[1/3] Installing skills..."
 SKILLS_DIR="$CONFIG_ROOT/skills"
 mkdir -p "$SKILLS_DIR"
 
+# The old installer linked each entry to its absolute path in this checkout.
+# Read the link itself so cleanup also works after the source directory is gone.
+skill_root_real="$(realpath "$SKILL_ROOT")"
+for legacy_name in orchestrator requirement-analyzer architecture-designer kernel-generator \
+                   example-scaffolder torch-binding verifier test-integrator udma-backend-converter knowledge-base; do
+    target="$SKILLS_DIR/$legacy_name"
+    if [ -L "$target" ] && [ "$(readlink "$target")" = "$skill_root_real/$legacy_name" ]; then
+        unlink "$target"
+    fi
+done
+
 skill_count=0
 for skill_name in $INCLUDED_SKILLS; do
     src="$SKILL_ROOT/$skill_name"
@@ -182,15 +193,6 @@ for skill_name in $INCLUDED_SKILLS; do
     ln -sfn "$(realpath "$src")" "$target"
     skill_count=$((skill_count + 1))
 done
-
-# Knowledge base
-kb_src="$SKILL_ROOT/$KNOWLEDGE_BASE"
-kb_target="$SKILLS_DIR/$KNOWLEDGE_BASE"
-if [ -d "$kb_src" ]; then
-    [ -e "$kb_target" ] || [ -L "$kb_target" ] && rm -rf "$kb_target"
-    ln -sfn "$(realpath "$kb_src")" "$kb_target"
-    ok "Knowledge base linked"
-fi
 
 # README
 readme_src="$SKILL_ROOT/README.md"
@@ -220,6 +222,10 @@ fi
 # Generate the system prompt / config content
 SKILLS_REL_PATH="$(realpath --relative-to="$INSTALL_BASE" "$SKILLS_DIR" 2>/dev/null || echo ".gemini/skills")"
 
+if [ "$LEVEL" = "global" ]; then
+    SKILLS_REL_PATH="$SKILLS_DIR"
+fi
+
 generate_config() {
     cat << CONFIGEOF
 # CATCCOS Agent - Operator Development Assistant
@@ -229,35 +235,16 @@ You help users design, implement, verify, and test compute-communication fusion 
 
 ## Skills
 
-The following skills are available under \`$SKILLS_REL_PATH/\`:
-
-| Skill | Description |
-|-------|-------------|
-| orchestrator | Top-level task coordinator, dispatches to other SubAgents |
-| requirement-analyzer | Analyzes operator requirements, matches kernel templates |
-| architecture-designer | Designs Config struct and template parameters |
-| kernel-generator | Creates new kernel template hpp files |
-| example-scaffolder | Generates complete Example directories (device/host/main/scripts) |
-| torch-binding | Integrates operators into PyTorch via TORCH_LIBRARY |
-| verifier | Static code verification (21-point checklist) |
-| test-integrator | Integrates operators into dynamic_tiling test framework |
-| udma-backend-converter | Converts operator communication backend from MTE to UDMA |
+See \`$SKILLS_REL_PATH/README.md\` for the phase skills and their deliverables.
 
 ## Knowledge Base
 
-- \`$SKILLS_REL_PATH/knowledge-base/operator_index.md\` — 25 kernel templates + 34 examples index
-- \`$SKILLS_REL_PATH/knowledge-base/hardware_specs.md\` — Hardware parameters (memory/bandwidth/data types)
+- \`$SKILLS_REL_PATH/$KNOWLEDGE_BASE/operator_index.md\` — Kernel template and example index
+- \`$SKILLS_REL_PATH/$KNOWLEDGE_BASE/hardware_specs.md\` — Hardware parameters (memory/bandwidth/data types)
 
 ## Workflow
 
-For a new operator request, follow the Orchestrator SKILL:
-1. **Requirement Analyzer** → parse & match templates
-2. **Architecture Designer** → design Config struct
-3. **Kernel Generator** → (only if new kernel needed)
-4. **Example Scaffolder** → generate full example directory
-5. **Verifier** → static checks
-6. **Test Integrator** → (optional) dynamic_tiling integration
-7. **Torch Binding** → (optional) PyTorch integration
+Start with \`$SKILLS_REL_PATH/catccos-ops-dev/SKILL.md\`. Follow Phase 0 before developing an operator. Proceed directly when requirements are complete. Otherwise use AskQuestion (or ask in chat) and wait for missing decisions, including performance measurement and tuning. Never treat an unspecified scope as opting out.
 
 Read each SKILL.md file for detailed instructions before executing.
 CONFIGEOF
@@ -301,8 +288,8 @@ else
 fi
 
 # Check knowledge base
-if [ -d "$kb_target" ]; then
-    ok "Knowledge base: linked"
+if [ -d "$SKILLS_DIR/$KNOWLEDGE_BASE" ]; then
+    ok "Knowledge base: available"
 else
     warn "Knowledge base: missing"
 fi
